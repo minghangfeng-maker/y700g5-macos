@@ -1390,11 +1390,14 @@ void dumpPortPowerStates(const char *tag)
             cit->release();
         }
         if (dev) {
-            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u -> %s pwr=%d pm=%u\n",
+            IORegistryEntry *dLink = dev->getParentEntry(gIOPowerPlane);
+            IOService *dPar = dLink ? OSDynamicCast(IOService, dLink->getParentEntry(gIOPowerPlane)) : nullptr;
+            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u -> %s pwr=%d pm=%u ppar=%s\n",
                    tag ? tag : "?", port->getMetaClass()->getClassName(),
                    port->getLocation() ? port->getLocation() : "?",
                    pPwr, pPlane, dev->getMetaClass()->getClassName(),
-                   (int32_t)dev->getPowerState(), dev->inPlane(gIOPowerPlane) ? 1u : 0u);
+                   (int32_t)dev->getPowerState(), dev->inPlane(gIOPowerPlane) ? 1u : 0u,
+                   dPar ? dPar->getMetaClass()->getClassName() : "none");
         } else {
             printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u (no dev)\n",
                    tag ? tag : "?", port->getMetaClass()->getClassName(),
@@ -1403,6 +1406,92 @@ void dumpPortPowerStates(const char *tag)
         }
     }
     it->release();
+}
+
+/* Prevent AppleUSB20XHCIPort from dropping 3 (On) -> 2 (Suspended / PLS=3)
+ * right after Address Device when reset_block_invoke calls changePowerStateToPriv(idle).
+ * Calling public IOService::changePowerStateTo(3) sets deviceDesire=3 (same mechanism
+ * as AppleUSBHostPort::setPowerFloorGated(3)), keeping the port in U0 during enumeration. */
+uint64_t gLastPinPortMs = 0ull;
+uint32_t gPinPortMode = 1u;
+uint32_t gLastEnumDevCount = 0u;
+
+void maybePinUsb20PortsOn(uint64_t now)
+{
+    if (!gPinPortMode || !gXhciSvc) {
+        return;
+    }
+    if (gLastPinPortMs != 0ull && (now - gLastPinPortMs) < 500ull) {
+        return;
+    }
+    OSIterator *it = gXhciSvc->getClientIterator();
+    if (!it) {
+        return;
+    }
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *port = OSDynamicCast(IOService, obj);
+        if (!port || !port->inPlane(gIOPowerPlane)) {
+            continue;
+        }
+        const char *cls = port->getMetaClass()->getClassName();
+        if (!cls || strstr(cls, "20XHCI") == nullptr) {
+            continue;
+        }
+        const unsigned long curPwr = port->getPowerState();
+        if (curPwr >= 1ul && curPwr < 3ul) {
+            const IOReturn rc = port->changePowerStateTo(3ul);
+            gLastPinPortMs = now;
+            printf("BALDUR UsbHost: [t=%llums] pin %s@%s changePowerStateTo(3) rc=%#x (pwr=%lu->%lu)\n",
+                   (unsigned long long)now, cls, port->getLocation() ? port->getLocation() : "?",
+                   (unsigned)rc, curPwr, port->getPowerState());
+        }
+    }
+    it->release();
+}
+
+void logEnumeratedUsbDevices(uint64_t now)
+{
+    OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
+    OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
+    uint32_t count = 0u;
+    uint32_t summaryCount = 0u;
+    if (it) {
+        while (OSObject *obj = it->getNextObject()) {
+            IORegistryEntry *e = OSDynamicCast(IORegistryEntry, obj);
+            if (!e) {
+                continue;
+            }
+            OSNumber *vid = OSDynamicCast(OSNumber, e->getProperty("idVendor"));
+            OSNumber *pid = OSDynamicCast(OSNumber, e->getProperty("idProduct"));
+            if (!vid || !pid) {
+                continue;
+            }
+            const uint32_t v = vid->unsigned32BitValue();
+            const uint32_t p = pid->unsigned32BitValue();
+            if (v == 0u && p == 0u) {
+                continue;
+            }
+            ++count;
+            if (count > gLastEnumDevCount && summaryCount < 8u) {
+                OSString *prod = OSDynamicCast(OSString, e->getProperty("USB Product Name"));
+                OSNumber *cls = OSDynamicCast(OSNumber, e->getProperty("bDeviceClass"));
+                printf("BALDUR UsbHost: [t=%llums] ENUMERATED USB #%u %04x:%04x class=%u name=%s\n",
+                       (unsigned long long)now, count, v & 0xffffu, p & 0xffffu,
+                       cls ? cls->unsigned32BitValue() : 0u,
+                       prod ? prod->getCStringNoCopy() : "?");
+                ++summaryCount;
+            }
+        }
+        it->release();
+    }
+    OSSafeReleaseNULL(match);
+    if (count != gLastEnumDevCount) {
+        if (count < gLastEnumDevCount) {
+            printf("BALDUR UsbHost: [t=%llums] ENUMERATED USB count %u -> %u\n",
+                   (unsigned long long)now, gLastEnumDevCount, count);
+        }
+        gLastEnumDevCount = count;
+    }
 }
 
 void dumpSlot1ContextAndEp0Ring(const char *tag, uintptr_t opBase)
@@ -1902,14 +1991,23 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
     uint64_t lastConnectedMs = startMs;
     uint64_t lastAutoCheckMs = startMs;
     uint64_t fastUntilMs = 0ull;
+    uint64_t lastEnumPollMs = startMs;
 
-    printf("BALDUR UsbHost: port watch active (mode=%u %s, ports=%u, sample=50ms/2ms-burst)\n",
-           gPortMode, (gPortMode == 2u) ? "auto-mux" : "fixed-port", count);
+    gPinPortMode = 1u;
+    (void)PE_parse_boot_argn("baldur-usbhost-pinport", &gPinPortMode, sizeof(gPinPortMode));
+
+    printf("BALDUR UsbHost: port watch active (mode=%u %s, ports=%u, pinport=%u, sample=50ms/2ms-burst)\n",
+           gPortMode, (gPortMode == 2u) ? "auto-mux" : "fixed-port", count, gPinPortMode);
 
     for (;;) {
         const uint64_t preNow = nowMs();
         IOSleep((preNow < fastUntilMs) ? 2u : 50u);
         const uint64_t now = nowMs();
+        maybePinUsb20PortsOn(now);
+        if ((now - lastEnumPollMs) >= 500ull) {
+            lastEnumPollMs = now;
+            logEnumeratedUsbDevices(now);
+        }
         const uint32_t usbcmd = rd32(opBase + kXhciOpUsbCmd);
         const uint32_t usbsts = rd32(opBase + kXhciOpUsbSts);
         const uint32_t stsFiltered = usbsts & ~(1u << 3);
