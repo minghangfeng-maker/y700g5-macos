@@ -1,9 +1,10 @@
 # BaldurUsbCdc
 
 Polled DWC3 USB CDC-ACM early console for the Lenovo Legion Tab Y700 Gen 5
-(`TB323FU` / `baldur`, SM8850P).  It gives a PC on the short-edge USB-C port a
-`/dev/ttyACM*` with the complete kernel bring-up log, without depending on
-IOKit, interrupts or allocation.
+(`TB323FU` / `baldur`, SM8850P).  It gives a PC on the active USB-C port
+(long-edge full-featured port when TLMM GPIO 30=0, or short-edge USB 2.0 port
+when GPIO 30=1) a `/dev/ttyACM*` with the complete kernel bring-up log, without
+depending on IOKit, interrupts or allocation.
 
 Built as `libBaldurUsbCdc.a` by `scripts/build-baldur-usb-cdc.py` at
 `{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a`.

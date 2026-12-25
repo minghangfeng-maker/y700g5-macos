@@ -20,7 +20,7 @@
 | **APPS SMMU (`qsmmu-v500`)** | Base `0x15000000`, Size **`0x200000`**（81 context banks） | `UniXNU-pudding` SM8850 实测：UFS SID `0x60` 继承 CB0 passthrough；USB SID `0x40` 在 ABL 交接时**未匹配 SMR**，驱动须认领空闲 SMR + CB 配 bypass |
 | **UFS HC / PHY** | HC `0x01D84000` (`0x3000`), PHY `0x01D80000` (`0x2000`), SPI `265`, SMMU SID `0x60` | 继承固件已唤醒的 HS-G5 链路与 SID `0x60` identity DMA（`BALDUR_INHERITED_UFS_DMA=1`，不写 SMMU、不强行重配 PHY） |
 | **UFS LUN 0 几何** | `lba_bytes = 4096`, `usable_end = 123871226` (472.53 GiB); `userdata` `5661480..123871226` | 默认目标分区名 `BALDUR_ROOT_PARTITION = "unixnu"`，支持 boot-arg `baldur-root-partition=<name>` 覆盖；Stage 1/未分区时只读安全失败 |
-| **DWC3 USB (短边主口)** | DWC3 `0x0A600000` (core `+0xC000`), QSCRATCH `0x0A6F8800`, GCC `0x00139000`, SPI `133`, SMMU SID `0x40`, VID:PID `1209:323f` | 参照 `upstream/UniXNU-pudding/scripts/pudding_usb.c`：SMMU 映射必须用 `0x200000` 且对未匹配 SID `0x40` 配空闲 SMR+CB bypass |
+| **DWC3 USB (长边全功能口 / 短边 2.0 复用)** | DWC3 `0x0A600000` (core `+0xC000`), QSCRATCH `0x0A6F8800`, GCC `0x00139000`, SPI `133`, SMMU SID `0x40`, VID:PID `1209:323f` | 参照 `upstream/UniXNU-pudding/scripts/pudding_usb.c`：SMMU 映射必须用 `0x200000` 且对未匹配 SID `0x40` 配空闲 SMR+CB bypass |
 | **GOP Framebuffer** | Base `0xFC800000`, Aperture `0x2B00000`, `1904×3040`, stride `7616`, `a8r8g8b8`, Write-Combine | `baldur-gop=1`，由 `BaldurGopDisplay` 暴露给 `IOMobileFramebuffer` / `WindowServer` |
 | **OS Profile** | `macos-27.3-26C5035r` (`xnu-12377.121.6`, `Mac17,11` / `K114cAP`, `chip_id=0x6050`) | `IOStorageFamily` pin `7edb88fbae296fb7c8ce2f64e115e116e566d51c` |
 

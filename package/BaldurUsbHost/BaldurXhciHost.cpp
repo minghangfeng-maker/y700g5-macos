@@ -10,6 +10,7 @@
 //   - regRead64         -> two 32-bit loads, low word then high word
 //   - regWrite64        -> two 32-bit stores, high word first + dsb sy (write-64-hi-lo-quirk)
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
@@ -30,6 +31,26 @@ constexpr uint16_t kMetaClassBaseDiversity = 0xcda1; /* "_ZTV15OSMetaClassBase" 
 uint64_t gReads = 0;
 uint64_t gWrites = 0;
 
+struct XhciMmio64Entry {
+    uint64_t ticks;
+    uint64_t base;
+    uint64_t value;
+    uint32_t offset;
+    volatile uint32_t seq;
+    uint8_t isWrite;
+    uint8_t irqOn;
+    uint16_t pad;
+};
+
+constexpr uint32_t kWriteRingSize = 64u;
+constexpr uint32_t kReadRingSize = 32u;
+XhciMmio64Entry gWriteRing[kWriteRingSize];
+XhciMmio64Entry gReadRing[kReadRingSize];
+volatile uint32_t gWriteRingHead = 0u;
+volatile uint32_t gReadRingHead = 0u;
+uint32_t gWriteRingDumped = 0u;
+uint32_t gReadRingDumped = 0u;
+
 const OSMetaClass *gXhciMeta = nullptr;
 uintptr_t gXhciC2Addr = 0;
 uint64_t gAdoptedXhciVtable[BALDUR_XHCI_SLOT_COUNT];
@@ -45,6 +66,56 @@ bool interruptsOn(void)
     uint64_t daif = 0;
     __asm__ volatile("mrs %0, daif" : "=r"(daif));
     return (daif & (1u << 7)) == 0;
+}
+
+void recordMmio64(XhciMmio64Entry *ring, uint32_t mask, volatile uint32_t *head,
+                  bool isWrite, const void *base, uint32_t offset, uint64_t value)
+{
+    const uint32_t idx = __atomic_fetch_add(head, 1u, __ATOMIC_RELAXED);
+    XhciMmio64Entry &e = ring[idx & mask];
+    e.ticks = mach_absolute_time();
+    e.base = reinterpret_cast<uintptr_t>(base);
+    e.value = value;
+    e.offset = offset;
+    e.isWrite = isWrite ? 1u : 0u;
+    e.irqOn = interruptsOn() ? 1u : 0u;
+    e.pad = 0u;
+    __atomic_store_n(&e.seq, idx + 1u, __ATOMIC_RELEASE);
+}
+
+uint32_t dumpMmio64Ring(const char *tag, const char *kind,
+                        XhciMmio64Entry *ring, uint32_t size,
+                        volatile uint32_t *head, uint32_t *dumped, uint32_t maxLines)
+{
+    const uint32_t total = __atomic_load_n(head, __ATOMIC_ACQUIRE);
+    uint32_t cur = *dumped;
+    if (total == cur || maxLines == 0u) {
+        return 0u;
+    }
+    if (total - cur > size) {
+        const uint32_t dropped = (total - cur) - size;
+        printf("BALDUR XhciHost: mmio64[%s] %s dropped=%u (total=%u)\n", tag, kind, dropped, total);
+        cur = total - size;
+    }
+    uint32_t printed = 0u;
+    const uint32_t mask = size - 1u;
+    while (cur != total && printed < maxLines) {
+        XhciMmio64Entry &e = ring[cur & mask];
+        const uint32_t seq = __atomic_load_n(&e.seq, __ATOMIC_ACQUIRE);
+        if (seq != cur + 1u) {
+            break;
+        }
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(e.ticks, &ns);
+        printf("BALDUR XhciHost: mmio64[%s] %s#%u t=%llums base=%#llx +%#x = %#llx irq=%u\n",
+               tag, kind, cur + 1u, (unsigned long long)(ns / 1000000ull),
+               (unsigned long long)e.base, e.offset, (unsigned long long)e.value,
+               (unsigned)e.irqOn);
+        ++cur;
+        ++printed;
+    }
+    *dumped = cur;
+    return printed;
 }
 
 uint32_t mmioRead32(const void *base, uint32_t offset)
@@ -87,11 +158,8 @@ uint64_t xhci_regRead64(void *, void *base, uint32_t offset)
     const uint32_t low = mmioRead32(base, offset);
     const uint32_t high = mmioRead32(base, offset + 4u);
     const uint64_t val = (uint64_t)low | ((uint64_t)high << 32);
-    const uint64_t n = __atomic_add_fetch(&gReads, 1u, __ATOMIC_RELAXED);
-    if (n <= 8u && interruptsOn()) {
-        IOLog("BaldurXhciHost: read64 #%llu base=%p +%#x = %#llx\n",
-              (unsigned long long)n, base, offset, (unsigned long long)val);
-    }
+    __atomic_add_fetch(&gReads, 1u, __ATOMIC_RELAXED);
+    recordMmio64(gReadRing, kReadRingSize - 1u, &gReadRingHead, false, base, offset, val);
     return val;
 }
 
@@ -103,11 +171,8 @@ void xhci_regWrite64(void *, void *base, uint32_t offset, uint64_t value)
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWrite32(base, offset, low);
     __asm__ volatile("dsb sy" ::: "memory");
-    const uint64_t n = __atomic_add_fetch(&gWrites, 1u, __ATOMIC_RELAXED);
-    if (n <= 8u && interruptsOn()) {
-        IOLog("BaldurXhciHost: write64 #%llu base=%p +%#x = %#llx (hi=%#x lo=%#x)\n",
-              (unsigned long long)n, base, offset, (unsigned long long)value, high, low);
-    }
+    __atomic_add_fetch(&gWrites, 1u, __ATOMIC_RELAXED);
+    recordMmio64(gWriteRing, kWriteRingSize - 1u, &gWriteRingHead, true, base, offset, value);
 }
 
 class AdoptedXhciMetaClass final : public OSMetaClass {
@@ -149,6 +214,25 @@ const OSMetaClass *findMetaClass(const char *name)
 }
 
 }  // namespace
+
+extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites)
+{
+    if (outReads) {
+        *outReads = __atomic_load_n(&gReads, __ATOMIC_RELAXED);
+    }
+    if (outWrites) {
+        *outWrites = __atomic_load_n(&gWrites, __ATOMIC_RELAXED);
+    }
+}
+
+extern "C" uint32_t baldur_xhcihost_dump_mmio64(const char *tag, uint32_t maxWrites, uint32_t maxReads)
+{
+    const char *label = tag ? tag : "?";
+    uint32_t n = 0u;
+    n += dumpMmio64Ring(label, "W", gWriteRing, kWriteRingSize, &gWriteRingHead, &gWriteRingDumped, maxWrites);
+    n += dumpMmio64Ring(label, "R", gReadRing, kReadRingSize, &gReadRingHead, &gReadRingDumped, maxReads);
+    return n;
+}
 
 extern "C" bool baldur_xhcihost_register(void)
 {

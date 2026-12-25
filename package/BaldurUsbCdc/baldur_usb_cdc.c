@@ -4,8 +4,9 @@
  *
  * The SM8850P DWC3 controller has already been left clocked and in device
  * role by the bootloader (ABL), so the early XNU kernel can reuse it as a
- * polled USB CDC-ACM serial port for bring-up logs over the short-edge
- * USB-C connector (no interrupts, no IOKit, no allocation).
+ * polled USB CDC-ACM serial port for bring-up logs over the active USB-C
+ * connector (long-edge full-featured USB 3.2+DP+HS port when TLMM GPIO 30=0,
+ * or short-edge USB 2.0 port when GPIO 30=1; no interrupts, no IOKit, no allocation).
  *
  * Hardware (docs/M2-CONTRACT.md section 1 + board.toml):
  *   DWC3 core     0x0A600000 .. 0x0A60E000 (core registers at +0xC000)
