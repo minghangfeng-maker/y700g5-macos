@@ -40,7 +40,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_usbhost_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurUsbHost.cpp");
 extern "C" bool baldur_xhcihost_register(void);
-extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites);
+extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites, uint64_t *outErdpSup);
 extern "C" uint32_t baldur_xhcihost_dump_mmio64(const char *tag, uint32_t maxWrites, uint32_t maxReads);
 extern "C" void baldur_usb_cdc_quiesce(void) __attribute__((weak_import));
 extern "C" int baldur_usb_cdc_smmu_bypass(void) __attribute__((weak_import));
@@ -102,6 +102,8 @@ constexpr uint64_t kSmmuL1TableDesc = 0x3ull;
 constexpr uint32_t kSmmuQcomDummyVal = 0xffffffffu;
 
 /* DWC3 global & device register offsets */
+constexpr uint32_t kDwcGsbusCfg0 = 0xc100u;
+constexpr uint32_t kDwcGsbusCfg1 = 0xc104u;
 constexpr uint32_t kDwcGctl = 0xc110u;
 constexpr uint32_t kDwcGsts = 0xc118u;
 constexpr uint32_t kDwcGuctl1 = 0xc11cu;
@@ -146,6 +148,11 @@ IOMemoryMap *gM31Map = nullptr;
 IOMemoryMap *gTlmmMap = nullptr;
 IOMemoryMap *gSmmuCbMap = nullptr;
 IOMemoryMap *gRepObsMap = nullptr;
+IOMemoryDescriptor *gEvRingMd = nullptr;
+IOMemoryMap *gEvRingMap = nullptr;
+uint64_t gEvRingPagePa = 0ull;
+uintptr_t gEvRingVa = 0;
+uint64_t gLastDumpedErdp = 0ull;
 IOBufferMemoryDescriptor *gSmmuL1Desc = nullptr;
 uintptr_t gDwcVa = 0;
 uintptr_t gQsVa = 0;
@@ -1297,6 +1304,73 @@ void dumpPortscLine(const char *prefix, uint32_t portIdx, uint32_t prev, uint32_
     }
 }
 
+bool isValidRamAddr(uint64_t pa)
+{
+    return (pa >= 0x80000000ull && pa < 0xfc000000ull) ||
+           (pa >= 0x8c0000000ull && pa < 0xc00000000ull);
+}
+
+void dumpRecentEventTrbs(const char *tag, uint64_t erdpFull)
+{
+    const uint64_t erdp = erdpFull & ~0xfull;
+    if (erdp == 0ull || !isValidRamAddr(erdp)) {
+        return;
+    }
+    const uint64_t page = erdp & ~0xfffull;
+    if (gEvRingPagePa != page || !gEvRingVa) {
+        OSSafeReleaseNULL(gEvRingMap);
+        OSSafeReleaseNULL(gEvRingMd);
+        gEvRingPagePa = 0ull;
+        gEvRingVa = 0;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            page, 0x1000u,
+            static_cast<IOOptionBits>(kIODirectionIn) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            TASK_NULL);
+        IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+        if (!map) {
+            OSSafeReleaseNULL(md);
+            return;
+        }
+        gEvRingMd = md;
+        gEvRingMap = map;
+        gEvRingPagePa = page;
+        gEvRingVa = (uintptr_t)map->getVirtualAddress();
+    }
+
+    uint64_t start = (erdp >= page + 128ull) ? (erdp - 128ull) : page;
+    if (gLastDumpedErdp >= page && gLastDumpedErdp < erdp) {
+        start = gLastDumpedErdp;
+        if (erdp - start > 128ull) {
+            start = erdp - 128ull;
+        }
+    } else if (gLastDumpedErdp == erdp) {
+        return;
+    }
+    gLastDumpedErdp = erdp;
+
+    for (uint64_t addr = start; addr < erdp; addr += 16ull) {
+        const uint32_t off = (uint32_t)(addr - page);
+        const volatile uint32_t *trb = reinterpret_cast<const volatile uint32_t *>(gEvRingVa + off);
+        const uint32_t w0 = trb[0];
+        const uint32_t w1 = trb[1];
+        const uint32_t w2 = trb[2];
+        const uint32_t w3 = trb[3];
+        const uint32_t trbType = (w3 >> 10) & 0x3fu;
+        if (trbType == 0u || trbType == 39u) { /* skip empty & periodic MFINDEX Wrap */
+            continue;
+        }
+        const uint32_t cc = (w2 >> 24) & 0xffu;
+        const uint32_t len = w2 & 0xffffffu;
+        const uint32_t cyc = w3 & 1u;
+        const uint32_t epId = (w3 >> 16) & 0x1fu;
+        const uint32_t slotId = (w3 >> 24) & 0xffu;
+        const uint64_t param = (uint64_t)w0 | ((uint64_t)w1 << 32);
+        printf("BALDUR UsbHost: EVTRB[%s] @%#llx type=%u cc=%u slot=%u ep=%u len=%u cyc=%u param=%#llx ctl=%08x\n",
+               tag ? tag : "?", (unsigned long long)addr, trbType, cc, slotId, epId, len, cyc,
+               (unsigned long long)param, w3);
+    }
+}
+
 void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
 {
     const uint64_t tMs = nowMs();
@@ -1327,6 +1401,8 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
            gSmmuDiag.firstFsr, (unsigned long long)gSmmuDiag.firstFar);
 
     if (gDwcVa && gQsVa) {
+        const uint32_t gsb0 = rd32(gDwcVa + kDwcGsbusCfg0);
+        const uint32_t gsb1 = rd32(gDwcVa + kDwcGsbusCfg1);
         const uint32_t gctl = rd32(gDwcVa + kDwcGctl);
         const uint32_t gsts = rd32(gDwcVa + kDwcGsts);
         const uint32_t u2phy = rd32(gDwcVa + kDwcGusb2PhyCfg);
@@ -1337,18 +1413,18 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
         const uint32_t qs10 = rd32(gQsVa + 0x10u);
         const uint32_t qs30 = rd32(gQsVa + 0x30u);
         if (gM31Va) {
-            printf("BALDUR UsbHost: [SNAP %s] DWC3(GCTL=%08x GSTS=%08x U2=%08x U3=%08x GU=%08x GU1=%08x) "
+            printf("BALDUR UsbHost: [SNAP %s] DWC3(GSB=%08x/%08x GCTL=%08x GSTS=%08x U2=%08x U3=%08x GU=%08x GU1=%08x) "
                    "QS[08,10,30]=%08x,%08x,%08x M31[03c,050,054,064,094,0b8,154,15c]=%02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-                   stage ? stage : "?", gctl, gsts, u2phy, u3pipe, guctl, guctl1,
+                   stage ? stage : "?", gsb0, gsb1, gctl, gsts, u2phy, u3pipe, guctl, guctl1,
                    qs08, qs10, qs30,
                    rd32(gM31Va + 0x03cu) & 0xffu, rd32(gM31Va + 0x050u) & 0xffu,
                    rd32(gM31Va + 0x054u) & 0xffu, rd32(gM31Va + 0x064u) & 0xffu,
                    rd32(gM31Va + 0x094u) & 0xffu, rd32(gM31Va + 0x0b8u) & 0xffu,
                    rd32(gM31Va + 0x154u) & 0xffu, rd32(gM31Va + 0x15cu) & 0xffu);
         } else {
-            printf("BALDUR UsbHost: [SNAP %s] DWC3(GCTL=%08x GSTS=%08x U2=%08x U3=%08x GU=%08x GU1=%08x) "
+            printf("BALDUR UsbHost: [SNAP %s] DWC3(GSB=%08x/%08x GCTL=%08x GSTS=%08x U2=%08x U3=%08x GU=%08x GU1=%08x) "
                    "QS[08,10,30]=%08x,%08x,%08x M31=unmapped\n",
-                   stage ? stage : "?", gctl, gsts, u2phy, u3pipe, guctl, guctl1,
+                   stage ? stage : "?", gsb0, gsb1, gctl, gsts, u2phy, u3pipe, guctl, guctl1,
                    qs08, qs10, qs30);
         }
     }
@@ -1368,11 +1444,11 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
             erstba = rd64LoHi(rt + kXhciRtErstba0);
             erdp = rd64LoHi(rt + kXhciRtErdp0);
         }
-        uint64_t r64 = 0ull, w64 = 0ull;
-        baldur_xhcihost_mmio64_stats(&r64, &w64);
+        uint64_t r64 = 0ull, w64 = 0ull, erdpSup = 0ull;
+        baldur_xhcihost_mmio64_stats(&r64, &w64, &erdpSup);
         printf("BALDUR UsbHost: [SNAP %s] OP(CMD=%08x STS=%08x PGSZ=%08x CFG=%08x CRCR=%#llx DCBAAP=%#llx) "
                "RT0(IMAN=%08x IMOD=%08x ERSTSZ=%u ERSTBA=%#llx ERDP=%#llx) "
-               "irq(hw=%llu del=%llu poll=%u en=%u strm=%u reg=%u/%#x enC=%u/%#x) mmio64(r=%llu w=%llu) fam=%#x res=%s\n",
+               "irq(hw=%llu del=%llu poll=%u en=%u strm=%u reg=%u/%#x enC=%u/%#x) mmio64(r=%llu w=%llu sup=%llu) fam=%#x res=%s\n",
                stage ? stage : "?", cmd, sts, pgsz, cfg,
                (unsigned long long)crcr, (unsigned long long)dcbaap,
                iman, imod, erstsz, (unsigned long long)erstba, (unsigned long long)erdp,
@@ -1385,13 +1461,15 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
                (unsigned)__atomic_load_n(&gIrq.lastRegRc, __ATOMIC_RELAXED),
                __atomic_load_n(&gIrq.enCalls, __ATOMIC_RELAXED),
                (unsigned)__atomic_load_n(&gIrq.lastEnRc, __ATOMIC_RELAXED),
-               (unsigned long long)r64, (unsigned long long)w64, (unsigned)gUsbFamilyRc, gUsbResourcesName);
+               (unsigned long long)r64, (unsigned long long)w64, (unsigned long long)erdpSup,
+               (unsigned)gUsbFamilyRc, gUsbResourcesName);
 
         const uint32_t count = maxPorts < 16u ? maxPorts : 16u;
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t psc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
             dumpPortscLine(stage ? stage : "SNAP", i, psc, psc, false);
         }
+        dumpRecentEventTrbs(stage ? stage : "SNAP", erdp);
     }
 }
 
@@ -1682,17 +1760,19 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             }
         }
 
+        const bool hceEdge = ((usbsts & (1u << 12)) != 0u) && ((prevStsFiltered & (1u << 12)) == 0u);
+        uint32_t iman = 0u;
+        uint64_t erdp = 0ull;
+        if (gXhciCap.rtsoff != 0u && gXhciCap.rtsoff + 0x40u <= kDwc3MapBytes) {
+            const uintptr_t rt = gDwcVa + gXhciCap.rtsoff;
+            iman = rd32(rt + kXhciRtIman0);
+            erdp = rd64LoHi(rt + kXhciRtErdp0);
+        }
+
         const bool ctrlChanged = (usbcmd != prevCmd) || (stsFiltered != prevStsFiltered) ||
                                  (muxCfg != prevMuxCfg) || (muxIo != prevMuxIo) ||
                                  (curPolled != prevPolled);
         if (anyPortChanged || ctrlChanged) {
-            uint32_t iman = 0u;
-            uint64_t erdp = 0ull;
-            if (gXhciCap.rtsoff != 0u && gXhciCap.rtsoff + 0x40u <= kDwc3MapBytes) {
-                const uintptr_t rt = gDwcVa + gXhciCap.rtsoff;
-                iman = rd32(rt + kXhciRtIman0);
-                erdp = rd64LoHi(rt + kXhciRtErdp0);
-            }
             printf("BALDUR UsbHost: [T4 t=%llums] cmd=%08x sts=%08x cfg=%08x iman=%08x erdp=%#llx "
                    "mux=%08x/%08x(in=%u) irq(hw=%llu del=%llu poll=%u)\n",
                    (unsigned long long)now, usbcmd, usbsts, rd32(opBase + kXhciOpConfig),
@@ -1707,8 +1787,12 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             prevPolled = curPolled;
         }
 
+        dumpRecentEventTrbs("watch", erdp);
+
         if (ccsEdge) {
             dumpHostSnapshot("T4-ccs-edge", opBase, count);
+        } else if (hceEdge) {
+            dumpHostSnapshot("T4-HCE", opBase, count);
         }
 
         (void)baldur_xhcihost_dump_mmio64("watch", 16u, 8u);

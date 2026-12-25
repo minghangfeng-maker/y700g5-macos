@@ -30,6 +30,8 @@ constexpr uint16_t kMetaClassBaseDiversity = 0xcda1; /* "_ZTV15OSMetaClassBase" 
 
 uint64_t gReads = 0;
 uint64_t gWrites = 0;
+uint64_t gErdpSuppressed = 0;
+uint64_t gLastErdp[4] = {~0ull, ~0ull, ~0ull, ~0ull};
 
 struct XhciMmio64Entry {
     uint64_t ticks;
@@ -172,6 +174,19 @@ void xhci_regWrite64(void *, void *base, uint32_t offset, uint64_t value)
     mmioWrite32(base, offset, low);
     __asm__ volatile("dsb sy" ::: "memory");
     __atomic_add_fetch(&gWrites, 1u, __ATOMIC_RELAXED);
+    /* Suppress repetitive identical ERDP (+0x38/+0x58/+0x78/+0x98) EHB-clear writes
+     * produced every 1 ms in polled IRQ mode so boot snapshots and real ring writes stay visible. */
+    if (offset >= 0x38u && ((offset - 0x38u) & 0x1fu) == 0u) {
+        const uint32_t idx = (offset - 0x38u) >> 5;
+        if (idx < 4u) {
+            const uint64_t ptr = value & ~0x8ull;
+            if (__atomic_load_n(&gLastErdp[idx], __ATOMIC_RELAXED) == ptr) {
+                __atomic_add_fetch(&gErdpSuppressed, 1u, __ATOMIC_RELAXED);
+                return;
+            }
+            __atomic_store_n(&gLastErdp[idx], ptr, __ATOMIC_RELAXED);
+        }
+    }
     recordMmio64(gWriteRing, kWriteRingSize - 1u, &gWriteRingHead, true, base, offset, value);
 }
 
@@ -215,13 +230,16 @@ const OSMetaClass *findMetaClass(const char *name)
 
 }  // namespace
 
-extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites)
+extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites, uint64_t *outErdpSup)
 {
     if (outReads) {
         *outReads = __atomic_load_n(&gReads, __ATOMIC_RELAXED);
     }
     if (outWrites) {
         *outWrites = __atomic_load_n(&gWrites, __ATOMIC_RELAXED);
+    }
+    if (outErdpSup) {
+        *outErdpSup = __atomic_load_n(&gErdpSuppressed, __ATOMIC_RELAXED);
     }
 }
 
