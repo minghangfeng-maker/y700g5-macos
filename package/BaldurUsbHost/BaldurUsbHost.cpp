@@ -159,6 +159,7 @@ IOMemoryDescriptor *gTrbPeekMd = nullptr;
 IOMemoryMap *gTrbPeekMap = nullptr;
 uint64_t gTrbPeekPagePa = 0ull;
 uintptr_t gTrbPeekVa = 0;
+uint64_t gLastEp0RingPa = 0ull;
 IOService *gXhciSvc = nullptr;
 uint32_t gAutoRetry = 0u;
 IOBufferMemoryDescriptor *gSmmuL1Desc = nullptr;
@@ -1318,12 +1319,16 @@ bool isValidRamAddr(uint64_t pa)
            (pa >= 0x8c0000000ull && pa < 0xc00000000ull);
 }
 
-bool peekPhysTrb(uint64_t pa, uint32_t out[4])
+bool peekPhysBytes(uint64_t pa, void *dst, uint32_t len)
 {
-    if (pa == 0ull || (pa & 0xfull) != 0ull || !isValidRamAddr(pa)) {
+    if (pa == 0ull || !dst || len == 0u || len > 0x1000u || !isValidRamAddr(pa)) {
         return false;
     }
     const uint64_t page = pa & ~0xfffull;
+    const uint32_t off = (uint32_t)(pa - page);
+    if (off + len > 0x1000u) {
+        return false;
+    }
     if (gTrbPeekPagePa != page || !gTrbPeekVa) {
         OSSafeReleaseNULL(gTrbPeekMap);
         OSSafeReleaseNULL(gTrbPeekMd);
@@ -1343,16 +1348,121 @@ bool peekPhysTrb(uint64_t pa, uint32_t out[4])
         gTrbPeekPagePa = page;
         gTrbPeekVa = (uintptr_t)map->getVirtualAddress();
     }
-    const uint32_t off = (uint32_t)(pa - page);
-    if (off + 16u > 0x1000u) {
+    const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(gTrbPeekVa + off);
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    for (uint32_t i = 0u; i < len; ++i) {
+        out[i] = src[i];
+    }
+    return true;
+}
+
+bool peekPhysTrb(uint64_t pa, uint32_t out[4])
+{
+    if ((pa & 0xfull) != 0ull) {
         return false;
     }
-    const volatile uint32_t *trb = reinterpret_cast<const volatile uint32_t *>(gTrbPeekVa + off);
-    out[0] = trb[0];
-    out[1] = trb[1];
-    out[2] = trb[2];
-    out[3] = trb[3];
-    return true;
+    return peekPhysBytes(pa, out, 16u);
+}
+
+void dumpPortPowerStates(const char *tag)
+{
+    if (!gXhciSvc) {
+        return;
+    }
+    OSIterator *it = gXhciSvc->getClientIterator();
+    if (!it) {
+        return;
+    }
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *port = OSDynamicCast(IOService, obj);
+        if (!port) {
+            continue;
+        }
+        const int32_t pPwr = (int32_t)port->getPowerState();
+        const unsigned pPlane = port->inPlane(gIOPowerPlane) ? 1u : 0u;
+        IOService *dev = nullptr;
+        if (OSIterator *cit = port->getClientIterator()) {
+            while (OSObject *co = cit->getNextObject()) {
+                if ((dev = OSDynamicCast(IOService, co))) {
+                    break;
+                }
+            }
+            cit->release();
+        }
+        if (dev) {
+            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u -> %s pwr=%d pm=%u\n",
+                   tag ? tag : "?", port->getMetaClass()->getClassName(),
+                   port->getLocation() ? port->getLocation() : "?",
+                   pPwr, pPlane, dev->getMetaClass()->getClassName(),
+                   (int32_t)dev->getPowerState(), dev->inPlane(gIOPowerPlane) ? 1u : 0u);
+        } else {
+            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u (no dev)\n",
+                   tag ? tag : "?", port->getMetaClass()->getClassName(),
+                   port->getLocation() ? port->getLocation() : "?",
+                   pPwr, pPlane);
+        }
+    }
+    it->release();
+}
+
+void dumpSlot1ContextAndEp0Ring(const char *tag, uintptr_t opBase)
+{
+    if (!opBase) {
+        return;
+    }
+    const uint64_t dcbaap = rd64LoHi(opBase + kXhciOpDcbaap);
+    uint64_t slot1Pa = 0ull;
+    if (!peekPhysBytes(dcbaap + 8ull, &slot1Pa, 8u) || slot1Pa == 0ull) {
+        printf("BALDUR UsbHost: SLOT1[%s] dcbaap=%#llx slot1Pa=%#llx (unreadable)\n",
+               tag ? tag : "?", (unsigned long long)dcbaap, (unsigned long long)slot1Pa);
+        return;
+    }
+    const uint32_t cszStride = (gXhciCap.hcc1 & (1u << 2)) ? 0x40u : 0x20u;
+    uint32_t sc[4] = {0u, 0u, 0u, 0u};
+    uint32_t ep0[5] = {0u, 0u, 0u, 0u, 0u};
+    const bool scOk = peekPhysBytes(slot1Pa, sc, sizeof(sc));
+    const bool ep0Ok = peekPhysBytes(slot1Pa + cszStride, ep0, sizeof(ep0));
+    const uint64_t ep0DeqFull = (uint64_t)ep0[2] | ((uint64_t)ep0[3] << 32);
+    printf("BALDUR UsbHost: SLOT1[%s] ctx=%#llx scOk=%u(st=%u addr=%u rh=%u spd=%u ent=%u) "
+           "ep0Ok=%u(st=%u cerr=%u ty=%u mps=%u deq=%#llx dcs=%u)\n",
+           tag ? tag : "?", (unsigned long long)slot1Pa,
+           scOk ? 1u : 0u, (sc[3] >> 27) & 0x1fu, sc[3] & 0xffu,
+           (sc[1] >> 16) & 0xffu, (sc[0] >> 20) & 0xfu, (sc[0] >> 27) & 0x1fu,
+           ep0Ok ? 1u : 0u, ep0[0] & 7u, (ep0[1] >> 1) & 3u,
+           (ep0[1] >> 3) & 7u, (ep0[1] >> 16) & 0xffffu,
+           (unsigned long long)(ep0DeqFull & ~0xfull), (unsigned)(ep0DeqFull & 1u));
+
+    const uint64_t ringBase = gLastEp0RingPa ? gLastEp0RingPa : (ep0DeqFull & ~0xfull);
+    if (!ringBase) {
+        return;
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        const uint64_t tpa = ringBase + 16ull * i;
+        uint32_t w[4] = {0u, 0u, 0u, 0u};
+        if (!peekPhysTrb(tpa, w)) {
+            break;
+        }
+        if ((w[0] | w[1] | w[2] | w[3]) == 0u) {
+            continue;
+        }
+        const uint32_t ty = (w[3] >> 10) & 0x3fu;
+        const uint32_t cyc = w[3] & 1u;
+        const uint32_t ioc = (w[3] >> 5) & 1u;
+        printf("BALDUR UsbHost: EP0TRB[%s] [%u]@%#llx t=%u c=%u ioc=%u w0=%08x w1=%08x w2=%08x w3=%08x\n",
+               tag ? tag : "?", i, (unsigned long long)tpa, ty, cyc, ioc, w[0], w[1], w[2], w[3]);
+        if (ty == 3u) { /* Data Stage TRB */
+            const uint64_t dataPa = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+            const uint32_t xferLen = w[2] & 0x1ffffu;
+            uint8_t buf[18];
+            memset(buf, 0, sizeof(buf));
+            const bool dOk = peekPhysBytes(dataPa, buf, sizeof(buf));
+            printf("BALDUR UsbHost: EP0DATA[%s] pa=%#llx len=%u validRam=%u rdOk=%u "
+                   "b=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                   tag ? tag : "?", (unsigned long long)dataPa, xferLen,
+                   isValidRamAddr(dataPa) ? 1u : 0u, dOk ? 1u : 0u,
+                   buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+        }
+    }
 }
 
 void dumpRecentEventTrbs(const char *tag, uint64_t erdpFull)
@@ -1414,6 +1524,9 @@ void dumpRecentEventTrbs(const char *tag, uint64_t erdpFull)
         if ((trbType == 32u || trbType == 33u) && peekPhysTrb(param, src)) {
             const uint32_t srcType = (src[3] >> 10) & 0x3fu;
             const uint32_t bsr = (src[3] >> 9) & 1u;
+            if (trbType == 33u && srcType == 16u && slotId == 1u && cc == 1u) {
+                gLastEp0RingPa = ((uint64_t)src[0] | ((uint64_t)src[1] << 32)) & ~0xfull;
+            }
             printf("BALDUR UsbHost: EVTRB[%s] @%#llx t=%u cc=%u s=%u ep=%u len=%u p=%#llx src(t=%u bsr=%u w0=%08x w1=%08x w3=%08x)\n",
                    tag ? tag : "?", (unsigned long long)addr, trbType, cc, slotId, epId, len,
                    (unsigned long long)param, srcType, bsr, src[0], src[1], src[3]);
@@ -1788,12 +1901,14 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
     bool everConnected = false;
     uint64_t lastConnectedMs = startMs;
     uint64_t lastAutoCheckMs = startMs;
+    uint64_t fastUntilMs = 0ull;
 
-    printf("BALDUR UsbHost: port watch active (mode=%u %s, ports=%u, sample=50ms)\n",
+    printf("BALDUR UsbHost: port watch active (mode=%u %s, ports=%u, sample=50ms/2ms-burst)\n",
            gPortMode, (gPortMode == 2u) ? "auto-mux" : "fixed-port", count);
 
     for (;;) {
-        IOSleep(50u);
+        const uint64_t preNow = nowMs();
+        IOSleep((preNow < fastUntilMs) ? 2u : 50u);
         const uint64_t now = nowMs();
         const uint32_t usbcmd = rd32(opBase + kXhciOpUsbCmd);
         const uint32_t usbsts = rd32(opBase + kXhciOpUsbSts);
@@ -1807,6 +1922,7 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         bool anyConnected = false;
         bool anyPortChanged = false;
         bool ccsEdge = false;
+        bool u3Edge = false;
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t psc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
             if (i == 0u) {
@@ -1818,6 +1934,14 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             if (psc != prevPortsc[i]) {
                 if (((psc ^ prevPortsc[i]) & 1u) != 0u) {
                     ccsEdge = true;
+                }
+                const uint32_t prevPls = (prevPortsc[i] >> 5) & 0xfu;
+                const uint32_t curPls = (psc >> 5) & 0xfu;
+                if ((psc & (1u << 4)) != 0u || ((psc & (1u << 1)) != 0u && curPls == 0u)) {
+                    fastUntilMs = now + 300ull;
+                }
+                if (i == 0u && (psc & (1u << 1)) != 0u && curPls == 3u && prevPls != 3u) {
+                    u3Edge = true;
                 }
                 char tag[40];
                 snprintf(tag, sizeof(tag), "[T4 t=%llums]", (unsigned long long)now);
@@ -1856,9 +1980,16 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
 
         dumpRecentEventTrbs("watch", erdp);
 
+        if (u3Edge) {
+            dumpPortPowerStates("T4-U3");
+            dumpSlot1ContextAndEp0Ring("T4-U3", opBase);
+        }
+
         if (ccsEdge) {
             dumpHostSnapshot("T4-ccs-edge", opBase, count);
         } else if (hceEdge) {
+            dumpPortPowerStates("T4-HCE");
+            dumpSlot1ContextAndEp0Ring("T4-HCE", opBase);
             dumpHostSnapshot("T4-HCE", opBase, count);
         }
 
@@ -2206,6 +2337,10 @@ void usbHostWorker(void *, wait_result_t)
         return;
     }
 
+    uint32_t usbDbgArg = 0u;
+    (void)PE_parse_boot_argn("baldur-usbhost-dbg", &usbDbgArg, sizeof(usbDbgArg));
+    const uint32_t usbDbgMask = (usbDbgArg == 1u) ? 0x40000112u : usbDbgArg;
+
     BaldurUsbHostNub *nub = OSTypeAlloc(BaldurUsbHostNub);
     IODeviceMemory *range = IODeviceMemory::withRange(kDwc3Phys, kXhciWindowBytes);
     const OSObject *rangeObj = range;
@@ -2217,6 +2352,9 @@ void usbHostWorker(void *, wait_result_t)
         nub->setName("usb-host0");
         nub->setProperty("bus-number", busNum);
         nub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
+        if (usbDbgMask != 0u) {
+            nub->setProperty("kUSBDebugOptions", uint64_t(usbDbgMask), 32);
+        }
         nubOk = nub->attach(platform);
     }
     OSSafeReleaseNULL(ranges);
@@ -2248,6 +2386,9 @@ void usbHostWorker(void *, wait_result_t)
         setDictStr(table, "IOProviderClass", "BaldurUsbHostNub");
         setDictStr(table, "CFBundleIdentifier", "com.apple.driver.usb.AppleUSBXHCI");
         setDictU32(table, "UsbHostControllerUSB2LPMPolicy", 0u);
+        if (usbDbgMask != 0u) {
+            setDictU32(table, "kUSBDebugOptions", usbDbgMask);
+        }
     }
     const bool initOk = xhci->init(table);
     OSSafeReleaseNULL(table);
