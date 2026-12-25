@@ -1434,16 +1434,17 @@ void maybePinUsb20PortsOn(uint64_t now)
             continue;
         }
         const char *cls = port->getMetaClass()->getClassName();
-        if (!cls || strstr(cls, "20XHCI") == nullptr) {
+        if (!cls || (strcmp(cls, "AppleUSB20XHCIPort") != 0 &&
+                     strcmp(cls, "AppleUSB20XHCITypeCPort") != 0)) {
             continue;
         }
-        const unsigned long curPwr = port->getPowerState();
-        if (curPwr >= 1ul && curPwr < 3ul) {
+        const unsigned curPwr = static_cast<unsigned>(port->getPowerState());
+        if (curPwr >= 1u && curPwr < 3u) {
             const IOReturn rc = port->changePowerStateTo(3ul);
             gLastPinPortMs = now;
-            printf("BALDUR UsbHost: [t=%llums] pin %s@%s changePowerStateTo(3) rc=%#x (pwr=%lu->%lu)\n",
+            printf("BALDUR UsbHost: [t=%llums] pin %s@%s changePowerStateTo(3) rc=%#x (pwr=%u->%u)\n",
                    (unsigned long long)now, cls, port->getLocation() ? port->getLocation() : "?",
-                   (unsigned)rc, curPwr, port->getPowerState());
+                   (unsigned)rc, curPwr, static_cast<unsigned>(port->getPowerState()));
         }
     }
     it->release();
