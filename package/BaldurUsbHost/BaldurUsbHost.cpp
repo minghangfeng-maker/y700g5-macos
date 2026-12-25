@@ -123,6 +123,8 @@ constexpr uint32_t kXhciOpCrcr = 0x18u;
 constexpr uint32_t kXhciOpDcbaap = 0x30u;
 constexpr uint32_t kXhciOpConfig = 0x38u;
 constexpr uint32_t kXhciOpPortBase = 0x400u;
+constexpr uint32_t kXhciOpPortPmsc = 0x404u;
+constexpr uint32_t kXhciOpPortHlpmc = 0x40cu;
 constexpr uint32_t kXhciOpPortStride = 0x10u;
 
 /* xHCI runtime interrupter 0 registers (from RTSOFF) */
@@ -153,6 +155,12 @@ IOMemoryMap *gEvRingMap = nullptr;
 uint64_t gEvRingPagePa = 0ull;
 uintptr_t gEvRingVa = 0;
 uint64_t gLastDumpedErdp = 0ull;
+IOMemoryDescriptor *gTrbPeekMd = nullptr;
+IOMemoryMap *gTrbPeekMap = nullptr;
+uint64_t gTrbPeekPagePa = 0ull;
+uintptr_t gTrbPeekVa = 0;
+IOService *gXhciSvc = nullptr;
+uint32_t gAutoRetry = 0u;
 IOBufferMemoryDescriptor *gSmmuL1Desc = nullptr;
 uintptr_t gDwcVa = 0;
 uintptr_t gQsVa = 0;
@@ -1310,6 +1318,43 @@ bool isValidRamAddr(uint64_t pa)
            (pa >= 0x8c0000000ull && pa < 0xc00000000ull);
 }
 
+bool peekPhysTrb(uint64_t pa, uint32_t out[4])
+{
+    if (pa == 0ull || (pa & 0xfull) != 0ull || !isValidRamAddr(pa)) {
+        return false;
+    }
+    const uint64_t page = pa & ~0xfffull;
+    if (gTrbPeekPagePa != page || !gTrbPeekVa) {
+        OSSafeReleaseNULL(gTrbPeekMap);
+        OSSafeReleaseNULL(gTrbPeekMd);
+        gTrbPeekPagePa = 0ull;
+        gTrbPeekVa = 0;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            page, 0x1000u,
+            static_cast<IOOptionBits>(kIODirectionIn) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            TASK_NULL);
+        IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+        if (!map) {
+            OSSafeReleaseNULL(md);
+            return false;
+        }
+        gTrbPeekMd = md;
+        gTrbPeekMap = map;
+        gTrbPeekPagePa = page;
+        gTrbPeekVa = (uintptr_t)map->getVirtualAddress();
+    }
+    const uint32_t off = (uint32_t)(pa - page);
+    if (off + 16u > 0x1000u) {
+        return false;
+    }
+    const volatile uint32_t *trb = reinterpret_cast<const volatile uint32_t *>(gTrbPeekVa + off);
+    out[0] = trb[0];
+    out[1] = trb[1];
+    out[2] = trb[2];
+    out[3] = trb[3];
+    return true;
+}
+
 void dumpRecentEventTrbs(const char *tag, uint64_t erdpFull)
 {
     const uint64_t erdp = erdpFull & ~0xfull;
@@ -1365,9 +1410,18 @@ void dumpRecentEventTrbs(const char *tag, uint64_t erdpFull)
         const uint32_t epId = (w3 >> 16) & 0x1fu;
         const uint32_t slotId = (w3 >> 24) & 0xffu;
         const uint64_t param = (uint64_t)w0 | ((uint64_t)w1 << 32);
-        printf("BALDUR UsbHost: EVTRB[%s] @%#llx type=%u cc=%u slot=%u ep=%u len=%u cyc=%u param=%#llx ctl=%08x\n",
-               tag ? tag : "?", (unsigned long long)addr, trbType, cc, slotId, epId, len, cyc,
-               (unsigned long long)param, w3);
+        uint32_t src[4] = {0u, 0u, 0u, 0u};
+        if ((trbType == 32u || trbType == 33u) && peekPhysTrb(param, src)) {
+            const uint32_t srcType = (src[3] >> 10) & 0x3fu;
+            const uint32_t bsr = (src[3] >> 9) & 1u;
+            printf("BALDUR UsbHost: EVTRB[%s] @%#llx t=%u cc=%u s=%u ep=%u len=%u p=%#llx src(t=%u bsr=%u w0=%08x w1=%08x w3=%08x)\n",
+                   tag ? tag : "?", (unsigned long long)addr, trbType, cc, slotId, epId, len,
+                   (unsigned long long)param, srcType, bsr, src[0], src[1], src[3]);
+        } else {
+            printf("BALDUR UsbHost: EVTRB[%s] @%#llx t=%u cc=%u s=%u ep=%u len=%u cyc=%u p=%#llx ctl=%08x\n",
+                   tag ? tag : "?", (unsigned long long)addr, trbType, cc, slotId, epId, len, cyc,
+                   (unsigned long long)param, w3);
+        }
     }
 }
 
@@ -1446,28 +1500,31 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
         }
         uint64_t r64 = 0ull, w64 = 0ull, erdpSup = 0ull;
         baldur_xhcihost_mmio64_stats(&r64, &w64, &erdpSup);
-        printf("BALDUR UsbHost: [SNAP %s] OP(CMD=%08x STS=%08x PGSZ=%08x CFG=%08x CRCR=%#llx DCBAAP=%#llx) "
-               "RT0(IMAN=%08x IMOD=%08x ERSTSZ=%u ERSTBA=%#llx ERDP=%#llx) "
-               "irq(hw=%llu del=%llu poll=%u en=%u strm=%u reg=%u/%#x enC=%u/%#x) mmio64(r=%llu w=%llu sup=%llu) fam=%#x res=%s\n",
+        const int32_t pwrState = gXhciSvc ? (int32_t)gXhciSvc->getPowerState() : -1;
+        printf("BALDUR UsbHost: [SNAP %s] OP(CMD=%08x STS=%08x PGSZ=%08x CFG=%08x CRCR=%#llx DCBAAP=%#llx)\n",
                stage ? stage : "?", cmd, sts, pgsz, cfg,
-               (unsigned long long)crcr, (unsigned long long)dcbaap,
-               iman, imod, erstsz, (unsigned long long)erstba, (unsigned long long)erdp,
+               (unsigned long long)crcr, (unsigned long long)dcbaap);
+        printf("BALDUR UsbHost: [SNAP %s] RT0(IMAN=%08x IMOD=%08x ERSTSZ=%u ERSTBA=%#llx ERDP=%#llx) "
+               "irq(hw=%llu del=%llu poll=%u en=%u reg=%u/%#x) mmio64(r=%llu w=%llu sup=%llu) pwr=%d fam=%#x res=%s\n",
+               stage ? stage : "?", iman, imod, erstsz, (unsigned long long)erstba, (unsigned long long)erdp,
                (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
                (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
                __atomic_load_n(&gIrq.polled, __ATOMIC_RELAXED),
                __atomic_load_n(&gIrq.enabled, __ATOMIC_RELAXED),
-               __atomic_load_n(&gIrq.stormCount, __ATOMIC_RELAXED),
                __atomic_load_n(&gIrq.regCalls, __ATOMIC_RELAXED),
                (unsigned)__atomic_load_n(&gIrq.lastRegRc, __ATOMIC_RELAXED),
-               __atomic_load_n(&gIrq.enCalls, __ATOMIC_RELAXED),
-               (unsigned)__atomic_load_n(&gIrq.lastEnRc, __ATOMIC_RELAXED),
                (unsigned long long)r64, (unsigned long long)w64, (unsigned long long)erdpSup,
-               (unsigned)gUsbFamilyRc, gUsbResourcesName);
+               pwrState, (unsigned)gUsbFamilyRc, gUsbResourcesName);
 
         const uint32_t count = maxPorts < 16u ? maxPorts : 16u;
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t psc = rd32(opBase + kXhciOpPortBase + kXhciOpPortStride * i);
+            const uint32_t pmsc = rd32(opBase + kXhciOpPortPmsc + kXhciOpPortStride * i);
+            const uint32_t hlpmc = rd32(opBase + kXhciOpPortHlpmc + kXhciOpPortStride * i);
             dumpPortscLine(stage ? stage : "SNAP", i, psc, psc, false);
+            printf("BALDUR UsbHost: [SNAP %s] port%u(%s) PMSC=%08x(HLE=%u L1S=%u) HLPMC=%08x\n",
+                   stage ? stage : "?", i + 1u, portProtoTag(i), pmsc,
+                   (pmsc >> 16) & 1u, pmsc & 7u, hlpmc);
         }
         dumpRecentEventTrbs(stage ? stage : "SNAP", erdp);
     }
@@ -1568,8 +1625,18 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
     wr32(gDwcVa + kDwcGctl, gctl);
     dsbSy();
 
-    /* 6. Set GUCTL (0xc12c) HSTINAUTORETRY (bit 14); set GUCTL1 (0xc11c) RESUME_OPMODE_HS_HOST (bit 10). */
-    wr32(gDwcVa + kDwcGuctl, rd32(gDwcVa + kDwcGuctl) | (1u << 14));
+    /* 6. Configure GUCTL (0xc12c) HSTINAUTORETRY (bit 14, default OFF so IN errors
+     * surface real xHCI completion codes instead of wedging EP0/Stop-EP -> HCE);
+     * set GUCTL1 (0xc11c) RESUME_OPMODE_HS_HOST (bit 10). */
+    gAutoRetry = 0u;
+    (void)PE_parse_boot_argn("baldur-usbhost-autoretry", &gAutoRetry, sizeof(gAutoRetry));
+    uint32_t guctl = rd32(gDwcVa + kDwcGuctl);
+    if (gAutoRetry) {
+        guctl |= (1u << 14);
+    } else {
+        guctl &= ~(1u << 14);
+    }
+    wr32(gDwcVa + kDwcGuctl, guctl);
     dsbSy();
     wr32(gDwcVa + kDwcGuctl1, rd32(gDwcVa + kDwcGuctl1) | (1u << 10));
     dsbSy();
@@ -2175,11 +2242,12 @@ void usbHostWorker(void *, wait_result_t)
         return;
     }
 
-    OSDictionary *table = OSDictionary::withCapacity(4);
+    OSDictionary *table = OSDictionary::withCapacity(6);
     if (table) {
         setDictStr(table, "IOClass", "BaldurXhciHost");
         setDictStr(table, "IOProviderClass", "BaldurUsbHostNub");
         setDictStr(table, "CFBundleIdentifier", "com.apple.driver.usb.AppleUSBXHCI");
+        setDictU32(table, "UsbHostControllerUSB2LPMPolicy", 0u);
     }
     const bool initOk = xhci->init(table);
     OSSafeReleaseNULL(table);
@@ -2205,7 +2273,7 @@ void usbHostWorker(void *, wait_result_t)
         return;
     }
     xhci->registerService();
-    xhci->release();
+    gXhciSvc = xhci; /* keep retained reference for read-only getPowerState() diagnostics */
     nub->release();
     gUsbHostStep = "active";
     gUsbHostErr = 0u;
