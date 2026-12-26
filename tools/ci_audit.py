@@ -117,6 +117,7 @@ EXPECTED_ARCHIVES = [
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
+    "build-baldur-wifi.py",
 ]
 
 BALDUR_ARCHIVE_SCRIPTS = (
@@ -129,6 +130,7 @@ BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
+    "build-baldur-wifi.py",
 )
 
 M3_LD_ARCHIVES = (
@@ -140,6 +142,7 @@ M3_LD_ARCHIVES = (
     "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
     "{tree}/build/baldur-touch/libBaldurTouch.a",
     "{tree}/build/baldur-usbhost/libBaldurUsbHost.a",
+    "{tree}/build/baldur-wifi/libBaldurWifi.a",
 )
 
 M3_CFLAGS = (
@@ -151,6 +154,7 @@ M3_CFLAGS = (
     "-DXNU_BALDUR_A840=1",
     "-DXNU_BALDUR_TOUCH=1",
     "-DXNU_BALDUR_USBHOST=1",
+    "-DXNU_BALDUR_WIFI=1",
 )
 
 M3_KCONFIG = (
@@ -188,6 +192,7 @@ M3_PKG_DIRS = (
     "package/BaldurSoftMetal",
     "package/BaldurTouch",
     "package/BaldurUsbHost",
+    "package/BaldurWifi",
 )
 M3_PKG_FILES = (
     "scripts/build-baldur-source-storage.py",
@@ -200,6 +205,7 @@ M3_PKG_FILES = (
     "scripts/build-baldur-touch.py",
     "scripts/baldur_xhci_abi.py",
     "scripts/build-baldur-usbhost.py",
+    "scripts/build-baldur-wifi.py",
     "scripts/legacy-display-26C5035r.json",
     "scripts/net-ether-26C5035r.json",
 )
@@ -218,6 +224,7 @@ M3_STRONG_SYMBOLS = (
     ("package/BaldurUsbCdc", "baldur_usb_cdc_smmu_bypass"),
     ("package/BaldurTouch", "native_baldur_touch_start"),
     ("package/BaldurUsbHost", "native_baldur_usbhost_start"),
+    ("package/BaldurWifi", "native_baldur_wifi_start"),
 )
 
 EARLY_CONSOLE_FALLBACK_SYMBOLS = (
@@ -238,9 +245,11 @@ RESIDUE_SCOPE = (
     "package/BaldurMacos27Services",
     "package/BaldurTouch",
     "package/BaldurUsbHost",
+    "package/BaldurWifi",
     "scripts/build-baldur-gop-display.py",
     "scripts/build-baldur-touch.py",
     "scripts/build-baldur-usbhost.py",
+    "scripts/build-baldur-wifi.py",
     "scripts/pack-m3-stage2-boot.py",
     "tools/baldur_bootargs.py",
     "tools/ci_audit.py",
@@ -275,6 +284,7 @@ WORKFLOW_BALDUR_ARCHIVES = (
     "libBaldurGopDisplay.a",
     "libBaldurTouch.a",
     "libBaldurUsbHost.a",
+    "libBaldurWifi.a",
 )
 
 M3_ARTIFACTS = (
@@ -706,7 +716,8 @@ def check_m3_packages(root: Path, skip_m3_pkgs: bool, errors: list[str]) -> None
 
     for script in ("build-baldur-source-storage.py", "build-baldur-macos27-services.py",
                    "build-baldur-a840.py", "build-baldur-gop-display.py",
-                   "build-baldur-touch.py", "build-baldur-usbhost.py"):
+                   "build-baldur-touch.py", "build-baldur-usbhost.py",
+                   "build-baldur-wifi.py"):
         text = read_text(root / "scripts" / script)
         if "coalesce_weak_for_fixup_chains" not in text:
             errors.append(f"scripts/{script} does not call coalesce_weak_for_fixup_chains()")

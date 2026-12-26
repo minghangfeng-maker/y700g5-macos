@@ -179,7 +179,7 @@ jobs:
           cp "${archives[@]}" out/upload/archives/
           expected=(libBaldurArmCpu.a libBaldurEarlyConsole.a libBaldurUsbCdc.a \
             libBaldurSourceStorage.a libBaldurMacos27Services.a libBaldurA840.a \
-            libBaldurGopDisplay.a libBaldurTouch.a libBaldurUsbHost.a)
+            libBaldurGopDisplay.a libBaldurTouch.a libBaldurUsbHost.a libBaldurWifi.a)
           for name in "${expected[@]}"; do
             if [ ! -f "out/upload/archives/$name" ]; then
               echo "missing libBaldur archive: $name" >&2

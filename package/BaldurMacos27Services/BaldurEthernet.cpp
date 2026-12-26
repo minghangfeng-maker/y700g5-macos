@@ -401,6 +401,11 @@ extern "C" void baldur_ethernet_probe(void)
         printf("BALDUR Ethernet: disabled by en0=0\n");
         return;
     }
+    uint32_t wifiMode = 0;
+    if (PE_parse_boot_argn("baldur-wifi", &wifiMode, sizeof(wifiMode)) && wifiMode == 1u) {
+        printf("BALDUR Ethernet: yielding en0 to BaldurWifi (baldur-wifi=1)\n");
+        return;
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(ethernetWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

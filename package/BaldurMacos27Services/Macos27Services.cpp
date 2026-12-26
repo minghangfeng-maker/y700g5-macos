@@ -29,6 +29,9 @@ extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_usbhost_start(void) __attribute__((weak_import));
+extern "C" void native_baldur_wifi_start(void) __attribute__((weak_import));
+extern "C" void baldur_wifi_diag(uint32_t *outPhase, const char **outStep, int *outErr,
+                                 uint32_t *outBss, uint32_t *outState) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
 extern "C" int baldur_a840_accel_ready(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_chip_id(void) __attribute__((weak_import));
@@ -210,12 +213,19 @@ void m45DiagThread(void *)
         }
         const int cReady = baldur_usb_cdc_ready();
         const int cPc = (cReady && baldur_usb_cdc_pc_connected) ? baldur_usb_cdc_pc_connected() : 0;
+        uint32_t wPhase = 0, wBss = 0, wState = 0;
+        const char *wStep = "off";
+        int wErr = 0;
+        if (baldur_wifi_diag) {
+            baldur_wifi_diag(&wPhase, &wStep, &wErr, &wBss, &wState);
+        }
         printf("BALDUR M45-DIAG#%u: cdc=%d(%s,pc=%d,tr=%u:%x/%x) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
-               "usbhost=%s(e=%x,p=%u/%u,sc=%08x) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
+               "usbhost=%s(e=%x,p=%u/%u,sc=%08x) wifi=p%u(%s,e=%d,bss=%u,st=%u) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
                i + 1u, cReady, cErr ? cErr : "ok", cPc, cEv, cA, cB,
                tStep ? tStep : "?", tErr, tTrim,
                (unsigned long long)tPkt, (unsigned long long)tRpt,
                uStep ? uStep : "?", uErr, uPort, uPorts, uSc,
+               wPhase, wStep ? wStep : "?", wErr, wBss, wState,
                gRot, (unsigned long long)gFrm, (unsigned long long)gXfr,
                (unsigned long long)gRej);
     }
@@ -321,6 +331,10 @@ extern "C" void native_baldur_services_start(void)
 
     if (native_baldur_usbhost_start) {
         native_baldur_usbhost_start();
+    }
+
+    if (native_baldur_wifi_start) {
+        native_baldur_wifi_start();
     }
 
     if (baldur_ethernet_probe) {

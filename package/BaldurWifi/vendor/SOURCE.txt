@@ -1,0 +1,3 @@
+Ported from https://github.com/u0er/unixnu-wcn7860-wifidriver (rev 0452)
+Adapted for Xiaomi 17 (pudding / SM8850 / WCN7860 Peach v2) on iPadOS 17.7.11 (21H461).
+Stock Qualcomm/Xiaomi firmware binaries are NOT redistributed; see proprietary-files.txt.

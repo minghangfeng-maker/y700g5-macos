@@ -45,6 +45,7 @@ archives = [
   "build-baldur-gop-display.py",
   "build-baldur-touch.py",
   "build-baldur-usbhost.py",
+  "build-baldur-wifi.py",
 ]
 
 [package.defconfig]
