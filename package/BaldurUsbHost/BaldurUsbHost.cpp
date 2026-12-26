@@ -16,6 +16,7 @@
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
@@ -226,33 +227,59 @@ XhciCapDiag gXhciCap = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, {0}};
 OSReturn gUsbFamilyRc = 0;
 char gUsbResourcesName[48] = "none";
 
-struct PolledIrqState {
+constexpr uint32_t kNumIrqSources = 3u; /* 0=primary (IR0), 1=io (IR1), 2=isochronous (IR2) */
+
+struct IrqSlot {
     IOInterruptAction action;
     OSObject *target;
     void *refCon;
     IOService *nub;
-    volatile uint32_t enabled;
-    volatile uint32_t inFlight;
+    uint32_t registered;
+    uint32_t enabled;
+    uint32_t closing;
+    uint32_t dispatching;
+    uint32_t workloopPending;
+    uint32_t inFlight;
+    uint32_t generation;
+    uint32_t regCalls;
+    uint32_t enCalls;
+    uint32_t disCalls;
+    uint64_t deliveredHw;
+    uint64_t deliveredPoll;
+    uint64_t ieZeroPending;
+};
+
+struct IrqHubState {
+    IOSimpleLock *lock;
+    IrqSlot slots[kNumIrqSources];
     volatile uint32_t closed;
     volatile uint32_t pollThreadStarted;
+    volatile uint32_t pollThreadFailed;
     volatile uint32_t hwAttached;
     volatile uint32_t hwTried;
+    volatile uint32_t hwMasked;
     volatile uint32_t polled;
-    volatile uint32_t stormCount;
-    volatile uint64_t stormWindowStart;
-    volatile uint64_t stormWindowTicks;
-    volatile uint64_t delivered;
+    uint32_t stormCount;
+    uint32_t consecNoWork;
+    uint64_t stormWindowStart;
+    uint64_t stormWindowTicks;
     volatile uint64_t hwEntries;
-    volatile uint32_t regCalls;
-    volatile uint32_t enCalls;
-    volatile uint32_t disCalls;
+    uint64_t strays;
     volatile int32_t lastRegRc;
     volatile int32_t lastEnRc;
 };
-PolledIrqState gIrq = {
-    nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-};
+IrqHubState gIrq = {};
 uint32_t gIrqWaitToken = 0;
+
+uint64_t irqTotalDelivered(void)
+{
+    uint64_t total = 0ull;
+    for (uint32_t s = 0u; s < kNumIrqSources; ++s) {
+        total += __atomic_load_n(&gIrq.slots[s].deliveredHw, __ATOMIC_RELAXED);
+        total += __atomic_load_n(&gIrq.slots[s].deliveredPoll, __ATOMIC_RELAXED);
+    }
+    return total;
+}
 
 inline uint32_t rd32(uintptr_t addr)
 {
@@ -301,92 +328,268 @@ bool mapMmioRange(uint64_t physAddr, uint32_t bytes, IOMemoryMap **outMap, uintp
     return true;
 }
 
+bool interrupterPending(uint32_t s, bool *outIeZero)
+{
+    if (outIeZero) {
+        *outIeZero = false;
+    }
+    if (s >= kNumIrqSources || !gDwcVa || gXhciCap.rtsoff == 0u) {
+        return false;
+    }
+    const uint32_t off = gXhciCap.rtsoff + 0x20u + 0x20u * s;
+    if (off + 0x20u > kDwc3MapBytes) {
+        return false;
+    }
+    const uintptr_t ir = gDwcVa + off;
+    if (rd32(ir + 0x08u) == 0u) { /* ERSTSZ == 0: ring not initialized yet */
+        return false;
+    }
+    const uint32_t iman = rd32(ir + 0x00u);
+    const uint32_t erdpLo = rd32(ir + 0x18u);
+    const bool pend = ((iman & 1u) != 0u) || ((erdpLo & 8u) != 0u);
+    if (!pend) {
+        return false;
+    }
+    if ((iman & 2u) == 0u) { /* IE == 0 */
+        if (outIeZero) {
+            *outIeZero = true;
+        }
+        return false;
+    }
+    return true;
+}
+
+void recomputeGicMaskLocked(void)
+{
+    if (!gIrq.hwAttached || !armcpu_spi_mask) {
+        return;
+    }
+    bool anyEnabled = false;
+    bool anyWorkloopPending = false;
+    bool anyDispatching = false;
+    for (uint32_t s = 0u; s < kNumIrqSources; ++s) {
+        const IrqSlot &sl = gIrq.slots[s];
+        if (sl.registered && sl.enabled && !sl.closing) {
+            anyEnabled = true;
+        }
+        if (sl.workloopPending) {
+            anyWorkloopPending = true;
+        }
+        if (sl.dispatching) {
+            anyDispatching = true;
+        }
+    }
+    const bool wantMasked = (gIrq.closed != 0u) || (gIrq.polled != 0u) ||
+                            !anyEnabled || anyWorkloopPending || anyDispatching;
+    if (wantMasked != (gIrq.hwMasked != 0u)) {
+        (void)armcpu_spi_mask(kDwc3GicIntid, wantMasked);
+        gIrq.hwMasked = wantMasked ? 1u : 0u;
+    }
+}
+
+bool dispatchOneSlot(uint32_t s, bool fromHwIrq, bool requirePending)
+{
+    if (s >= kNumIrqSources || !gIrq.lock) {
+        return false;
+    }
+    const IOInterruptState irqState = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+    IrqSlot &sl = gIrq.slots[s];
+    if (gIrq.closed || !sl.registered || !sl.enabled || sl.closing || sl.dispatching || !sl.action) {
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, irqState);
+        return false;
+    }
+    if (requirePending) {
+        bool ieZero = false;
+        if (!interrupterPending(s, &ieZero)) {
+            if (ieZero) {
+                ++sl.ieZeroPending;
+            }
+            IOSimpleLockUnlockEnableInterrupt(gIrq.lock, irqState);
+            return false;
+        }
+    }
+    sl.dispatching = 1u;
+    ++sl.inFlight;
+    const IOInterruptAction act = sl.action;
+    OSObject *const tgt = sl.target;
+    void *const rc = sl.refCon;
+    IOService *const n = sl.nub;
+    recomputeGicMaskLocked();
+    /* Release spinlock while keeping local IRQs disabled: Apple's level filter
+     * synchronously calls disableInterrupt(s) when returning true. */
+    IOSimpleLockUnlock(gIrq.lock);
+
+    act(tgt, rc, n, (int)s);
+
+    IOSimpleLockLock(gIrq.lock);
+    sl.dispatching = 0u;
+    if (sl.inFlight > 0u) {
+        --sl.inFlight;
+    }
+    if (fromHwIrq) {
+        ++sl.deliveredHw;
+    } else {
+        ++sl.deliveredPoll;
+    }
+    recomputeGicMaskLocked();
+    IOSimpleLockUnlockEnableInterrupt(gIrq.lock, irqState);
+    return true;
+}
+
 void xhciPrimaryIrq(void *)
 {
     __atomic_add_fetch(&gIrq.hwEntries, 1u, __ATOMIC_RELAXED);
+    if (!gIrq.lock) {
+        if (armcpu_spi_mask) {
+            (void)armcpu_spi_mask(kDwc3GicIntid, true);
+        }
+        return;
+    }
+
+    bool wakePoll = false;
+    bool abortNow = false;
+    const IOInterruptState irqState = IOSimpleLockLockDisableInterrupt(gIrq.lock);
     const uint64_t now = mach_absolute_time();
-    if (gIrq.stormWindowTicks != 0) {
-        const uint64_t winStart = __atomic_load_n(&gIrq.stormWindowStart, __ATOMIC_RELAXED);
-        if (now - winStart > gIrq.stormWindowTicks) {
-            __atomic_store_n(&gIrq.stormWindowStart, now, __ATOMIC_RELAXED);
-            __atomic_store_n(&gIrq.stormCount, 1u, __ATOMIC_RELAXED);
-        } else if (__atomic_add_fetch(&gIrq.stormCount, 1u, __ATOMIC_RELAXED) >= 20000u) {
-            if (armcpu_spi_mask) {
-                (void)armcpu_spi_mask(kDwc3GicIntid, true);
+    if (gIrq.stormWindowTicks != 0ull) {
+        if (now - gIrq.stormWindowStart > gIrq.stormWindowTicks) {
+            gIrq.stormWindowStart = now;
+            gIrq.stormCount = 1u;
+        } else if (++gIrq.stormCount >= 20000u) {
+            if (!gIrq.polled) {
+                gIrq.polled = 1u;
+                wakePoll = true;
             }
-            if (!__atomic_exchange_n(&gIrq.polled, 1u, __ATOMIC_ACQ_REL)) {
-                thread_wakeup((event_t)&gIrqWaitToken);
-            }
-            return;
+            recomputeGicMaskLocked();
+            abortNow = true;
         }
     }
-    if (__atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST) ||
-        !__atomic_load_n(&gIrq.enabled, __ATOMIC_SEQ_CST)) {
-        if (armcpu_spi_mask) {
-            (void)armcpu_spi_mask(kDwc3GicIntid, true);
-        }
+    if (!abortNow && (gIrq.closed || gIrq.polled)) {
+        recomputeGicMaskLocked();
+        abortNow = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(gIrq.lock, irqState);
+    if (wakePoll) {
+        thread_wakeup((event_t)&gIrqWaitToken);
+    }
+    if (abortNow) {
         return;
     }
-    IOInterruptAction liveAct = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE);
-    if (!liveAct) {
-        if (armcpu_spi_mask) {
-            (void)armcpu_spi_mask(kDwc3GicIntid, true);
+
+    bool deliveredAny = false;
+    for (uint32_t s = 0u; s < kNumIrqSources; ++s) {
+        if (dispatchOneSlot(s, true, true)) {
+            deliveredAny = true;
         }
+    }
+
+    if (deliveredAny) {
+        const IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        gIrq.consecNoWork = 0u;
+        recomputeGicMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st2);
         return;
     }
-    __atomic_add_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
-    liveAct(gIrq.target, gIrq.refCon, gIrq.nub, 0);
-    __atomic_add_fetch(&gIrq.delivered, 1u, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
+
+    /* No interrupter had IP|EHB with IE=1: bounded stray fallback to slot 0. */
+    bool tripNoProgress = false;
+    {
+        const IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        ++gIrq.strays;
+        if (++gIrq.consecNoWork >= 64u) {
+            if (!gIrq.polled) {
+                gIrq.polled = 1u;
+                tripNoProgress = true;
+            }
+            recomputeGicMaskLocked();
+        }
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st2);
+    }
+    if (tripNoProgress) {
+        thread_wakeup((event_t)&gIrqWaitToken);
+        return;
+    }
+    (void)dispatchOneSlot(0u, true, false);
 }
 
 void pollIrqWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "baldur-usbhost-irq");
     for (;;) {
-        const uint32_t polled = __atomic_load_n(&gIrq.polled, __ATOMIC_ACQUIRE);
-        const uint32_t closed = __atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST);
-        const uint32_t enabled = __atomic_load_n(&gIrq.enabled, __ATOMIC_SEQ_CST);
-        const IOInterruptAction act = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE);
-        if (!polled || closed || !enabled || !act) {
+        bool needRun = false;
+        bool fullPolled = false;
+        if (gIrq.lock) {
+            const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+            fullPolled = (gIrq.polled != 0u);
+            if (!gIrq.closed) {
+                if (fullPolled) {
+                    needRun = (gIrq.slots[0].enabled && !gIrq.slots[0].closing) ||
+                              (gIrq.slots[1].enabled && !gIrq.slots[1].closing);
+                } else {
+                    /* Even when GIC SPI 133 is active for IR0, poll IR1 (slot 1) on IP|EHB
+                     * so Qualcomm DWC3 secondary/GSI interrupters never stall waiting for timeout. */
+                    needRun = (gIrq.slots[1].enabled && !gIrq.slots[1].closing);
+                }
+            }
+            IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        }
+        if (!needRun) {
             assert_wait_timeout((event_t)&gIrqWaitToken, THREAD_UNINT, 250u, NSEC_PER_MSEC);
             thread_block(THREAD_CONTINUE_NULL);
             continue;
         }
         IOSleep(1u);
-        const boolean_t wasInt = ml_set_interrupts_enabled(FALSE);
-        __atomic_add_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
-        IOInterruptAction liveAct = nullptr;
-        OSObject *tgt = nullptr;
-        void *rc = nullptr;
-        IOService *n = nullptr;
-        if (!__atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST) &&
-            __atomic_load_n(&gIrq.enabled, __ATOMIC_SEQ_CST)) {
-            liveAct = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE);
-            tgt = gIrq.target;
-            rc = gIrq.refCon;
-            n = gIrq.nub;
+        if (fullPolled) {
+            (void)dispatchOneSlot(0u, false, true);
         }
-        if (liveAct) {
-            liveAct(tgt, rc, n, 0);
-            __atomic_add_fetch(&gIrq.delivered, 1u, __ATOMIC_RELAXED);
-        }
-        __atomic_sub_fetch(&gIrq.inFlight, 1u, __ATOMIC_SEQ_CST);
-        ml_set_interrupts_enabled(wasInt);
+        (void)dispatchOneSlot(1u, false, true);
     }
 }
 
-void ensurePollThreadStarted(void)
+bool ensurePollThreadStarted(void)
 {
     if (__atomic_exchange_n(&gIrq.pollThreadStarted, 1u, __ATOMIC_ACQ_REL)) {
-        return;
+        return __atomic_load_n(&gIrq.pollThreadFailed, __ATOMIC_ACQUIRE) == 0u;
     }
     thread_t t = nullptr;
     if (kernel_thread_start(pollIrqWorker, nullptr, &t) == KERN_SUCCESS) {
         thread_deallocate(t);
-    } else {
-        __atomic_store_n(&gIrq.pollThreadStarted, 0u, __ATOMIC_RELEASE);
-        printf("BALDUR UsbHost: failed to start polled IRQ thread\n");
+        __atomic_store_n(&gIrq.pollThreadFailed, 0u, __ATOMIC_RELEASE);
+        return true;
+    }
+    __atomic_store_n(&gIrq.pollThreadFailed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIrq.pollThreadStarted, 0u, __ATOMIC_RELEASE);
+    printf("BALDUR UsbHost: failed to start polled IRQ thread\n");
+    return false;
+}
+
+void quiesceAllIrqSlots(void)
+{
+    if (!gIrq.lock) {
+        return;
+    }
+    {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        gIrq.closed = 1u;
+        for (uint32_t s = 0u; s < kNumIrqSources; ++s) {
+            gIrq.slots[s].closing = 1u;
+            gIrq.slots[s].enabled = 0u;
+            gIrq.slots[s].workloopPending = 0u;
+        }
+        recomputeGicMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+    }
+    thread_wakeup((event_t)&gIrqWaitToken);
+    for (unsigned i = 0u; i < 5000u; ++i) {
+        uint32_t active = 0u;
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        for (uint32_t s = 0u; s < kNumIrqSources; ++s) {
+            active += gIrq.slots[s].inFlight;
+        }
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        if (active == 0u) {
+            break;
+        }
+        IOSleep(1u);
     }
 }
 
@@ -1158,7 +1361,7 @@ uint32_t checkSmmuFault(const char *stage, uint32_t usbcmd, uint32_t usbsts)
                gSmmuDiag.mode, gSmmuDiag.bank, fsr, (unsigned long long)far, fsynr0,
                usbcmd, usbsts,
                (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
-               (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
+               (unsigned long long)irqTotalDelivered(),
                __atomic_load_n(&gIrq.polled, __ATOMIC_RELAXED));
         wr32(gSmmuCbVa + 0x58u, fsr);
         dsbSy();
@@ -1756,13 +1959,19 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
                stage ? stage : "?", cmd, sts, pgsz, cfg,
                (unsigned long long)crcr, (unsigned long long)dcbaap);
         printf("BALDUR UsbHost: [SNAP %s] RT0(IMAN=%08x IMOD=%08x ERSTSZ=%u ERSTBA=%#llx ERDP=%#llx) "
-               "irq(hw=%llu del=%llu poll=%u en=%u reg=%u/%#x) mmio64(r=%llu w=%llu sup=%llu) pwr=%d fam=%#x res=%s\n",
+               "irq(hw=%llu del=%llu/%llu/%llu p=%llu/%llu stray=%llu poll=%u en=%u%u%u reg=%u%u%u/%#x) "
+               "mmio64(r=%llu w=%llu sup=%llu) pwr=%d fam=%#x res=%s\n",
                stage ? stage : "?", iman, imod, erstsz, (unsigned long long)erstba, (unsigned long long)erdp,
                (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
-               (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.slots[0].deliveredHw, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.slots[1].deliveredHw, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.slots[2].deliveredHw, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.slots[0].deliveredPoll, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.slots[1].deliveredPoll, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&gIrq.strays, __ATOMIC_RELAXED),
                __atomic_load_n(&gIrq.polled, __ATOMIC_RELAXED),
-               __atomic_load_n(&gIrq.enabled, __ATOMIC_RELAXED),
-               __atomic_load_n(&gIrq.regCalls, __ATOMIC_RELAXED),
+               gIrq.slots[0].enabled, gIrq.slots[1].enabled, gIrq.slots[2].enabled,
+               gIrq.slots[0].regCalls, gIrq.slots[1].regCalls, gIrq.slots[2].regCalls,
                (unsigned)__atomic_load_n(&gIrq.lastRegRc, __ATOMIC_RELAXED),
                (unsigned long long)r64, (unsigned long long)w64, (unsigned long long)erdpSup,
                pwrState, (unsigned)gUsbFamilyRc, gUsbResourcesName);
@@ -2113,11 +2322,14 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
                                  (curPolled != prevPolled);
         if (anyPortChanged || ctrlChanged) {
             printf("BALDUR UsbHost: [T4 t=%llums] cmd=%08x sts=%08x cfg=%08x iman=%08x erdp=%#llx "
-                   "mux=%08x/%08x(in=%u) irq(hw=%llu del=%llu poll=%u)\n",
+                   "mux=%08x/%08x(in=%u) irq(hw=%llu del=%llu/%llu p=%llu/%llu poll=%u)\n",
                    (unsigned long long)now, usbcmd, usbsts, rd32(opBase + kXhciOpConfig),
                    iman, (unsigned long long)erdp, muxCfg, muxIo, muxIo & 1u,
                    (unsigned long long)__atomic_load_n(&gIrq.hwEntries, __ATOMIC_RELAXED),
-                   (unsigned long long)__atomic_load_n(&gIrq.delivered, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gIrq.slots[0].deliveredHw, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gIrq.slots[1].deliveredHw, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gIrq.slots[0].deliveredPoll, __ATOMIC_RELAXED),
+                   (unsigned long long)__atomic_load_n(&gIrq.slots[1].deliveredPoll, __ATOMIC_RELAXED),
                    curPolled);
             prevCmd = usbcmd;
             prevStsFiltered = stsFiltered;
@@ -2183,7 +2395,7 @@ OSDefineMetaClassAndStructors(BaldurUsbHostNub, IOService)
 
 IOReturn BaldurUsbHostNub::getInterruptType(int source, int *interruptType)
 {
-    if (source != 0 || !interruptType) {
+    if (source < 0 || source >= (int)kNumIrqSources || !interruptType) {
         return kIOReturnNoInterrupt;
     }
     *interruptType = kIOInterruptTypeLevel;
@@ -2193,115 +2405,181 @@ IOReturn BaldurUsbHostNub::getInterruptType(int source, int *interruptType)
 IOReturn BaldurUsbHostNub::registerInterrupt(
     int source, OSObject *target, IOInterruptAction handler, void *refCon)
 {
-    __atomic_add_fetch(&gIrq.regCalls, 1u, __ATOMIC_RELAXED);
-    if (source != 0 || !handler) {
+    if (source < 0 || source >= (int)kNumIrqSources || !handler || !gIrq.lock) {
         __atomic_store_n(&gIrq.lastRegRc, (int32_t)kIOReturnNoInterrupt, __ATOMIC_RELAXED);
         return kIOReturnNoInterrupt;
     }
-    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr) {
-        __atomic_store_n(&gIrq.lastRegRc, (int32_t)kIOReturnNoResources, __ATOMIC_RELAXED);
-        return kIOReturnNoResources;
-    }
-    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
+    const uint32_t s = (uint32_t)source;
+
     if (!__atomic_exchange_n(&gIrq.hwTried, 1u, __ATOMIC_ACQ_REL)) {
         uint32_t wantHwIrq = 1u;
         (void)PE_parse_boot_argn("baldur-usbhost-irq", &wantHwIrq, sizeof(wantHwIrq));
         if (wantHwIrq && armcpu_spi_attach && armcpu_spi_mask) {
-            uint64_t winTicks = 0;
+            uint64_t winTicks = 0ull;
             nanoseconds_to_absolutetime(100ull * 1000000ull, &winTicks);
-            gIrq.stormWindowTicks = winTicks;
-            gIrq.stormWindowStart = mach_absolute_time();
-            gIrq.stormCount = 0u;
-            uint32_t rb = 0;
-            uint64_t router = 0;
+            {
+                const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+                gIrq.stormWindowTicks = winTicks;
+                gIrq.stormWindowStart = mach_absolute_time();
+                gIrq.stormCount = 0u;
+                gIrq.consecNoWork = 0u;
+                IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+            }
+            uint32_t rb = 0u;
+            uint64_t router = 0ull;
             const IOReturn rc = armcpu_spi_attach(kDwc3GicIntid, false, xhciPrimaryIrq, nullptr, &rb, &router);
             if (rc == kIOReturnSuccess) {
+                const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
                 (void)armcpu_spi_mask(kDwc3GicIntid, true);
-                __atomic_store_n(&gIrq.hwAttached, 1u, __ATOMIC_RELEASE);
-                __atomic_store_n(&gIrq.polled, 0u, __ATOMIC_RELEASE);
-                printf("BALDUR UsbHost: GIC SPI 133 (INTID %u, level) attached rb=%#x router=%#llx\n",
+                gIrq.hwAttached = 1u;
+                gIrq.hwMasked = 1u;
+                gIrq.polled = 0u;
+                IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+                printf("BALDUR UsbHost: GIC SPI 133 (INTID %u, level, 3 sources) attached rb=%#x router=%#llx\n",
                        kDwc3GicIntid, rb, (unsigned long long)router);
             } else {
-                __atomic_store_n(&gIrq.polled, 1u, __ATOMIC_RELEASE);
+                const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+                gIrq.polled = 1u;
+                IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
                 printf("BALDUR UsbHost: GIC SPI 133 attach rc=%#x; using 1ms polled IRQ\n", (unsigned)rc);
             }
         } else {
-            __atomic_store_n(&gIrq.polled, 1u, __ATOMIC_RELEASE);
+            const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+            gIrq.polled = 1u;
+            IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
         }
     }
-    if (__atomic_load_n(&gIrq.hwAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(kDwc3GicIntid, true);
+
+    const bool pollOk = ensurePollThreadStarted();
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+    IrqSlot &sl = gIrq.slots[s];
+    ++sl.regCalls;
+    if (gIrq.closed) {
+        gIrq.lastRegRc = (int32_t)kIOReturnNotReady;
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        return kIOReturnNotReady;
     }
-    gIrq.target = target;
-    gIrq.refCon = refCon;
-    gIrq.nub = this;
-    __atomic_store_n(&gIrq.action, handler, __ATOMIC_RELEASE);
-    ensurePollThreadStarted();
-    __atomic_store_n(&gIrq.lastRegRc, (int32_t)kIOReturnSuccess, __ATOMIC_RELAXED);
+    if (gIrq.polled && !pollOk) {
+        gIrq.lastRegRc = (int32_t)kIOReturnNoResources;
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        return kIOReturnNoResources;
+    }
+    if (sl.registered || sl.closing || sl.inFlight != 0u) {
+        const IOReturn rc = (sl.closing || sl.inFlight != 0u) ? kIOReturnBusy : kIOReturnNoResources;
+        gIrq.lastRegRc = (int32_t)rc;
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        return rc;
+    }
+    sl.action = handler;
+    sl.target = target;
+    sl.refCon = refCon;
+    sl.nub = this;
+    sl.registered = 1u;
+    sl.enabled = 0u;
+    sl.closing = 0u;
+    sl.dispatching = 0u;
+    sl.workloopPending = 0u;
+    recomputeGicMaskLocked();
+    gIrq.lastRegRc = (int32_t)kIOReturnSuccess;
+    IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
     return kIOReturnSuccess;
 }
 
 IOReturn BaldurUsbHostNub::unregisterInterrupt(int source)
 {
-    if (source != 0) {
+    if (source < 0 || source >= (int)kNumIrqSources || !gIrq.lock) {
         return kIOReturnNoInterrupt;
     }
-    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr && gIrq.nub != this) {
-        return kIOReturnSuccess;
+    const uint32_t s = (uint32_t)source;
+    {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        IrqSlot &sl = gIrq.slots[s];
+        if (!sl.registered || sl.nub != this) {
+            IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+            return kIOReturnSuccess;
+        }
+        sl.closing = 1u;
+        sl.enabled = 0u;
+        sl.workloopPending = 0u;
+        recomputeGicMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
     }
-    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gIrq.hwAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(kDwc3GicIntid, true);
-    }
-    for (unsigned i = 0; i < 1000u && __atomic_load_n(&gIrq.inFlight, __ATOMIC_SEQ_CST) != 0u; ++i) {
+
+    bool idle = false;
+    for (unsigned i = 0u; i < 5000u; ++i) {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        idle = (gIrq.slots[s].inFlight == 0u);
+        if (idle) {
+            IrqSlot &sl = gIrq.slots[s];
+            sl.action = nullptr;
+            sl.target = nullptr;
+            sl.refCon = nullptr;
+            sl.nub = nullptr;
+            sl.registered = 0u;
+            sl.closing = 0u;
+            ++sl.generation;
+            recomputeGicMaskLocked();
+        }
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+        if (idle) {
+            break;
+        }
         IOSleep(1u);
     }
-    const bool idle = __atomic_load_n(&gIrq.inFlight, __ATOMIC_SEQ_CST) == 0u;
-    __atomic_store_n(&gIrq.action, (IOInterruptAction)nullptr, __ATOMIC_RELEASE);
-    gIrq.target = nullptr;
-    gIrq.refCon = nullptr;
-    gIrq.nub = nullptr;
     return idle ? kIOReturnSuccess : kIOReturnBusy;
 }
 
 IOReturn BaldurUsbHostNub::enableInterrupt(int source)
 {
-    __atomic_add_fetch(&gIrq.enCalls, 1u, __ATOMIC_RELAXED);
-    if (source != 0) {
+    if (source < 0 || source >= (int)kNumIrqSources || !gIrq.lock) {
         __atomic_store_n(&gIrq.lastEnRc, (int32_t)kIOReturnNoInterrupt, __ATOMIC_RELAXED);
         return kIOReturnNoInterrupt;
     }
-    if (__atomic_load_n(&gIrq.closed, __ATOMIC_SEQ_CST) ||
-        __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) == nullptr ||
-        gIrq.nub != this) {
-        const IOReturn rc = __atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) ? kIOReturnNotReady : kIOReturnNoInterrupt;
-        __atomic_store_n(&gIrq.lastEnRc, (int32_t)rc, __ATOMIC_RELAXED);
-        return rc;
+    const uint32_t s = (uint32_t)source;
+    bool wakePoll = false;
+    IOReturn rc = kIOReturnSuccess;
+    {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+        IrqSlot &sl = gIrq.slots[s];
+        ++sl.enCalls;
+        if (gIrq.closed || !sl.registered || sl.closing || sl.nub != this) {
+            rc = sl.registered ? kIOReturnNotReady : kIOReturnNoInterrupt;
+            gIrq.lastEnRc = (int32_t)rc;
+            IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
+            return rc;
+        }
+        sl.enabled = 1u;
+        sl.workloopPending = 0u;
+        recomputeGicMaskLocked();
+        wakePoll = (gIrq.polled != 0u) || (s == 1u);
+        gIrq.lastEnRc = (int32_t)kIOReturnSuccess;
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
     }
-    __atomic_store_n(&gIrq.enabled, 1u, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&gIrq.polled, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&gIrq.hwAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(kDwc3GicIntid, false);
-    } else {
+    if (wakePoll) {
         thread_wakeup((event_t)&gIrqWaitToken);
     }
-    __atomic_store_n(&gIrq.lastEnRc, (int32_t)kIOReturnSuccess, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 
 IOReturn BaldurUsbHostNub::disableInterrupt(int source)
 {
-    __atomic_add_fetch(&gIrq.disCalls, 1u, __ATOMIC_RELAXED);
-    if (source != 0) {
+    if (source < 0 || source >= (int)kNumIrqSources || !gIrq.lock) {
         return kIOReturnNoInterrupt;
     }
-    if (__atomic_load_n(&gIrq.action, __ATOMIC_ACQUIRE) != nullptr && gIrq.nub != this) {
+    const uint32_t s = (uint32_t)source;
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gIrq.lock);
+    IrqSlot &sl = gIrq.slots[s];
+    ++sl.disCalls;
+    if (!sl.registered || sl.nub != this) {
+        IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
         return kIOReturnSuccess;
     }
-    __atomic_store_n(&gIrq.enabled, 0u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gIrq.hwAttached, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(kDwc3GicIntid, true);
+    sl.enabled = 0u;
+    if (sl.dispatching) {
+        sl.workloopPending = 1u;
     }
+    recomputeGicMaskLocked();
+    IOSimpleLockUnlockEnableInterrupt(gIrq.lock, st);
     return kIOReturnSuccess;
 }
 
@@ -2492,6 +2770,16 @@ void usbHostWorker(void *, wait_result_t)
     const uint32_t usbDbgMask = (usbDbgArg == 1u) ? 0x40000112u : usbDbgArg;
 
     BaldurUsbHostNub *nub = OSTypeAlloc(BaldurUsbHostNub);
+    if (!gIrq.lock) {
+        gIrq.lock = IOSimpleLockAlloc();
+    }
+    if (!gIrq.lock) {
+        gUsbHostStep = "irqlock-fail";
+        printf("BALDUR UsbHost: IOSimpleLockAlloc failed\n");
+        thread_terminate(current_thread());
+        return;
+    }
+
     IODeviceMemory *range = IODeviceMemory::withRange(kDwc3Phys, kXhciWindowBytes);
     const OSObject *rangeObj = range;
     OSArray *ranges = range ? OSArray::withObjects(&rangeObj, 1u) : nullptr;
@@ -2557,6 +2845,7 @@ void usbHostWorker(void *, wait_result_t)
         printf("BALDUR UsbHost: BaldurXhciHost init/attach/start failed (init=%u)\n", initOk ? 1u : 0u);
         dumpHostSnapshot("T3-start-fail", opBase, maxPorts);
         (void)baldur_xhcihost_dump_mmio64("start-fail", 32u, 16u);
+        quiesceAllIrqSlots();
         xhci->release();
         nub->detach(platform);
         nub->release();
