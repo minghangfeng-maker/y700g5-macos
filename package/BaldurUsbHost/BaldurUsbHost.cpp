@@ -1364,11 +1364,55 @@ bool peekPhysTrb(uint64_t pa, uint32_t out[4])
     return peekPhysBytes(pa, out, 16u);
 }
 
+void formatPowerParents(IOService *svc, char *buf, size_t bufLen)
+{
+    if (!svc || !buf || bufLen == 0u) {
+        return;
+    }
+    buf[0] = '\0';
+    OSIterator *pit = svc->getParentIterator(gIOPowerPlane);
+    if (!pit) {
+        snprintf(buf, bufLen, "none");
+        return;
+    }
+    size_t pos = 0u;
+    uint32_t seen = 0u;
+    while (OSObject *po = pit->getNextObject()) {
+        IORegistryEntry *link = OSDynamicCast(IORegistryEntry, po);
+        if (!link) {
+            continue;
+        }
+        IORegistryEntry *par = link->getParentEntry(gIOPowerPlane);
+        const char *name = par ? par->getMetaClass()->getClassName() : link->getMetaClass()->getClassName();
+        if (!name) {
+            name = "?";
+        }
+        if (pos < bufLen) {
+            const int n = snprintf(buf + pos, bufLen - pos, "%s%s", seen ? "," : "", name);
+            if (n > 0) {
+                pos += (static_cast<size_t>(n) < (bufLen - pos)) ? static_cast<size_t>(n) : (bufLen - pos - 1u);
+            }
+        }
+        ++seen;
+    }
+    pit->release();
+    if (seen == 0u) {
+        snprintf(buf, bufLen, "none");
+    }
+}
+
 void dumpPortPowerStates(const char *tag)
 {
     if (!gXhciSvc) {
         return;
     }
+    char ctrlPar[96];
+    formatPowerParents(gXhciSvc, ctrlPar, sizeof(ctrlPar));
+    printf("BALDUR UsbHost: PWR[%s] ctrl=%s pwr=%d pm=%u ppar=%s\n",
+           tag ? tag : "?", gXhciSvc->getMetaClass()->getClassName(),
+           (int32_t)gXhciSvc->getPowerState(), gXhciSvc->inPlane(gIOPowerPlane) ? 1u : 0u,
+           ctrlPar);
+
     OSIterator *it = gXhciSvc->getClientIterator();
     if (!it) {
         return;
@@ -1380,6 +1424,8 @@ void dumpPortPowerStates(const char *tag)
         }
         const int32_t pPwr = (int32_t)port->getPowerState();
         const unsigned pPlane = port->inPlane(gIOPowerPlane) ? 1u : 0u;
+        char portPar[96];
+        formatPowerParents(port, portPar, sizeof(portPar));
         IOService *dev = nullptr;
         if (OSIterator *cit = port->getClientIterator()) {
             while (OSObject *co = cit->getNextObject()) {
@@ -1390,30 +1436,29 @@ void dumpPortPowerStates(const char *tag)
             cit->release();
         }
         if (dev) {
-            IORegistryEntry *dLink = dev->getParentEntry(gIOPowerPlane);
-            IOService *dPar = dLink ? OSDynamicCast(IOService, dLink->getParentEntry(gIOPowerPlane)) : nullptr;
-            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u -> %s pwr=%d pm=%u ppar=%s\n",
+            char devPar[96];
+            formatPowerParents(dev, devPar, sizeof(devPar));
+            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u ppar=%s -> %s pwr=%d pm=%u ppar=%s\n",
                    tag ? tag : "?", port->getMetaClass()->getClassName(),
                    port->getLocation() ? port->getLocation() : "?",
-                   pPwr, pPlane, dev->getMetaClass()->getClassName(),
+                   pPwr, pPlane, portPar, dev->getMetaClass()->getClassName(),
                    (int32_t)dev->getPowerState(), dev->inPlane(gIOPowerPlane) ? 1u : 0u,
-                   dPar ? dPar->getMetaClass()->getClassName() : "none");
+                   devPar);
         } else {
-            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u (no dev)\n",
+            printf("BALDUR UsbHost: PWR[%s] %s@%s pwr=%d pm=%u ppar=%s (no dev)\n",
                    tag ? tag : "?", port->getMetaClass()->getClassName(),
                    port->getLocation() ? port->getLocation() : "?",
-                   pPwr, pPlane);
+                   pPwr, pPlane, portPar);
         }
     }
     it->release();
 }
 
-/* Prevent AppleUSB20XHCIPort from dropping 3 (On) -> 2 (Suspended / PLS=3)
- * right after Address Device when reset_block_invoke calls changePowerStateToPriv(idle).
- * Calling public IOService::changePowerStateTo(3) sets deviceDesire=3 (same mechanism
- * as AppleUSBHostPort::setPowerFloorGated(3)), keeping the port in U0 during enumeration. */
+/* Optional diagnostic clamp (default OFF once ArmDTPlatform::PMRegisterDevice
+ * restores the bus power hierarchy): calling public IOService::changePowerStateTo(3)
+ * submits an async gIOPMPowerClientDriver=3 request on AppleUSB20XHCIPort. */
 uint64_t gLastPinPortMs = 0ull;
-uint32_t gPinPortMode = 1u;
+uint32_t gPinPortMode = 0u;
 uint32_t gLastEnumDevCount = 0u;
 
 void maybePinUsb20PortsOn(uint64_t now)
@@ -1487,6 +1532,9 @@ void logEnumeratedUsbDevices(uint64_t now)
     }
     OSSafeReleaseNULL(match);
     if (count != gLastEnumDevCount) {
+        if (count > 0u && gLastEnumDevCount == 0u) {
+            dumpPortPowerStates("T4-enum");
+        }
         if (count < gLastEnumDevCount) {
             printf("BALDUR UsbHost: [t=%llums] ENUMERATED USB count %u -> %u\n",
                    (unsigned long long)now, gLastEnumDevCount, count);
@@ -1994,11 +2042,12 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
     uint64_t fastUntilMs = 0ull;
     uint64_t lastEnumPollMs = startMs;
 
-    gPinPortMode = 1u;
+    gPinPortMode = 0u;
     (void)PE_parse_boot_argn("baldur-usbhost-pinport", &gPinPortMode, sizeof(gPinPortMode));
 
     printf("BALDUR UsbHost: port watch active (mode=%u %s, ports=%u, pinport=%u, sample=50ms/2ms-burst)\n",
            gPortMode, (gPortMode == 2u) ? "auto-mux" : "fixed-port", count, gPinPortMode);
+    dumpPortPowerStates("T3-started");
 
     for (;;) {
         const uint64_t preNow = nowMs();
@@ -2085,6 +2134,7 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         }
 
         if (ccsEdge) {
+            dumpPortPowerStates("T4-ccs-edge");
             dumpHostSnapshot("T4-ccs-edge", opBase, count);
         } else if (hceEdge) {
             dumpPortPowerStates("T4-HCE");
@@ -2095,6 +2145,7 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         (void)baldur_xhcihost_dump_mmio64("watch", 16u, 8u);
 
         if (nextCp < 4u && (now - startMs) >= kCheckpointsMs[nextCp]) {
+            dumpPortPowerStates(kCheckpointTags[nextCp]);
             dumpHostSnapshot(kCheckpointTags[nextCp], opBase, count);
             (void)baldur_xhcihost_dump_mmio64(kCheckpointTags[nextCp], 24u, 12u);
             ++nextCp;

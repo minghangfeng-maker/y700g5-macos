@@ -124,6 +124,68 @@ def sync_device_scripts() -> None:
                 shutil.copy2(src, dst / src.name)
 
 
+def patch_armdt_power_hierarchy() -> None:
+    """Ensure ArmDTPlatform::PMRegisterDevice preserves the bus power hierarchy.
+
+    Without this override, IOPlatformExpert::PMRegisterDevice attaches every
+    power-managed driver (BaldurXhciHost, AppleUSB20XHCIPort, IOUSBHostDevice)
+    directly under IOPMrootDomain.  As a result, IOUSBHostDevice's On (pwr=2)
+    request never reaches AppleUSB20XHCIPort, which drops 3 -> 2 (Suspended /
+    PLS=3) right after Address Device before GetDescriptor(18) can run.
+    """
+    candidates = [
+        tree_dir() / "drivers/ArmDTPlatform/ArmDTPlatform.cpp",
+        WORK_UX / "drivers/ArmDTPlatform/ArmDTPlatform.cpp",
+    ]
+    src_path = next((p.resolve() for p in candidates if p.is_file()), None)
+    if src_path is None:
+        raise SystemExit(
+            f"ArmDTPlatform.cpp not found in {[str(p) for p in candidates]}"
+        )
+    text = src_path.read_text(encoding="utf-8")
+    if "ArmDTPlatform::PMRegisterDevice" not in text:
+        decl_anchor = "  bool configure (IOService *provider) override;\n"
+        decl_patch = (
+            decl_anchor
+            + "  void PMRegisterDevice (IOService *nub, IOService *device) override;\n"
+        )
+        impl_anchor = (
+            "const char *ArmDTPlatform::excludeList (void)\n"
+            "{\n"
+            '  return "()";\n'
+            "}\n"
+        )
+        impl_patch = (
+            impl_anchor
+            + "\n"
+            + "void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)\n"
+            + "{\n"
+            + "  // Preserve the bus power hierarchy so USB devices keep their port and controller powered.\n"
+            + "  for (IOService *parent = nub; parent != nullptr; parent = parent->getProvider ()) {\n"
+            + "    if (parent != device && parent->inPlane (gIOPowerPlane)) {\n"
+            + "      parent->addPowerChild (device);\n"
+            + "      return;\n"
+            + "    }\n"
+            + "  }\n"
+            + "  IODTPlatformExpert::PMRegisterDevice (nub, device);\n"
+            + "}\n"
+        )
+        if text.count(decl_anchor) != 1 or text.count(impl_anchor) != 1:
+            raise SystemExit(
+                f"Unexpected ArmDTPlatform.cpp layout at {src_path}; cannot apply PMRegisterDevice patch"
+            )
+        text = text.replace(decl_anchor, decl_patch, 1).replace(impl_anchor, impl_patch, 1)
+        src_path.write_text(text, encoding="utf-8")
+        print(f"Patched ArmDTPlatform power hierarchy in {src_path}", flush=True)
+    else:
+        print(f"ArmDTPlatform power hierarchy already present in {src_path}", flush=True)
+
+    # Drop any stale ArmDTPlatform build outputs so component:ArmDTPlatform rebuilds cleanly.
+    armdt_out = tree_dir() / "build/armdt-platform"
+    for stale in ("libArmDTPlatform.a", "ArmDTPlatform.o"):
+        (armdt_out / stale).unlink(missing_ok=True)
+
+
 def configure() -> None:
     verify_lock()
     board = load_board()
@@ -132,6 +194,7 @@ def configure() -> None:
         cwd=WORK_UX,
     )
     sync_device_scripts()
+    patch_armdt_power_hierarchy()
 
 
 def _check_no_fixup_imports(kernel: Path) -> None:
@@ -177,6 +240,13 @@ def build_native() -> Path:
         if not archive.is_file():
             raise SystemExit(f"Baldur driver archive missing after build: {archive}")
         print(f"archive: {rel} ({archive.stat().st_size} bytes)")
+    pm_sym = b"__ZN13ArmDTPlatform16PMRegisterDeviceEP9IOServiceS1_"
+    armdt_archive = tree_dir() / "build/armdt-platform/libArmDTPlatform.a"
+    if not armdt_archive.is_file() or pm_sym not in armdt_archive.read_bytes():
+        raise SystemExit(f"ArmDTPlatform::PMRegisterDevice missing from {armdt_archive}")
+    if pm_sym not in kernel.read_bytes():
+        raise SystemExit(f"ArmDTPlatform::PMRegisterDevice missing from linked kernel {kernel}")
+    print("Verified ArmDTPlatform::PMRegisterDevice linked into native kernel", flush=True)
     print(
         f"Native kernel built: {kernel} ({kernel.stat().st_size} bytes, 0 fixup imports, "
         f"sha256={sha256_file(kernel)[:16]}...)"
