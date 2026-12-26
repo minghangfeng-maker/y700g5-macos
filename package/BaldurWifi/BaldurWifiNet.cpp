@@ -520,7 +520,7 @@ int emitScanResult(AppleRequest *r, const IoOps &io, const PeachWmiBss *b)
     const uint32_t recSize = (r->length >= kScanResultBytes27) ? kScanResultBytes27 : 1164u;
     const uint32_t outLen = (r->length < recSize) ? r->length : recSize;
 
-    uint8_t *buf = static_cast<uint8_t *>(kalloc_data(recSize, Z_WAITOK | Z_ZERO));
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocZeroData(recSize));
     if (!buf) return ENOMEM;
 
     const uint32_t maxRoom = (recSize >= kScanResultBytes27) ? 2048u : 1024u;
@@ -570,7 +570,7 @@ int emitScanResult(AppleRequest *r, const IoOps &io, const PeachWmiBss *b)
 
     r->length = outLen;
     int err = io.out(io.ctx, buf, r->data, outLen);
-    kfree_data(buf, recSize);
+    IOFreeData(buf, recSize);
     return err;
 }
 
@@ -663,7 +663,7 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
             count = static_cast<unsigned>(sizeof(kDefaultChannelFreqs) / sizeof(kDefaultChannelFreqs[0]));
         }
         if (r->type == 207) {
-            uint8_t *out = static_cast<uint8_t *>(kalloc_data(kChannelsInfoBytes, Z_WAITOK | Z_ZERO));
+            uint8_t *out = static_cast<uint8_t *>(IOMallocZeroData(kChannelsInfoBytes));
             if (!out) return ENOMEM;
             out[0] = 1u; /* version = 1 */
             const uint16_t cnt = static_cast<uint16_t>(count <= 400u ? count : 400u);
@@ -684,10 +684,10 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
                 memcpy(out + 0x12d0 + i * 4u, &c.flags, 4);
             }
             int err = giveExact(r, io, out, kChannelsInfoBytes);
-            kfree_data(out, kChannelsInfoBytes);
+            IOFreeData(out, kChannelsInfoBytes);
             return err;
         }
-        AppleChannels *out = static_cast<AppleChannels *>(kalloc_data(sizeof(*out), Z_WAITOK | Z_ZERO));
+        AppleChannels *out = static_cast<AppleChannels *>(IOMallocZeroData(sizeof(*out)));
         if (!out) return ENOMEM;
         out->version = 1u;
         out->count = count <= 401u ? count : 401u;
@@ -697,7 +697,7 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
             out->channels[i] = makeChannel(freq, flg);
         }
         int err = giveTrunc(r, io, out, sizeof(*out));
-        kfree_data(out, sizeof(*out));
+        IOFreeData(out, sizeof(*out));
         return err;
     }
     case 156: /* LINK_CHANGED_EVENT_DATA */ {
