@@ -32,6 +32,7 @@ uint64_t gReads = 0;
 uint64_t gWrites = 0;
 uint64_t gErdpSuppressed = 0;
 uint64_t gLastErdp[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+volatile uint32_t gMmio64Trace = 1u;
 
 struct XhciMmio64Entry {
     uint64_t ticks;
@@ -161,7 +162,9 @@ uint64_t xhci_regRead64(void *, void *base, uint32_t offset)
     const uint32_t high = mmioRead32(base, offset + 4u);
     const uint64_t val = (uint64_t)low | ((uint64_t)high << 32);
     __atomic_add_fetch(&gReads, 1u, __ATOMIC_RELAXED);
-    recordMmio64(gReadRing, kReadRingSize - 1u, &gReadRingHead, false, base, offset, val);
+    if (__atomic_load_n(&gMmio64Trace, __ATOMIC_RELAXED) != 0u) {
+        recordMmio64(gReadRing, kReadRingSize - 1u, &gReadRingHead, false, base, offset, val);
+    }
     return val;
 }
 
@@ -174,6 +177,9 @@ void xhci_regWrite64(void *, void *base, uint32_t offset, uint64_t value)
     mmioWrite32(base, offset, low);
     __asm__ volatile("dsb sy" ::: "memory");
     __atomic_add_fetch(&gWrites, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gMmio64Trace, __ATOMIC_RELAXED) == 0u) {
+        return;
+    }
     /* Suppress repetitive identical ERDP (+0x38/+0x58/+0x78/+0x98) EHB-clear writes
      * produced every 1 ms in polled IRQ mode so boot snapshots and real ring writes stay visible. */
     if (offset >= 0x38u && ((offset - 0x38u) & 0x1fu) == 0u) {
@@ -229,6 +235,11 @@ const OSMetaClass *findMetaClass(const char *name)
 }
 
 }  // namespace
+
+extern "C" void baldur_xhcihost_set_trace(bool enable)
+{
+    __atomic_store_n(&gMmio64Trace, enable ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 extern "C" void baldur_xhcihost_mmio64_stats(uint64_t *outReads, uint64_t *outWrites, uint64_t *outErdpSup)
 {

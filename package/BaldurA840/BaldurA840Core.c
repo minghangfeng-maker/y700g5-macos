@@ -2548,7 +2548,7 @@ static bool gpu_irq_on;
 static int gpu_irq_state;
 static void (*gpu_irq_enable)(void);
 static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
-static uint32_t gpu_irq_other, gpu_irq_empty_run;
+static uint32_t gpu_irq_other, gpu_irq_empty_run, gpu_irq_same_st, gpu_irq_same_run;
 
 int baldur_a840_irq(void);
 int
@@ -2557,6 +2557,8 @@ baldur_a840_irq(void)
 	const uint32_t st = gr(RBBM_INT_0_STATUS);
 	gpu_irq_count++;
 	if (st == 0) {
+		gpu_irq_same_st = 0;
+		gpu_irq_same_run = 0;
 		gpu_irq_empty++;
 		if (++gpu_irq_empty_run >= 64) {
 			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
@@ -2567,6 +2569,18 @@ baldur_a840_irq(void)
 		return 0;
 	}
 	gpu_irq_empty_run = 0;
+	if (st == gpu_irq_same_st) {
+		if (++gpu_irq_same_run >= 64) {
+			gw(RBBM_INT_CLEAR_CMD, st);
+			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
+			gpu_irq_state = 4;
+			thread_wakeup((event_t)&gpu_fence_chan);
+			return 1;
+		}
+	} else {
+		gpu_irq_same_st = st;
+		gpu_irq_same_run = 1;
+	}
 	gw(RBBM_INT_CLEAR_CMD, st);
 	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
 		gpu_irq_fences++;
@@ -2729,14 +2743,24 @@ baldur_a840_close(int client)
 	if (client < 0 || client >= (int)GPU_MAX_CLIENTS) {
 		return;
 	}
-	(void)baldur_a840_wait(gpu_seqno, 2000000000ull);
+	lck_mtx_lock(&gpu_lock);
+	const uint32_t target_seq = gpu_seqno;
+	lck_mtx_unlock(&gpu_lock);
+	const int wait_err = (target_seq != 0u) ? baldur_a840_wait(target_seq, 4000000000ull) : 0;
 	lck_mtx_lock(&gpu_lock);
 	unsigned n = 0;
+	unsigned pinned = 0;
 	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == client) {
-			gpu_bo_release(b);
-			n++;
+			if (wait_err != 0) {
+				/* GPU did not retire before close timeout: avoid unmapping live DMA pages. */
+				b->client = -1;
+				pinned++;
+			} else {
+				gpu_bo_release(b);
+				n++;
+			}
 		}
 	}
 	const uint64_t c_sub = gpu_clients[client].submits;
@@ -2749,9 +2773,9 @@ baldur_a840_close(int client)
 	cname[sizeof(cname) - 1] = '\0';
 	gpu_clients[client].used = false;
 	lck_mtx_unlock(&gpu_lock);
-	printf("[BALDUR-A840]: client %d (%s) closed, %u bufs freed (sub=%llu alloc=%llu imp=%llu map=%llu f=%u/%u)\n",
-	    client, cname, n, (unsigned long long)c_sub, (unsigned long long)c_alloc,
-	    (unsigned long long)c_imp, (unsigned long long)c_map, c_fence, gpu_retired());
+	printf("[BALDUR-A840]: client %d (%s) closed, %u bufs freed%s (sub=%llu alloc=%llu imp=%llu map=%llu f=%u/%u)\n",
+	    client, cname, n, pinned ? " (TIMEOUT: live bufs pinned)" : "", (unsigned long long)c_sub,
+	    (unsigned long long)c_alloc, (unsigned long long)c_imp, (unsigned long long)c_map, c_fence, gpu_retired());
 }
 
 static unsigned gpu_bo_cursor;
@@ -2857,12 +2881,23 @@ baldur_a840_bo_free(int client, uint64_t handle)
 	if (client < 0 || client >= (int)GPU_MAX_CLIENTS) {
 		return EINVAL;
 	}
-	const uint32_t own = gpu_clients[client].fence;
-	if (own != 0 && baldur_a840_wait(own, 2000000000ull)) {
-		return EBUSY;
-	}
 	int err = 0;
 	lck_mtx_lock(&gpu_lock);
+	for (unsigned attempt = 0; attempt < 4u; attempt++) {
+		const uint32_t own = gpu_clients[client].fence;
+		if (own == 0u || gpu_fence_done(own)) {
+			break;
+		}
+		lck_mtx_unlock(&gpu_lock);
+		if (baldur_a840_wait(own, 2000000000ull) != 0) {
+			return EBUSY;
+		}
+		lck_mtx_lock(&gpu_lock);
+	}
+	if (gpu_clients[client].fence != 0u && !gpu_fence_done(gpu_clients[client].fence)) {
+		lck_mtx_unlock(&gpu_lock);
+		return EBUSY;
+	}
 	struct gpu_bo *b = gpu_bo_get(client, handle);
 	if (!b) {
 		err = EINVAL;
