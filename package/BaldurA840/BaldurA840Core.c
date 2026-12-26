@@ -2394,7 +2394,7 @@ static struct {
 	bool used, reset;
 	uint64_t va_start, va_size;
 	char name[24];
-	uint32_t allocs, imports, maps, submits, frees, fence;
+	uint32_t allocs, imports, maps, submits, frees, fence, gen;
 } gpu_clients[GPU_MAX_CLIENTS];
 
 static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
@@ -2706,6 +2706,7 @@ baldur_a840_open(void)
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;
 			gpu_clients[i].reset = true;
+			gpu_clients[i].gen++;
 			gpu_window_of(i, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
 			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
 			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
@@ -3147,12 +3148,36 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		return ENOMEM;
 	}
 	int err = 0;
-	lck_mtx_lock(&gpu_lock);
-	for (unsigned i = 0; i < n && !err; i++) {
-		err = EINVAL;
+	for (unsigned i = 0; i < n; i++) {
 		if ((iova[i] & 3) || !bytes[i] || (bytes[i] & 3) || bytes[i] / 4 > 0xfffff) {
+			err = EINVAL;
 			break;
 		}
+	}
+	lck_mtx_lock(&gpu_lock);
+	const uint32_t client_gen = gpu_clients[client].gen;
+	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
+	for (unsigned t = 0; !err; t++) {
+		if (!gpu_clients[client].used || gpu_clients[client].gen != client_gen) {
+			err = ENXIO;
+			break;
+		}
+		uint32_t rptr = gr(CP_RB_RPTR);
+		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
+			break;
+		}
+		if (t < 20u) {
+			delay(100);
+		} else if (t < 1020u) {
+			lck_mtx_unlock(&gpu_lock);
+			gpu_sleep(1);
+			lck_mtx_lock(&gpu_lock);
+		} else {
+			err = EBUSY;
+		}
+	}
+	for (unsigned i = 0; i < n && !err; i++) {
+		err = EINVAL;
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client == client && b->iova && (b->perm & 1) && iova[i] >= b->iova &&
@@ -3172,17 +3197,6 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 				break;
 			}
 		}
-	}
-	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
-	for (unsigned t = 0; !err; t++) {
-		uint32_t rptr = gr(CP_RB_RPTR);
-		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
-			break;
-		}
-		if (t == 10000) {
-			err = EBUSY;
-		}
-		delay(100);
 	}
 	if (!err && (gpu_flush_all() || gpu_pool_clean_on())) {
 		const bool do_import = gpu_flush_all();

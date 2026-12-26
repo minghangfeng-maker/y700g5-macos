@@ -11,7 +11,7 @@
 	compatible = "lenovo,baldur", "qcom,sm8850";
 
 	// 13 GiB contiguous hole-free high DDR window (0x8c0000000..0xc00000000)
-	// on 16 GB TB323FU units. DarwinBoot owns a 0x200000000 (8 GiB) window
+	// on 16 GB TB323FU units. DarwinBoot owns a 0x300000000 (12 GiB) window
 	// inside this span and publishes firmware reservations via /chosen.
 	memory@8c0000000 {
 		device_type = "memory";

@@ -113,7 +113,7 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "armcpu-idle-latency-us=50",
   "timebase-hz=24000000",
-  "kern.maxvnodes=65536",
+  "kern.maxvnodes=32768",
   "window-auto=0",
   "disable-watchdogd=1",
   "no-lc=1",
@@ -157,8 +157,8 @@ kernel_args = [
 [payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.
 chip_id = "0x6050"
-# 8.00 GiB contiguous high RAM window inside the 13 GiB TB323FU DDR span.
-owned_memory_size = "0x200000000"
+# 12.00 GiB contiguous high RAM window inside the 13 GiB TB323FU DDR span (16 GB device).
+owned_memory_size = "0x300000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 loader_inputs = true

@@ -18,6 +18,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -1513,4 +1515,550 @@ extern "C" __attribute__((weak)) bool native_dpu_ubwc_companion_matches(
     (void)comp_desc;
     (void)cur_active;
     return false;
+}
+
+/* ============================================================================
+ * M5 Zero-Allocation Multi-Threaded Striped Scanout Copy & D-Cache Flush Pool
+ *
+ * Pre-spawns up to (baldur-gop-threads - 1) helper kernel threads (default 4
+ * total threads = 3 helpers + caller, clamped 1..6; baldur-gop-threads=1 runs
+ * strictly single-threaded inline). Each frame is split into disjoint 16-row
+ * bands (for pixel copy/rotation) or 64-byte-aligned ranges (for flush_dcache64)
+ * with zero per-frame allocation and zero spinlocks held during work.
+ * ============================================================================ */
+namespace {
+
+constexpr uint32_t kGopMaxWorkers = 5u;
+
+enum GopCopyJobKind : uint32_t {
+    kGopJobNone = 0u,
+    kGopJobFlush = 1u,
+    kGopJobCopy32 = 2u,
+    kGopJobCopyHalf = 3u,
+};
+
+struct GopCopyJob {
+    uint32_t kind;
+    uint32_t width;
+    uint32_t height;
+    uint32_t physW;
+    uint32_t physH;
+    uint32_t rot;
+    uint32_t useSrgb;
+    uintptr_t dst;
+    uintptr_t src;
+    uint64_t dstStride;
+    uint64_t srcStride;
+    uint64_t flushBytes;
+    const uint8_t *tbl;
+};
+
+struct GopCopyPoolState {
+    volatile uint32_t initState; /* 0 = uninit, 1 = init in progress, 2 = ready */
+    volatile uint32_t busy;
+    volatile uint32_t gen;
+    volatile uint32_t remaining;
+    uint32_t workerCount;
+    uint32_t activeThreads;
+    uint32_t doneToken;
+    GopCopyJob job;
+};
+
+GopCopyPoolState gGopCopyPool = {};
+
+inline uint32_t gopSrgbPixel(uint32_t p, const uint8_t *tbl)
+{
+    return (p & 0xff000000u) |
+           ((uint32_t)tbl[(p >> 16) & 0xffu] << 16) |
+           ((uint32_t)tbl[(p >> 8) & 0xffu] << 8) |
+           (uint32_t)tbl[p & 0xffu];
+}
+
+inline uint32_t gopHalfPixel(const uint16_t *h, const uint8_t *tbl)
+{
+    return 0xff000000u |
+           ((uint32_t)tbl[h[0]] << 16) |
+           ((uint32_t)tbl[h[1]] << 8) |
+           (uint32_t)tbl[h[2]];
+}
+
+void gopRunFlushBand(const GopCopyJob &j, uint32_t tid, uint32_t nThreads)
+{
+    if (!j.src || !j.flushBytes) {
+        return;
+    }
+    const uintptr_t baseAligned = j.src & ~(uintptr_t)63u;
+    const uint64_t lead = (uint64_t)(j.src - baseAligned);
+    const uint64_t totalLines = (j.flushBytes + lead + 63ull) >> 6;
+    const uint64_t startLine = (totalLines * tid) / nThreads;
+    const uint64_t endLine = (totalLines * (tid + 1u)) / nThreads;
+    if (endLine <= startLine) {
+        return;
+    }
+    const uintptr_t segStart = baseAligned + (uintptr_t)(startLine << 6);
+    const uint64_t segLen = (endLine - startLine) << 6;
+    uint64_t pos = 0ull;
+    while (pos < segLen) {
+        const uint64_t chunk = (segLen - pos > 0x40000000ull) ? 0x40000000ull : (segLen - pos);
+        flush_dcache64((addr64_t)(segStart + pos), (unsigned)chunk, 0);
+        pos += chunk;
+    }
+}
+
+void gopRunCopy32Band(const GopCopyJob &j, uint32_t tid, uint32_t nThreads)
+{
+    const bool wide = !(j.dst & 7u) && !(j.dstStride & 7u);
+    const bool useSrgb = (j.useSrgb != 0u) && (j.tbl != nullptr);
+    const uint32_t rot = j.rot;
+
+    if (rot == 0u) {
+        const uint32_t yStart = (uint32_t)(((uint64_t)j.height * tid) / nThreads);
+        const uint32_t yEnd = (uint32_t)(((uint64_t)j.height * (tid + 1u)) / nThreads);
+        for (uint32_t row = yStart; row < yEnd; ++row) {
+            volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(j.dst + (uint64_t)row * j.dstStride);
+            const unsigned char *in = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)row * j.srcStride);
+            if (row + 1u < yEnd) {
+                __builtin_prefetch(reinterpret_cast<const void *>(j.src + (uint64_t)(row + 1u) * j.srcStride), 0, 0);
+            }
+            uint32_t col = 0u;
+            if (wide) {
+                volatile uint64_t *out64 = reinterpret_cast<volatile uint64_t *>(out);
+                if (useSrgb) {
+                    for (; col + 2u <= j.width; col += 2u) {
+                        uint32_t a, b;
+                        __builtin_memcpy(&a, in + (uint64_t)col * 4ull, 4);
+                        __builtin_memcpy(&b, in + (uint64_t)col * 4ull + 4ull, 4);
+                        out64[col >> 1] = ((uint64_t)gopSrgbPixel(b, j.tbl) << 32) | gopSrgbPixel(a, j.tbl);
+                    }
+                } else {
+                    for (; col + 2u <= j.width; col += 2u) {
+                        uint64_t pair;
+                        __builtin_memcpy(&pair, in + (uint64_t)col * 4ull, 8);
+                        out64[col >> 1] = pair;
+                    }
+                }
+            }
+            for (; col < j.width; ++col) {
+                uint32_t v;
+                __builtin_memcpy(&v, in + (uint64_t)col * 4ull, 4);
+                out[col] = useSrgb ? gopSrgbPixel(v, j.tbl) : v;
+            }
+        }
+        return;
+    }
+
+    const uint32_t totalTiles = (j.physH + 15u) >> 4;
+    const uint32_t pyStart = (uint32_t)((((uint64_t)totalTiles * tid) / nThreads) << 4);
+    uint32_t pyEnd = (uint32_t)((((uint64_t)totalTiles * (tid + 1u)) / nThreads) << 4);
+    if (pyEnd > j.physH) {
+        pyEnd = j.physH;
+    }
+    if (pyStart >= pyEnd) {
+        return;
+    }
+
+    uint32_t tile[16][16];
+    for (uint32_t py0 = pyStart; py0 < pyEnd; py0 += 16u) {
+        const uint32_t th = (pyEnd - py0 < 16u) ? (pyEnd - py0) : 16u;
+        for (uint32_t px0 = 0u; px0 < j.physW; px0 += 16u) {
+            const uint32_t tw = (j.physW - px0 < 16u) ? (j.physW - px0) : 16u;
+            if (rot == 90u) {
+                const uint32_t lxBase = (j.width - 1u) - py0;
+                if (px0 + 16u < j.physW) {
+                    const uint32_t nextRow = px0 + 16u;
+                    const uint32_t lxMin = (lxBase >= 15u) ? (lxBase - 15u) : 0u;
+                    __builtin_prefetch(reinterpret_cast<const void *>(j.src + (uint64_t)nextRow * j.srcStride + (uint64_t)lxMin * 4ull), 0, 0);
+                }
+                for (uint32_t dx = 0u; dx < tw; ++dx) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(px0 + dx) * j.srcStride);
+                    for (uint32_t dy = 0u; dy < th; ++dy) {
+                        uint32_t v;
+                        __builtin_memcpy(&v, row + (uint64_t)(lxBase - dy) * 4ull, 4);
+                        if (useSrgb) {
+                            v = gopSrgbPixel(v, j.tbl);
+                        }
+                        tile[dy][dx] = v;
+                    }
+                }
+            } else if (rot == 270u) {
+                const uint32_t lyBase = (j.height - 1u) - px0;
+                for (uint32_t dx = 0u; dx < tw; ++dx) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(lyBase - dx) * j.srcStride);
+                    for (uint32_t dy = 0u; dy < th; ++dy) {
+                        uint32_t v;
+                        __builtin_memcpy(&v, row + (uint64_t)(py0 + dy) * 4ull, 4);
+                        if (useSrgb) {
+                            v = gopSrgbPixel(v, j.tbl);
+                        }
+                        tile[dy][dx] = v;
+                    }
+                }
+            } else {
+                const uint32_t lyBase = (j.height - 1u) - py0;
+                const uint32_t lxBase = (j.width - 1u) - px0;
+                for (uint32_t dy = 0u; dy < th; ++dy) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(lyBase - dy) * j.srcStride);
+                    for (uint32_t dx = 0u; dx < tw; ++dx) {
+                        uint32_t v;
+                        __builtin_memcpy(&v, row + (uint64_t)(lxBase - dx) * 4ull, 4);
+                        if (useSrgb) {
+                            v = gopSrgbPixel(v, j.tbl);
+                        }
+                        tile[dy][dx] = v;
+                    }
+                }
+            }
+            for (uint32_t dy = 0u; dy < th; ++dy) {
+                volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(j.dst + (uint64_t)(py0 + dy) * j.dstStride) + px0;
+                if (wide && tw == 16u) {
+                    volatile uint64_t *out64 = reinterpret_cast<volatile uint64_t *>(out);
+                    for (uint32_t dx = 0u; dx < 16u; dx += 2u) {
+                        out64[dx >> 1] = ((uint64_t)tile[dy][dx + 1u] << 32) | tile[dy][dx];
+                    }
+                } else {
+                    for (uint32_t dx = 0u; dx < tw; ++dx) {
+                        out[dx] = tile[dy][dx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void gopRunCopyHalfBand(const GopCopyJob &j, uint32_t tid, uint32_t nThreads)
+{
+    if (!j.tbl) {
+        return;
+    }
+    const bool wide = !(j.dst & 7u) && !(j.dstStride & 7u);
+    const uint32_t rot = j.rot;
+
+    if (rot == 0u) {
+        const uint32_t yStart = (uint32_t)(((uint64_t)j.height * tid) / nThreads);
+        const uint32_t yEnd = (uint32_t)(((uint64_t)j.height * (tid + 1u)) / nThreads);
+        for (uint32_t row = yStart; row < yEnd; ++row) {
+            volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(j.dst + (uint64_t)row * j.dstStride);
+            const unsigned char *in = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)row * j.srcStride);
+            if (row + 1u < yEnd) {
+                __builtin_prefetch(reinterpret_cast<const void *>(j.src + (uint64_t)(row + 1u) * j.srcStride), 0, 0);
+            }
+            uint32_t col = 0u;
+            if (wide) {
+                volatile uint64_t *out64 = reinterpret_cast<volatile uint64_t *>(out);
+                for (; col + 2u <= j.width; col += 2u) {
+                    uint16_t h0[4], h1[4];
+                    __builtin_memcpy(h0, in + (uint64_t)col * 8ull, 8);
+                    __builtin_memcpy(h1, in + (uint64_t)col * 8ull + 8ull, 8);
+                    out64[col >> 1] = ((uint64_t)gopHalfPixel(h1, j.tbl) << 32) | gopHalfPixel(h0, j.tbl);
+                }
+            }
+            for (; col < j.width; ++col) {
+                uint16_t h[4];
+                __builtin_memcpy(h, in + (uint64_t)col * 8ull, 8);
+                out[col] = gopHalfPixel(h, j.tbl);
+            }
+        }
+        return;
+    }
+
+    const uint32_t totalTiles = (j.physH + 15u) >> 4;
+    const uint32_t pyStart = (uint32_t)((((uint64_t)totalTiles * tid) / nThreads) << 4);
+    uint32_t pyEnd = (uint32_t)((((uint64_t)totalTiles * (tid + 1u)) / nThreads) << 4);
+    if (pyEnd > j.physH) {
+        pyEnd = j.physH;
+    }
+    if (pyStart >= pyEnd) {
+        return;
+    }
+
+    uint32_t tile[16][16];
+    for (uint32_t py0 = pyStart; py0 < pyEnd; py0 += 16u) {
+        const uint32_t th = (pyEnd - py0 < 16u) ? (pyEnd - py0) : 16u;
+        for (uint32_t px0 = 0u; px0 < j.physW; px0 += 16u) {
+            const uint32_t tw = (j.physW - px0 < 16u) ? (j.physW - px0) : 16u;
+            if (rot == 90u) {
+                const uint32_t lxBase = (j.width - 1u) - py0;
+                if (px0 + 16u < j.physW) {
+                    const uint32_t nextRow = px0 + 16u;
+                    const uint32_t lxMin = (lxBase >= 15u) ? (lxBase - 15u) : 0u;
+                    __builtin_prefetch(reinterpret_cast<const void *>(j.src + (uint64_t)nextRow * j.srcStride + (uint64_t)lxMin * 8ull), 0, 0);
+                }
+                for (uint32_t dx = 0u; dx < tw; ++dx) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(px0 + dx) * j.srcStride);
+                    for (uint32_t dy = 0u; dy < th; ++dy) {
+                        uint16_t h[4];
+                        __builtin_memcpy(h, row + (uint64_t)(lxBase - dy) * 8ull, 8);
+                        tile[dy][dx] = gopHalfPixel(h, j.tbl);
+                    }
+                }
+            } else if (rot == 270u) {
+                const uint32_t lyBase = (j.height - 1u) - px0;
+                for (uint32_t dx = 0u; dx < tw; ++dx) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(lyBase - dx) * j.srcStride);
+                    for (uint32_t dy = 0u; dy < th; ++dy) {
+                        uint16_t h[4];
+                        __builtin_memcpy(h, row + (uint64_t)(py0 + dy) * 8ull, 8);
+                        tile[dy][dx] = gopHalfPixel(h, j.tbl);
+                    }
+                }
+            } else {
+                const uint32_t lyBase = (j.height - 1u) - py0;
+                const uint32_t lxBase = (j.width - 1u) - px0;
+                for (uint32_t dy = 0u; dy < th; ++dy) {
+                    const unsigned char *row = reinterpret_cast<const unsigned char *>(j.src + (uint64_t)(lyBase - dy) * j.srcStride);
+                    for (uint32_t dx = 0u; dx < tw; ++dx) {
+                        uint16_t h[4];
+                        __builtin_memcpy(h, row + (uint64_t)(lxBase - dx) * 8ull, 8);
+                        tile[dy][dx] = gopHalfPixel(h, j.tbl);
+                    }
+                }
+            }
+            for (uint32_t dy = 0u; dy < th; ++dy) {
+                volatile uint32_t *out = reinterpret_cast<volatile uint32_t *>(j.dst + (uint64_t)(py0 + dy) * j.dstStride) + px0;
+                if (wide && tw == 16u) {
+                    volatile uint64_t *out64 = reinterpret_cast<volatile uint64_t *>(out);
+                    for (uint32_t dx = 0u; dx < 16u; dx += 2u) {
+                        out64[dx >> 1] = ((uint64_t)tile[dy][dx + 1u] << 32) | tile[dy][dx];
+                    }
+                } else {
+                    for (uint32_t dx = 0u; dx < tw; ++dx) {
+                        out[dx] = tile[dy][dx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void gopRunBand(const GopCopyJob &j, uint32_t tid, uint32_t nThreads)
+{
+    if (j.kind == kGopJobFlush) {
+        gopRunFlushBand(j, tid, nThreads);
+    } else if (j.kind == kGopJobCopy32) {
+        gopRunCopy32Band(j, tid, nThreads);
+    } else if (j.kind == kGopJobCopyHalf) {
+        gopRunCopyHalfBand(j, tid, nThreads);
+    }
+}
+
+void gopCopyWorker(void *arg, wait_result_t)
+{
+    const uint32_t workerId = (uint32_t)(uintptr_t)arg;
+    char tname[24];
+    snprintf(tname, sizeof(tname), "baldur-gop-copy-%u", workerId);
+    thread_set_thread_name(current_thread(), tname);
+    uint32_t myGen = 0u;
+    for (;;) {
+        uint32_t curGen = __atomic_load_n(&gGopCopyPool.gen, __ATOMIC_ACQUIRE);
+        if (curGen == myGen) {
+            assert_wait_timeout((event_t)&gGopCopyPool.gen, THREAD_UNINT, 1000u, NSEC_PER_MSEC);
+            curGen = __atomic_load_n(&gGopCopyPool.gen, __ATOMIC_ACQUIRE);
+            if (curGen != myGen) {
+                (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+                continue;
+            }
+        }
+        myGen = curGen;
+        const uint32_t nThreads = gGopCopyPool.activeThreads;
+        if (workerId < nThreads) {
+            gopRunBand(gGopCopyPool.job, workerId, nThreads);
+            if (__atomic_sub_fetch(&gGopCopyPool.remaining, 1u, __ATOMIC_RELEASE) == 0u) {
+                thread_wakeup((event_t)&gGopCopyPool.doneToken);
+            }
+        }
+    }
+}
+
+uint32_t gopEnsureCopyPool(void)
+{
+    uint32_t st = __atomic_load_n(&gGopCopyPool.initState, __ATOMIC_ACQUIRE);
+    if (st == 2u) {
+        return gGopCopyPool.workerCount + 1u;
+    }
+    if (st == 1u) {
+        return 1u; /* initializing on another core; fall back inline */
+    }
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gGopCopyPool.initState, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return 1u;
+    }
+    uint32_t wantThreads = 4u;
+    (void)PE_parse_boot_argn("baldur-gop-threads", &wantThreads, sizeof(wantThreads));
+    if (wantThreads < 1u) {
+        wantThreads = 1u;
+    } else if (wantThreads > kGopMaxWorkers + 1u) {
+        wantThreads = kGopMaxWorkers + 1u;
+    }
+    uint32_t spawned = 0u;
+    for (uint32_t w = 1u; w < wantThreads; ++w) {
+        thread_t t = nullptr;
+        if (kernel_thread_start(gopCopyWorker, (void *)(uintptr_t)w, &t) == KERN_SUCCESS) {
+            thread_deallocate(t);
+            ++spawned;
+        } else {
+            break;
+        }
+    }
+    gGopCopyPool.workerCount = spawned;
+    __atomic_store_n(&gGopCopyPool.initState, 2u, __ATOMIC_RELEASE);
+    printf("BALDUR GopDisplay: multi-threaded scanout pool ready (threads=%u, req=%u)\n",
+           spawned + 1u, wantThreads);
+    return spawned + 1u;
+}
+
+void gopExecuteParallel(const GopCopyJob &job)
+{
+    const uint32_t totalThreads = gopEnsureCopyPool();
+    if (totalThreads <= 1u || __atomic_exchange_n(&gGopCopyPool.busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        gopRunBand(job, 0u, 1u);
+        return;
+    }
+    gGopCopyPool.job = job;
+    gGopCopyPool.activeThreads = totalThreads;
+    __atomic_store_n(&gGopCopyPool.remaining, totalThreads - 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gGopCopyPool.gen, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gGopCopyPool.gen);
+
+    gopRunBand(job, 0u, totalThreads);
+
+    while (__atomic_load_n(&gGopCopyPool.remaining, __ATOMIC_ACQUIRE) != 0u) {
+        for (unsigned spin = 0u; spin < 4000u; ++spin) {
+            if (__atomic_load_n(&gGopCopyPool.remaining, __ATOMIC_ACQUIRE) == 0u) {
+                break;
+            }
+            __asm__ volatile("yield");
+        }
+        if (__atomic_load_n(&gGopCopyPool.remaining, __ATOMIC_ACQUIRE) == 0u) {
+            break;
+        }
+        assert_wait_timeout((event_t)&gGopCopyPool.doneToken, THREAD_UNINT, 2u, NSEC_PER_MSEC);
+        if (__atomic_load_n(&gGopCopyPool.remaining, __ATOMIC_ACQUIRE) == 0u) {
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    __atomic_store_n(&gGopCopyPool.busy, 0u, __ATOMIC_RELEASE);
+}
+
+bool gopFlushEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t v = 1u;
+        (void)PE_parse_boot_argn("baldur-gop-flush", &v, sizeof(v));
+        cached = (v != 0u) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+}  // namespace
+
+extern "C" void baldur_gop_flush_dcache_mt(const void *addr, uint64_t bytes)
+{
+    if (!addr || !bytes || !gopFlushEnabled()) {
+        return;
+    }
+    GopCopyJob job = {};
+    job.kind = kGopJobFlush;
+    job.src = reinterpret_cast<uintptr_t>(addr);
+    job.flushBytes = bytes;
+    if (bytes < 262144ull) {
+        gopRunFlushBand(job, 0u, 1u);
+        return;
+    }
+    gopExecuteParallel(job);
+}
+
+extern "C" int baldur_gop_copy_scanout_mt(volatile void *destination, uint64_t destinationBytes,
+                                          uint64_t destinationStride, const void *source,
+                                          uint64_t sourceBytes, uint64_t sourceStride,
+                                          uint32_t width, uint32_t height, uint32_t rot,
+                                          uint32_t useSrgb, const uint8_t *srgbTbl)
+{
+    if (!destination || !source || !width || !height || width > 16384u || height > 16384u) {
+        return 0;
+    }
+    const uint32_t r = (rot == 90u || rot == 180u || rot == 270u) ? rot : 0u;
+    const uint32_t physW = (r == 90u || r == 270u) ? height : width;
+    const uint32_t physH = (r == 90u || r == 270u) ? width : height;
+    const uint64_t dstRow = (uint64_t)physW * 4ull;
+    const uint64_t srcRow = (uint64_t)width * 4ull;
+    const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(destination);
+    const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+    if ((dstAddr & 3u) != 0u || (destinationStride & 3u) != 0u) {
+        return 0;
+    }
+    if (destinationStride < dstRow || destinationStride > UINT64_MAX / physH ||
+        destinationBytes < (uint64_t)physH * destinationStride ||
+        (uint64_t)physH * destinationStride > UINTPTR_MAX - dstAddr) {
+        return 0;
+    }
+    if (sourceStride < srcRow || sourceStride > UINT64_MAX / height ||
+        sourceBytes < (uint64_t)height * sourceStride ||
+        (uint64_t)height * sourceStride > UINTPTR_MAX - srcAddr) {
+        return 0;
+    }
+    GopCopyJob job = {};
+    job.kind = kGopJobCopy32;
+    job.width = width;
+    job.height = height;
+    job.physW = physW;
+    job.physH = physH;
+    job.rot = r;
+    job.useSrgb = (useSrgb != 0u && srgbTbl != nullptr) ? 1u : 0u;
+    job.dst = reinterpret_cast<uintptr_t>(destination);
+    job.src = reinterpret_cast<uintptr_t>(source);
+    job.dstStride = destinationStride;
+    job.srcStride = sourceStride;
+    job.tbl = srgbTbl;
+    gopExecuteParallel(job);
+    return 1;
+}
+
+extern "C" int baldur_gop_convert_half_scanout_mt(volatile void *destination, uint64_t destinationBytes,
+                                                  uint64_t destinationStride, const void *source,
+                                                  uint64_t sourceBytes, uint64_t sourceStride,
+                                                  uint32_t width, uint32_t height, uint32_t rot,
+                                                  const uint8_t *halfTbl)
+{
+    if (!destination || !source || !halfTbl || !width || !height || width > 16384u || height > 16384u) {
+        return 0;
+    }
+    const uint32_t r = (rot == 90u || rot == 180u || rot == 270u) ? rot : 0u;
+    const uint32_t physW = (r == 90u || r == 270u) ? height : width;
+    const uint32_t physH = (r == 90u || r == 270u) ? width : height;
+    const uint64_t dstRow = (uint64_t)physW * 4ull;
+    const uint64_t srcRow = (uint64_t)width * 8ull;
+    const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(destination);
+    const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+    if ((dstAddr & 3u) != 0u || (destinationStride & 3u) != 0u) {
+        return 0;
+    }
+    if (destinationStride < dstRow || destinationStride > UINT64_MAX / physH ||
+        destinationBytes < (uint64_t)physH * destinationStride ||
+        (uint64_t)physH * destinationStride > UINTPTR_MAX - dstAddr) {
+        return 0;
+    }
+    if (sourceStride < srcRow || sourceStride > UINT64_MAX / height ||
+        sourceBytes < (uint64_t)height * sourceStride ||
+        (uint64_t)height * sourceStride > UINTPTR_MAX - srcAddr) {
+        return 0;
+    }
+    GopCopyJob job = {};
+    job.kind = kGopJobCopyHalf;
+    job.width = width;
+    job.height = height;
+    job.physW = physW;
+    job.physH = physH;
+    job.rot = r;
+    job.dst = reinterpret_cast<uintptr_t>(destination);
+    job.src = reinterpret_cast<uintptr_t>(source);
+    job.dstStride = destinationStride;
+    job.srcStride = sourceStride;
+    job.tbl = halfTbl;
+    gopExecuteParallel(job);
+    return 1;
 }
