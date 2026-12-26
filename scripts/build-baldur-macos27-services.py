@@ -138,7 +138,9 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
 
     svc_dir = device / "package/BaldurMacos27Services"
     acm_dir = svc_dir / "acm"
-    includes = [output, svc_dir, acm_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    bt_dir = svc_dir / "bt"
+    wifi_vendor = device / "package/BaldurWifi/vendor"
+    includes = [output, svc_dir, acm_dir, bt_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
@@ -150,6 +152,10 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (acm_dir / "MinimalAppleACMProbe.cpp", [], False),
         (acm_dir / "BaldurAcmHooks.cpp", [], False),
         (acm_dir / "MinimalAppleACM.cpp", [], False),
+        (bt_dir / "qbt_tty.c", ["-Wno-sign-compare", "-Wno-missing-designated-field-initializers"], True),
+        (bt_dir / "BaldurBtFirmware.c", [], True),
+        (bt_dir / "BaldurBtPower.cpp", [], False),
+        (bt_dir / "BaldurBluetooth.cpp", [], False),
         (svc_dir / "NativeSoftGpu.cpp", [], False),
         (svc_dir / "Macos27Services.cpp", [], False),
     ]

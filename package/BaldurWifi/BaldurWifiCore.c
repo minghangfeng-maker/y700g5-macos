@@ -496,14 +496,38 @@ wifi_pin(unsigned w, size_t off, unsigned mux, unsigned pull, unsigned drive, in
 }
 
 static int
-wifi_power(void)
+baldur_wcn_vote_core_rails(void)
 {
-	/* TB323FU WCN7860 PMIC rails (baldur-wifi.dtsi & baldur-regulators.dtsi). */
+	/* TB323FU WCN7860 shared PMIC rails (baldur-wifi.dtsi & baldur-regulators.dtsi). */
 	static const struct { const char *name; uint16_t mv; uint8_t mode; } rails[] = {
 		{"L3G_E0", 1200, 5}, {"L3K_E1", 1200, 7}, {"L2G_E0", 1800, 5},
 		{"S2J_E1", 892, 0},  {"S8F_E0", 1876, 0}, {"S7F_E0", 1328, 7},
 		{"S1J_E1", 892, 0},
 	};
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		int err = baldur_rpmh_resource(rails[i].name, 0, rails[i].mv);
+		if (err) return err;
+		if (rails[i].mode) {
+			err = baldur_rpmh_resource(rails[i].name, 8, rails[i].mode);
+			if (err) return err;
+		}
+		err = baldur_rpmh_resource(rails[i].name, 4, 1);
+		if (err) return err;
+	}
+	return 0;
+}
+
+int
+baldur_wcn_vote_rails(void)
+{
+	int err = baldur_wcn_vote_core_rails();
+	if (err) return err;
+	return baldur_rpmh_resource("C1A_E0", 4, 1);
+}
+
+static int
+wifi_power(void)
+{
 	/* TB323FU PCIe0 PHY PAM rails (xbl_cfg_3_1116c.dts pcie0 node); best-effort. */
 	static const struct { const char *name; uint16_t mv; uint8_t mode; } phy_rails[] = {
 		{"L1D_E0", 1200, 7}, {"L3D_E0", 880, 7}, {"L3I_E0", 880, 7},
@@ -512,11 +536,7 @@ wifi_power(void)
 	WIFI_TRY(wifi_pin(W_PERST, 0, 0, 1, 0, 0));
 	WIFI_TRY(wifi_pin(W_EN, 0, 0, 1, 0, 0));
 	wifi_sleep(NULL, 5000);
-	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
-		WIFI_TRY(baldur_rpmh_resource(rails[i].name, 0, rails[i].mv));
-		if (rails[i].mode) WIFI_TRY(baldur_rpmh_resource(rails[i].name, 8, rails[i].mode));
-		WIFI_TRY(baldur_rpmh_resource(rails[i].name, 4, 1));
-	}
+	WIFI_TRY(baldur_wcn_vote_core_rails());
 	for (unsigned i = 0; i < sizeof(phy_rails) / sizeof(phy_rails[0]); i++) {
 		if (baldur_rpmh_resource(phy_rails[i].name, 0, phy_rails[i].mv) == 0) {
 			if (phy_rails[i].mode) (void)baldur_rpmh_resource(phy_rails[i].name, 8, phy_rails[i].mode);
@@ -1760,6 +1780,14 @@ wifi_firmware_recover(int error)
 	return error;
 }
 
+static volatile int g_wifi_settled = 0;
+
+int
+baldur_wifi_settle_state(void)
+{
+	return __atomic_load_n(&g_wifi_settled, __ATOMIC_ACQUIRE);
+}
+
 static void
 wifi_thread(void *unused, wait_result_t result)
 {
@@ -1774,6 +1802,7 @@ wifi_thread(void *unused, wait_result_t result)
 	int err = peach_net_init();
 	if (!err) err = wifi_start();
 	if (!err) {
+		__atomic_store_n(&g_wifi_settled, 1, __ATOMIC_RELEASE);
 		wifi_net_state = PeachNetReady;
 		peach_net_status(&wifi_wmi, wifi_net_state, wifi_wmi.scan_done ? 0 : EAGAIN);
 		wifi_step = "en0 ready";
@@ -1805,6 +1834,7 @@ wifi_thread(void *unused, wait_result_t result)
 		if (!err) wifi_sleep(NULL, wifi_tx.bound ? 1000 : 5000);
 	}
 	g_wifi_last_err = err;
+	__atomic_store_n(&g_wifi_settled, -1, __ATOMIC_RELEASE);
 	if (g_wifi_boot_mode == 2 && err == ECANCELED) {
 		g_wifi_last_err = 0;
 		wifi_step = "probe-pass";
@@ -1839,6 +1869,7 @@ native_baldur_wifi_start(void)
 {
 	int on = 0;
 	if (!PE_parse_boot_argn("baldur-wifi", &on, sizeof(on)) || on <= 0) {
+		__atomic_store_n(&g_wifi_settled, -1, __ATOMIC_RELEASE);
 		return;
 	}
 	if (__atomic_exchange_n(&g_wifi_started, 1u, __ATOMIC_ACQ_REL)) {
@@ -1854,5 +1885,7 @@ native_baldur_wifi_start(void)
 	printf("[BALDUR-WIFI] scheduling WCN7860 Peach bring-up (baldur-wifi=%d)\n", on);
 	if (kernel_thread_start(wifi_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		__atomic_store_n(&g_wifi_settled, -1, __ATOMIC_RELEASE);
 	}
 }

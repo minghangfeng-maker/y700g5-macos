@@ -27,6 +27,7 @@ extern "C" IOService *native_soft_gpu_allocate(void) __attribute__((weak_import)
 extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void baldur_syscfg_probe(void);
 extern "C" void minimal_appleacm_probe(void);
+extern "C" void baldur_bluetooth_probe(void);
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
@@ -345,6 +346,8 @@ extern "C" void native_baldur_services_start(void)
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();
     }
+
+    baldur_bluetooth_probe();
 
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);
