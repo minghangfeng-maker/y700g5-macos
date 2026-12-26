@@ -885,7 +885,18 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         peach_net_info(&info);
         if (info.state == PeachNetFailed) return ENXIO;
         if (p.version != 1u || p.radios < 1u) return EINVAL;
-        const unsigned wantOn = p.state[0] != 0u ? 1u : 0u;
+        unsigned wantOn = p.state[0] != 0u ? 1u : 0u;
+        if (!wantOn) {
+            static uint32_t gBootOffIgnored = 0u;
+            uint64_t upNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
+            if (upNs < 25ull * NSEC_PER_SEC &&
+                __atomic_exchange_n(&gBootOffIgnored, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                printf("[BALDUR-WIFI] ignoring stale persisted airportd power-OFF at boot (%llu s)\n",
+                       (unsigned long long)(upNs / NSEC_PER_SEC));
+                wantOn = 1u;
+            }
+        }
         lck_mtx_lock(&gAppleLock);
         gSoftPower = wantOn;
         if (!wantOn) {

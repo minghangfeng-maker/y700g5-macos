@@ -1298,6 +1298,24 @@ wifi_mhi_failure(void)
 	printf("[BALDUR-WIFI] layer errors CE/HTC/WMI/HTT/RX/TX %d/%d/%d/%d/%d/%d WMI %#x HTT %#x\n",
 	    wifi_ce.error, wifi_htc.error, wifi_wmi.error, wifi_htt.error,
 	    wifi_rx.error, wifi_tx.error, wifi_wmi.last_event, wifi_htt.last_message);
+	{
+		unsigned wmi_ep = wifi_htc.wmi_endpoint;
+		const PeachHtcEndpoint *e = (wmi_ep < PEACH_HTC_ENDPOINTS) ? &wifi_htc.endpoint[wmi_ep] : NULL;
+		const PeachCeRing *ce3 = &wifi_ce.channel[3].ring;
+		uint32_t ce3_hw = ce3->pointer.bytes ? *(volatile uint32_t *)ce3->pointer.bytes : 0xffffffffu;
+		uint32_t mgmt_tail = wifi_wmi.mgmt_rx_dma.bytes ?
+		    *(volatile uint32_t *)((unsigned char *)wifi_wmi.mgmt_rx_dma.bytes + 1088) : 0u;
+		printf("[BALDUR-WIFI] HTC wmi_ep=%u cred=%u/%u rep=%u add=%u last_ep=%u/%u cmd=%#x/%u vdev=%u\n",
+		    wmi_ep, e ? e->credits : 0xffu, e ? e->allocation : 0xffu,
+		    wifi_htc.credit_reports, wifi_htc.credits_added,
+		    wifi_htc.last_credit_ep, wifi_htc.last_credit_count,
+		    wifi_wmi.last_cmd_id, wifi_wmi.last_cmd_len, wifi_wmi.vdev_sent);
+		printf("[BALDUR-WIFI] CE3 tx=%u wp/rp=%u/%u hw=%u CE1/2 rx=%u/%u mgmt_rx=%llu/%llu tail=%#x\n",
+		    wifi_ce.tx_sent[3], ce3->wp, ce3->rp, ce3_hw,
+		    wifi_ce.rx_reaped[1], wifi_ce.rx_reaped[2],
+		    (unsigned long long)wifi_wmi.mgmt_rx_received,
+		    (unsigned long long)wifi_wmi.mgmt_rx_discarded, mgmt_tail);
+	}
 	uint32_t status = 0, debug[6] = {0};
 	(void)wifi_rd(W_BAR, 0x48, &status);
 	printf("[BALDUR-WIFI] MHI state %u EE %u status %#x\n",
@@ -1407,6 +1425,17 @@ wifi_mission_start(PeachMhiDma calibration)
 	    peach_htc_init(&wifi_htc, &wifi_ce, &wifi_htc_ops) ||
 	    peach_htt_init(&wifi_htt, &wifi_htc) ||
 	    peach_wmi_init(&wifi_wmi, &wifi_htc, &wifi_wmi_ops)) return EIO;
+	{
+		uint32_t mgmt_mode = 0u, only_2g = 0u, half_dbm = 0u;
+		(void)PE_parse_boot_argn("baldur-wifi-mgmt", &mgmt_mode, sizeof(mgmt_mode));
+		(void)PE_parse_boot_argn("baldur-wifi-2g", &only_2g, sizeof(only_2g));
+		(void)PE_parse_boot_argn("baldur-wifi-halfdbm", &half_dbm, sizeof(half_dbm));
+		wifi_wmi.mgmt_srng_mode = (mgmt_mode <= 2u) ? mgmt_mode : 0u;
+		wifi_wmi.scan_2g_only = only_2g != 0u ? 1u : 0u;
+		wifi_wmi.chan_half_dbm = half_dbm != 0u ? 1u : 0u;
+		printf("[BALDUR-WIFI] WMI knobs: mgmt=%u 2g=%u halfdbm=%u\n",
+		    wifi_wmi.mgmt_srng_mode, wifi_wmi.scan_2g_only, wifi_wmi.chan_half_dbm);
+	}
 	wifi_step = "WLFW WLAN_CFG/MISSION";
 	unsigned char mac[6];
 	baldur_wifi_get_mac(mac);
@@ -1472,6 +1501,13 @@ wifi_mission_start(PeachMhiDma calibration)
 		return 0;
 	}
 	printf("[BALDUR-WIFI] passive scan complete: %u BSS found\n", wifi_wmi.bss_count);
+	for (unsigned i = 0; i < wifi_wmi.bss_count && i < 8u; i++) {
+		const PeachWmiBss *b = &wifi_wmi.bss[i];
+		printf("[BALDUR-WIFI] BSS#%u %02x:%02x:%02x:%02x:%02x:%02x %uMHz rssi=%d ssid=%.*s\n",
+		    i, b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3], b->bssid[4], b->bssid[5],
+		    b->frequency, b->rssi,
+		    (int)(b->ssid_bytes > 32u ? 32u : b->ssid_bytes), (const char *)b->ssid);
+	}
 	return 0;
 }
 
@@ -1675,7 +1711,7 @@ wifi_restart_mission(PeachMhiDma calibration)
 	wifi_arena = (uintptr_t)arena.bytes;
 	wifi_arena_iova = arena.iova;
 	memset(&wifi_firmware, 0, sizeof(wifi_firmware));
-	memset(&wifi_rddm, 0, sizeof(wifi_rddm));
+	if (wifi_rddm.bytes) memset(wifi_rddm.bytes, 0, wifi_rddm.capacity);
 	wifi_rddm_session = 0;
 	memset(&wifi_host, 0, sizeof(wifi_host));
 	memset(&wifi_wlfw, 0, sizeof(wifi_wlfw));

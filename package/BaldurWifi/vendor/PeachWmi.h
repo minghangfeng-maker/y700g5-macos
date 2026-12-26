@@ -95,6 +95,10 @@ typedef struct {
     PeachWmiKey keys[5]; /* pairwise slot0, GTK indices 0..3 in slots1..4 */
     unsigned key_pending, key_done, key_index, key_group;
     int error;
+    unsigned mgmt_srng_mode; /* 0=off(CE2), 1=full(HOST4+0xf6), 2=HOST4 without 0xf6 */
+    unsigned scan_2g_only;   /* 1=2.4GHz channels only */
+    unsigned chan_half_dbm;  /* 1=half-dBm power encoding in 0x3003 */
+    uint32_t last_cmd_id, last_cmd_len;
     PeachWmiMemory memory[PEACH_WMI_MEMORY_REQUESTS];
     unsigned char command[2048];
     unsigned scan_target_bytes, scan_target_bssid_valid;

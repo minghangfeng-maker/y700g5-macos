@@ -546,13 +546,31 @@ static int send_command(PeachWmi *w, unsigned id, size_t n)
 {
     if (w->error) return w->error;
     if (n < 4 || n > sizeof(w->command)) return PeachMhiInvalid;
+    w->last_cmd_id = id;
+    w->last_cmd_len = (uint32_t)n;
     p32(w->command, id);
     uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 10000000;
     int err;
     while ((err = peach_htc_send(w->htc, 0x100, w->command, n)) == PeachCeFull) {
         WTRY(w, progress(w));
-        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return w->error = PeachMhiTimeout;
+        if (w->htc->ops.now_us(w->htc->ops.context) >= end) {
+            unsigned ep = w->htc->wmi_endpoint;
+            const PeachHtcEndpoint *e = (ep < PEACH_HTC_ENDPOINTS) ? &w->htc->endpoint[ep] : NULL;
+            const PeachCeRing *ce3 = &w->htc->ce->channel[3].ring;
+            uint32_t hw_tail = ce3->pointer.bytes ? *(volatile uint32_t *)ce3->pointer.bytes : 0xffffffffu;
+            report(w, "WMI send timeout id/len", id, (uint32_t)n);
+            report(w, "WMI send timeout credits/alloc", e ? e->credits : 0xffu, e ? e->allocation : 0xffu);
+            report(w, "WMI send timeout reports/added", w->htc->credit_reports, w->htc->credits_added);
+            report(w, "WMI send timeout CE3 wp_rp/hw", (ce3->wp << 16) | ce3->rp, hw_tail);
+            report(w, "WMI send timeout CE1/CE2 rx", w->htc->ce->rx_reaped[1], w->htc->ce->rx_reaped[2]);
+            return w->error = PeachMhiTimeout;
+        }
         w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    if (!err && (id == 0x4003 || id == 0x3003 || id == 0x5001 || id == 0x5008 || id == 0x3001)) {
+        unsigned ep = w->htc->wmi_endpoint;
+        unsigned cred = (ep < PEACH_HTC_ENDPOINTS) ? w->htc->endpoint[ep].credits : 0xffu;
+        report(w, "WMI cmd sent id/credits", id, cred);
     }
     return err;
 }
@@ -588,7 +606,7 @@ static int allocate_memory(PeachWmi *w)
             bytes > w->ops.iova_bytes - (m->dma.iova - w->ops.iova_base)) return bad(w);
         report(w, "WMI host memory id/bytes", m->id, (uint32_t)bytes);
     }
-    if (service(w, 420)) {
+    if (w->mgmt_srng_mode != 0 && service(w, 420)) {
         WTRY(w, w->ops.allocate(w->ops.context, MGMT_RX_STORAGE, &w->mgmt_rx_dma));
         PeachMhiDma d = w->mgmt_rx_dma;
         if (!d.bytes || d.capacity < MGMT_RX_STORAGE || (d.iova & 63) ||
@@ -704,11 +722,15 @@ int peach_wmi_start_management(PeachWmi *w, PeachHtt *h)
     };
     w->ops.barrier(w->ops.context);
     WTRY(w, peach_htt_setup_ring(h, &request));
-    memset(w->command, 0, 20);
-    tlv(w->command + 4, 82, 12);
-    p32(w->command + 12, 0xf6); /* MGMT_SRNG_REAP_EVENT_THRESHOLD, SOC pdev=0 */
-    p32(w->command + 16, 1);
-    WTRY(w, send_command(w, 0x4003, 20));
+    if (w->mgmt_srng_mode != 2) {
+        memset(w->command, 0, 20);
+        tlv(w->command + 4, 82, 12);
+        p32(w->command + 12, 0xf6); /* MGMT_SRNG_REAP_EVENT_THRESHOLD, SOC pdev=0 */
+        p32(w->command + 16, 1);
+        WTRY(w, send_command(w, 0x4003, 20));
+    } else {
+        report(w, "WMI management SRNG 0xf6 skipped", w->mgmt_srng_mode, 0);
+    }
     w->mgmt_rx_write = MGMT_RX_ENTRIES - 1;
     w->mgmt_rx_started = 1;
     w->ops.barrier(w->ops.context);
@@ -747,7 +769,11 @@ int peach_wmi_poll_management(PeachWmi *w)
             w->mgmt_rx_received++;
             peach_wmi_receive(w, buffer + 4, bytes - 4);
             if (w->error) return w->error;
-        } else w->mgmt_rx_discarded++;
+        } else {
+            if (w->mgmt_rx_discarded < 3)
+                report(w, "WMI management discarded w0/w1", u32(buffer), u32(buffer + 4));
+            w->mgmt_rx_discarded++;
+        }
         memset(buffer, 0, MGMT_RX_BYTES);
         unsigned next = w->mgmt_rx_write;
         ring[next * 2] = (uint32_t)address;
@@ -797,8 +823,10 @@ static int configure_scan_channels(PeachWmi *w)
         120,124,128,132,136,140,144,149,153,157,161,165,169,173,177};
     w->channel_count = 0;
     for (unsigned i = 1; i <= 14; i++) WTRY(w, scan_channel(w, i == 14 ? 2484 : 2407 + i * 5, 1));
-    for (unsigned i = 0; i < sizeof(five_ghz) / sizeof(five_ghz[0]); i++)
-        WTRY(w, scan_channel(w, 5000 + five_ghz[i] * 5, 2));
+    if (!w->scan_2g_only) {
+        for (unsigned i = 0; i < sizeof(five_ghz) / sizeof(five_ghz[0]); i++)
+            WTRY(w, scan_channel(w, 5000 + five_ghz[i] * 5, 2));
+    }
     if (!w->channel_count) return bad(w);
     report(w, "WMI passive scan channels/country", w->channel_count,
         w->regulatory[w->radio.phy].alpha2);
@@ -812,8 +840,10 @@ static int configure_scan_channels(PeachWmi *w)
         tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
         unsigned mode = c->frequency < 2500 ? ((c->flags & 4) ? 2 : 1) : 0;
         p32(p + 16, mode | 1u << 7 | ((c->flags & 2) ? 1u << 10 : 0));
-        p32(p + 20, c->power << 8 | c->power << 16);
-        p32(p + 24, c->antenna | c->power << 8); /* 20MHz width enum=0 */
+        unsigned pw = w->chan_half_dbm ? ((c->power * 2u) & 255u) : c->power;
+        unsigned ant = w->chan_half_dbm ? 0u : c->antenna;
+        p32(p + 20, pw << 8 | pw << 16);
+        p32(p + 24, ant | pw << 8); /* 20MHz width enum=0 */
     }
     return send_command(w, 0x3003, (size_t)(p - w->command));
 }

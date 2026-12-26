@@ -1884,7 +1884,7 @@ uint32_t gopEnsureCopyPool(void)
     if (!__atomic_compare_exchange_n(&gGopCopyPool.initState, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return 1u;
     }
-    uint32_t wantThreads = 4u;
+    uint32_t wantThreads = 6u;
     (void)PE_parse_boot_argn("baldur-gop-threads", &wantThreads, sizeof(wantThreads));
     if (wantThreads < 1u) {
         wantThreads = 1u;

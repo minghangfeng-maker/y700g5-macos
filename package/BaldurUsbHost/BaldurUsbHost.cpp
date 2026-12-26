@@ -61,6 +61,10 @@ constexpr uint32_t kXhciWindowBytes = 0x8000u;
 constexpr uint32_t kDwc3GicIntid = 165u; /* SM8850P usb_dwc3: GIC_SPI 133 (32 + 133), level-high */
 
 constexpr uint64_t kQscratchPhys = 0x0a6f8800ull;
+constexpr uint64_t kUsbGccPhys = 0x00139000ull;
+constexpr uint64_t kUsbPhyBcrPhys = 0x00112000ull;
+constexpr uint64_t kUsbTcsrPagePhys = 0x01fd5000ull;
+constexpr uint32_t kUsbTcsrUsb2Off = 0x5cu;
 constexpr uint64_t kM31PhyPhys = 0x088e3000ull;
 constexpr uint32_t kM31PhyBytes = 0x1000u;
 constexpr uint64_t kTlmmBasePhys = 0x0f100000ull;
@@ -149,6 +153,9 @@ bool gHidPersonalitiesAdded = false;
 IOMemoryMap *gDwcMap = nullptr;
 IOMemoryMap *gQsMap = nullptr;
 IOMemoryMap *gM31Map = nullptr;
+IOMemoryMap *gUsbGccMap = nullptr;
+IOMemoryMap *gUsbPhyBcrMap = nullptr;
+IOMemoryMap *gUsbTcsrMap = nullptr;
 IOMemoryMap *gTlmmMap = nullptr;
 IOMemoryMap *gSmmuCbMap = nullptr;
 IOMemoryMap *gRepObsMap = nullptr;
@@ -168,7 +175,11 @@ IOBufferMemoryDescriptor *gSmmuL1Desc = nullptr;
 uintptr_t gDwcVa = 0;
 uintptr_t gQsVa = 0;
 uintptr_t gM31Va = 0;
+uintptr_t gUsbGccVa = 0;
+uintptr_t gUsbPhyBcrVa = 0;
+uintptr_t gUsbTcsrVa = 0;
 uintptr_t gTlmmVa = 0;
+uint32_t gDetectedM31Fsel = 0x60u;
 uintptr_t gSmmuCbVa = 0;
 uintptr_t gRepObsVa = 0;
 
@@ -2034,8 +2045,128 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
     }
 }
 
+void initUsbClocksAndM31Phy(bool forceReset)
+{
+    if (!gUsbGccVa) {
+        (void)mapMmioRange(kUsbGccPhys, 0x1000u, &gUsbGccMap, &gUsbGccVa);
+    }
+    if (!gUsbPhyBcrVa) {
+        (void)mapMmioRange(kUsbPhyBcrPhys, 0x1000u, &gUsbPhyBcrMap, &gUsbPhyBcrVa);
+    }
+    if (!gUsbTcsrVa) {
+        (void)mapMmioRange(kUsbTcsrPagePhys, 0x1000u, &gUsbTcsrMap, &gUsbTcsrVa);
+    }
+    if (!gM31Va) {
+        (void)mapMmioRange(kM31PhyPhys, kM31PhyBytes, &gM31Map, &gM31Va);
+    }
+
+    /* 1. Enable all 5 SM8850P (kaanapali) GCC USB30_PRIM branch clocks so
+     * BaldurUsbHost is completely self-contained even with baldur-usb-cdc=0. */
+    if (gUsbGccVa) {
+        static const uint32_t kCbcrs[5] = {0x18u, 0x28u, 0x2cu, 0x90u, 0x94u};
+        for (unsigned c = 0; c < 5u; ++c) {
+            const uint32_t v = rd32(gUsbGccVa + kCbcrs[c]);
+            if ((v & 1u) == 0u) {
+                wr32(gUsbGccVa + kCbcrs[c], v | 1u);
+                dsbSy();
+            }
+            for (unsigned t = 0; t < 200u; ++t) {
+                if ((rd32(gUsbGccVa + kCbcrs[c]) & 0x80000000u) == 0u) {
+                    break;
+                }
+                IODelay(10u);
+            }
+        }
+    }
+
+    /* 2. Enable SM8850P TCSR USB2 refclk (0x01fd505c bit 0) and let it settle. */
+    uint32_t tcsr5c = 0u;
+    if (gUsbTcsrVa) {
+        const uint32_t ref = rd32(gUsbTcsrVa + kUsbTcsrUsb2Off);
+        if ((ref & 1u) == 0u) {
+            wr32(gUsbTcsrVa + kUsbTcsrUsb2Off, ref | 1u);
+            dsbSy();
+        }
+        tcsr5c = rd32(gUsbTcsrVa + kUsbTcsrUsb2Off);
+        IOSleep(2u);
+    }
+
+    /* 3. Bring up M31 eUSB2 PHY (0x088e3000) if POR/disabled or forceReset requested. */
+    if (!gM31Va) {
+        return;
+    }
+    const uint32_t orig50 = rd32(gM31Va + 0x50u);
+    const uint32_t orig54 = rd32(gM31Va + 0x54u);
+    const uint32_t orig3c = rd32(gM31Va + 0x3cu);
+    const uint32_t origFsel = orig54 & 0x70u;
+    if (origFsel == 0x40u || origFsel == 0x60u) {
+        gDetectedM31Fsel = origFsel;
+    }
+    const bool needInit = forceReset || ((orig50 & 2u) != 0u) || ((orig54 & 1u) == 0u) || ((orig3c & 1u) == 0u);
+    if (!needInit) {
+        /* Still ensure HS_DISCONNECT_EN_TX (0x1bc bit 4) is enabled for Host mode. */
+        wr32(gM31Va + 0x1bcu, rd32(gM31Va + 0x1bcu) | (1u << 4));
+        dsbSy();
+        printf("BALDUR UsbHost: M31 PHY already active (tcsr5c=%#x 50=%#x 54=%#x 3c=%#x)\n",
+               tcsr5c, orig50, orig54, orig3c);
+        return;
+    }
+
+    if (gUsbPhyBcrVa) {
+        wr32(gUsbPhyBcrVa + 0u, rd32(gUsbPhyBcrVa + 0u) | 1u);
+        dsbSy();
+        IODelay(150u);
+        wr32(gUsbPhyBcrVa + 0u, rd32(gUsbPhyBcrVa + 0u) & ~1u);
+        dsbSy();
+        IODelay(50u);
+    }
+
+    struct PhyWrite {
+        uint32_t off;
+        uint32_t mask;
+        uint32_t val;
+    };
+    const uint32_t fsel = gDetectedM31Fsel;
+    const PhyWrite kSeq[] = {
+        {0x094u, 0x02u, 0x02u},
+        {0x050u, 0x02u, 0x02u},
+        {0x054u, 0x01u, 0x01u},
+        {0x154u, 0x01u, 0x00u},
+        {0x0b8u, 0x01u, 0x01u},
+        {0x1a8u, 0x80u, 0x80u},
+        {0x054u, 0x70u, fsel},
+        {0x16cu, 0x0cu, 0x00u},
+        {0x17cu, 0x0fu, 0x07u},
+        {0x168u, 0x07u, 0x00u},
+        {0x15cu, 0x03u, 0x00u},
+        {0x064u, 0x08u, 0x08u},
+        {0x064u, 0x04u, 0x04u},
+        {0x03cu, 0x01u, 0x01u},
+        {0x054u, 0x02u, 0x02u},
+        {0x054u, 0x04u, 0x00u},
+        {0x1bcu, 0x10u, 0x10u},
+        {0x050u, 0x02u, 0x00u},
+        {0x064u, 0x08u, 0x00u},
+        {0x094u, 0x02u, 0x00u},
+    };
+    for (unsigned i = 0; i < sizeof(kSeq) / sizeof(kSeq[0]); ++i) {
+        const uint32_t cur = rd32(gM31Va + kSeq[i].off);
+        wr32(gM31Va + kSeq[i].off, (cur & ~kSeq[i].mask) | (kSeq[i].val & kSeq[i].mask));
+        dsbSy();
+    }
+    IOSleep(2u);
+    printf("BALDUR UsbHost: M31 PHY %s (tcsr5c=%#x fsel=%#x 50=%#x->%#x 54=%#x->%#x 3c=%#x->%#x 1bc=%#x)\n",
+           forceReset ? "force-reset" : "init", tcsr5c, fsel,
+           orig50, rd32(gM31Va + 0x50u), orig54, rd32(gM31Va + 0x54u),
+           orig3c, rd32(gM31Va + 0x3cu), rd32(gM31Va + 0x1bcu));
+}
+
 bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
 {
+    /* Ensure GCC USB30 clocks, TCSR USB2 refclk, and M31 eUSB2 PHY are active
+     * before touching DWC3 (works identically with baldur-usb-cdc=0 or =1). */
+    initUsbClocksAndM31Phy(false);
+
     const uint32_t gsnpsid = rd32(gDwcVa + kDwcGsnpsid);
     const uint32_t ip = gsnpsid >> 16;
     if (ip != 0x5533u && ip != 0x3331u && ip != 0x3332u) {
@@ -2096,22 +2227,49 @@ bool switchDwc3ToHost(uint32_t *outMaxPorts, uintptr_t *outOpBase)
     dsbSy();
     IOSleep(1u);
 
-    /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 250 ms. */
-    dctl = (rd32(gDwcVa + kDwcDctl) & ~((1u << 31) | (0xfu << 5))) | (1u << 30);
-    wr32(gDwcVa + kDwcDctl, dctl);
-    dsbSy();
+    /* 3. Pulse DCTL.CSFTRST (bit 30 at 0xc704), wait clear up to 250 ms.
+     * On timeout, force-reset M31 eUSB2 PHY + UTMI-as-PIPE clock and retry once
+     * so DWC3 never stays permanently wedged if ABL/bootloader left PHY asleep. */
     bool csftrstOk = false;
-    for (unsigned t = 0; t < 250u; ++t) {
-        if ((rd32(gDwcVa + kDwcDctl) & (1u << 30)) == 0u) {
-            csftrstOk = true;
-            break;
+    for (unsigned attempt = 0; attempt < 2u && !csftrstOk; ++attempt) {
+        if (attempt > 0u) {
+            printf("BALDUR UsbHost: DCTL.CSFTRST attempt 1 timed out (dctl=%08x); force-resetting M31 PHY and retrying\n",
+                   rd32(gDwcVa + kDwcDctl));
+            wr32(gDwcVa + kDwcDctl, rd32(gDwcVa + kDwcDctl) & ~((1u << 31) | (1u << 30) | (0xfu << 5)));
+            dsbSy();
+            IOSleep(2u);
+            initUsbClocksAndM31Phy(true);
+            wr32(gDwcVa + kDwcGctl, rd32(gDwcVa + kDwcGctl) | (1u << 0));
+            wr32(gDwcVa + kDwcGusb2PhyCfg, rd32(gDwcVa + kDwcGusb2PhyCfg) & ~((1u << 6) | (1u << 8)));
+            wr32(gDwcVa + kDwcGusb3PipeCtl, rd32(gDwcVa + kDwcGusb3PipeCtl) & ~(1u << 17));
+            dsbSy();
+            wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 8));
+            dsbSy();
+            IODelay(200u);
+            wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) | (1u << 0) | (1u << 3));
+            dsbSy();
+            IODelay(200u);
+            wr32(gQsVa + 0x08u, rd32(gQsVa + 0x08u) & ~(1u << 8));
+            dsbSy();
+            IOSleep(2u);
         }
-        IOSleep(1u);
+        dctl = (rd32(gDwcVa + kDwcDctl) & ~((1u << 31) | (0xfu << 5))) | (1u << 30);
+        wr32(gDwcVa + kDwcDctl, dctl);
+        dsbSy();
+        for (unsigned t = 0; t < 250u; ++t) {
+            if ((rd32(gDwcVa + kDwcDctl) & (1u << 30)) == 0u) {
+                csftrstOk = true;
+                break;
+            }
+            IOSleep(1u);
+        }
     }
     if (!csftrstOk) {
         gUsbHostStep = "dwc3-csftrst-to";
         gUsbHostErr = rd32(gDwcVa + kDwcDctl);
-        printf("BALDUR UsbHost: DCTL.CSFTRST timeout (dctl=%08x)\n", gUsbHostErr);
+        wr32(gDwcVa + kDwcDctl, gUsbHostErr & ~(1u << 30));
+        dsbSy();
+        printf("BALDUR UsbHost: DCTL.CSFTRST timeout after retry (dctl=%08x)\n", gUsbHostErr);
         dumpHostSnapshot("T1-csftrst-fail", 0, 0);
         return false;
     }

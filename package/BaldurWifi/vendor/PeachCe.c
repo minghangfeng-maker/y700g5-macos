@@ -178,6 +178,7 @@ int peach_ce_send(PeachCe *c, unsigned pipe, unsigned metadata, const void *p, s
     put32(d, (uint32_t)addr); put32(d + 4, (uint32_t)(addr >> 32) | (uint32_t)n << 16);
     put32(d + 8, metadata); put32(d + 12, 0);
     barrier(c); r->wp = next;
+    c->tx_sent[pipe]++;
     CTRY(c, write32(c, r->doorbell, r->wp * r->dwords));
     return 0;
 }
@@ -211,6 +212,7 @@ static int receive_one(PeachCe *c, unsigned pipe, unsigned *received)
     barrier(c);
     CTRY(c, write32(c, s->doorbell + 4, s->rp * s->dwords));
     CTRY(c, write32(c, r->doorbell, r->wp * r->dwords));
+    c->rx_reaped[pipe]++;
     *received = 1;
     return 0;
 }

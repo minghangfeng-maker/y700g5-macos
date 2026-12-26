@@ -3015,7 +3015,7 @@ gpu_flush_all(void)
 {
 	static int on = -1;
 	if (on < 0) {
-		on = 1;
+		on = 0;
 		(void)PE_parse_boot_argn("baldur-a840-flushall", &on, sizeof(on));
 	}
 	return on != 0;

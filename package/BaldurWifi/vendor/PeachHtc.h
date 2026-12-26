@@ -22,6 +22,7 @@ typedef struct {
     PeachHtcEndpoint endpoint[PEACH_HTC_ENDPOINTS];
     unsigned ready, started, receiving, credit_size, credit_count, max_endpoints;
     unsigned pending_service, pending_credits, response_ready, wmi_endpoint, htt_endpoint;
+    uint32_t credit_reports, credits_added, last_credit_ep, last_credit_count;
     int error;
     unsigned char packet[3520];
 } PeachHtc;

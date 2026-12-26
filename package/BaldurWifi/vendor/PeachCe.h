@@ -42,6 +42,7 @@ typedef struct {
     PeachCeChannel channel[PEACH_CE_CHANNELS];
     unsigned prepared, started, polling, next_channel;
     uint32_t last_register, last_value;
+    uint32_t tx_sent[PEACH_CE_CHANNELS], rx_reaped[PEACH_CE_CHANNELS];
     int error;
 } PeachCe;
 

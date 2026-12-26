@@ -36,9 +36,13 @@ static int trailer(PeachHtc *h, const unsigned char *p, size_t n)
                 unsigned ep = p[i], count = p[i + 1];
                 if (ep >= PEACH_HTC_ENDPOINTS || !h->endpoint[ep].service) return bad(h);
                 PeachHtcEndpoint *e = &h->endpoint[ep];
+                h->credit_reports++;
+                h->last_credit_ep = ep;
+                h->last_credit_count = count;
                 if (e->flow_control) {
                     if (count > e->allocation - e->credits) return bad(h);
                     e->credits += count;
+                    h->credits_added += count;
                 }
             }
         }
