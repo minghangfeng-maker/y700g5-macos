@@ -10,8 +10,9 @@
 | [`zhangxucheng018/UniXNU-iceland`](https://github.com/zhangxucheng018/UniXNU-iceland) | OnePlus Pad 3 Pro `OPD2513` / **SM8850P** | 与 TB323FU **完全同款 SM8850P**：WCN7860 Wi-Fi/BT、SM8850P ADSP (`0xa1400000`/`0x4600000`) + **同款 WCD9395 麦克风 (GPIO 161)**、`MinimalAppleACM` (`acm=3` 修管理员弹窗)、`IcelandSysCfg` (消除 Safari 5s 卡顿)、M31 eUSB2 + QMP USB3/DP 寄存器字典 |
 | [`UniXNU/UniXNU`](https://github.com/UniXNU/UniXNU) (`12-20..12-26`, +46 commits) | 上游框架 | 8 个 arm64e 通用补丁转正、`GopFramebuffer` 4 层/CursorPlane/UBWC/VBlank、`ArmDTPlatform` USB Host 电源父节点、`Ath12kWifi` `aa9a1b0`、`QcaBluetooth` `2e10ce0`、`NativeMetal` YCbCr CSC |
 
-## 2. M6.2（今晚已实现并送 CI 编译）
+## 2. 今晚已完成并全部 CI 编译通过的里程碑（M6.2 / M6.3 / M6.4）
 
+### M6.2（commit `2ab48eb`，CI Run `51997967571` GREEN）
 1. **Wi-Fi Phase 15 `-3` (`PeachMhiTimeout`) 根因定位与多旋钮修复**（`package/BaldurWifi/`）：
    - 干净单字体实机日志证实 Phase 1–14 全通（固件从 `modem_a` 读取、冷校准、PCIe Gen3 x2、MHI M0/EE=2、HTC READY `2/0x800`、WMI READY、HTT v3.143、39 监管信道 `"US"`），失败点精确锁定在 `configure_scan_channels (0x3003)` / `create_scan_vdev (0x5001/0x5008)` 内的 `send_command()` 等 HTC WMI credit 超时 10s。
    - 新增 3 个 boot-arg 旋钮 + 全量 HTC/CE/WMI/MGMT 诊断，单内核可免重编完成全部 A/B 验证：
@@ -27,15 +28,18 @@
 3. **M5 实机验证参数内化为内核默认值**：
    - `baldur-gop-threads` 默认 `4 -> 6`（`GopDisplaySupport.cpp`），`baldur-a840-flushall` 默认 `1 -> 0`（`BaldurA840Core.c`），回收 ~45 B boot-args 预算。
 
-## 3. 后续里程碑蓝图（硬件参数已全部核对 TB323FU DTS）
+### M6.3（commit `80d0b3c`，CI Run `52001258627` GREEN）
+- **`MinimalAppleACM`（`acm=3`，默认关闭、按需开启）**：提供 `AppleCredentialManager` IOKit 服务，修复系统设置隐私/安全性/管理员授权密码弹窗（DeepSeek 审查修复 `root == nullptr` 路径后合入，host 单测全通过）。
+- **`BaldurSysCfg`（`baldur-syscfg=1`，默认开启）**：提供 `AppleDiagnosticDataAccessReadOnly`，消除 Safari / WebContent 沙盒启动 5 秒卡顿。
 
-### M6.3 — 蓝牙（性价比最高，硬件接线与 `wuji` 100% 一致）
-- **TB323FU 实测硬件（`baldur-wifi.dtsi`）**：
-  - 芯片：WCN7860 BT（`bt_peach`），HS-UART = `uart18`（QUPv3 wrapper 3 SE5 `@0x01994000`，GIC SPI `587`）
-  - 引脚：TLMM `24/25/26/27` (`func 1`, `qup3_se5`)，`bt-sw-ctrl` = TLMM `18`
-  - **使能脚**：`BT_EN` = `PMH0104`（SPMI **bus 1**, SID `9`, PPID `0x98c`）GPIO 5（active-high）
-  - 电源轨：与 Wi-Fi 共享 `L3G_E0/L2G_E0/S2J_E1/S8F_E0/S7F_E0/S1J_E1/C1A_E0` + BT 独占天线 LDO `L6K_E1`（须提取共享引用计数电源模块 `BaldurWcnPower.c`）
-- **移植路径**：引入官方 `UniXNU/QcaBluetooth` + `wuji/WujiBt.cpp` + `Sm8850GeniUart.c`（UART 时钟 `gcc_qupv3_wrap3_s5_clk` 51.2 MHz → 3.2 Mbaud），固件优先从本机 `modem_a`/`vendor` 分区或 `NGPUADD2` 加载（核对 `brhbtfw20.tlv`/`brhbtnv20.bin` 实际文件名），参考 `iceland` 的 `icebt_le_fast=1`（压缩 BLE 键鼠轮询间隔到 7.5 ms）与 UART RX 边发边排空。
+### M6.4（commit `0757862`，CI Run `52006111683` GREEN）
+- **WCN7860 蓝牙驱动 `BaldurBluetooth`（`baldur-bt=1|2`，默认关闭、零侵入）**：
+  - 100% BSD-2-Clause-Patent（复用官方 `QcaBluetooth/qbt_tty.c` + SM8850P 纯 PIO QUP3 SE5 UART18 `0x01994000` + GIC SPI 587 / INTID 619 + `PMH0104@9` GPIO 5 SPMI bus 1 + 互斥串行化 `baldur_wcn_vote_rails()`）。
+  - 直接从平板 UFS `bluetooth_a`/`bluetooth_b` 分区（LUN 4, `BTFM.bin`）按需读取 `image/brhbtfw20.tlv` + `image/brhbtnv20.bin`，**不增加 1 字节 `boot_a.img` 体积**。
+  - 支持 3.2 Mbps BRAHMA 2.0 握手（含 `0x31 0x00 0xF1 0xFF` peri baud 命令与 `baldur-bt=2` 强制 115200 兜底）、`/dev/cu.BLTH` + `/arm-io/bluetooth` + `IOService("bluetooth")`、LE 连接停顿辅助与 BLE HID 7.5–8.75 ms 低延迟改写。
+  - 经 Codex 审查修复 6 项 P1（GCC 投票防覆盖、SPMI bus 1 相对索引、MMIO 失败早退、sysctl 未启用返回 `ENXIO`、POD `Region` 无未构造 `OSSharedPtr`、电源失败早停）后一次过编。
+
+## 3. 后续里程碑蓝图（M7–M8，硬件参数已全部核对 TB323FU DTS）
 
 ### M7 — 音频扬声器 + 麦克风（`wuji` 功放/HAL + `iceland` ADSP/Mic 组合）
 - **TB323FU 实测硬件（`baldur-audio.dtsi`）**：
