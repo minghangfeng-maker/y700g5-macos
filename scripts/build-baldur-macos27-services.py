@@ -28,6 +28,7 @@ def main() -> None:
     device, tree, framework, _ = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
+    c_record = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
 
     aks_dir = framework / "drivers/AppleKeyStoreState"
     aes_dir = framework / "drivers/SoftwareAES"
@@ -136,22 +137,35 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     )
 
     svc_dir = device / "package/BaldurMacos27Services"
-    includes = [output, svc_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    acm_dir = svc_dir / "acm"
+    includes = [output, svc_dir, acm_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
-        (aks_dir / "NativeKeyStoreEvents.cpp", []),
-        (gen_aes, ["-DNATIVE_AES_DARWIN26=1"]),
-        (svc_dir / "AppleKeyStoreHooks.cpp", []),
-        (svc_dir / "BaldurEthernet.cpp", []),
-        (svc_dir / "BaldurAddonFw.cpp", []),
-        (svc_dir / "NativeSoftGpu.cpp", []),
-        (svc_dir / "Macos27Services.cpp", []),
+        (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
+        (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
+        (svc_dir / "AppleKeyStoreHooks.cpp", [], False),
+        (svc_dir / "BaldurEthernet.cpp", [], False),
+        (svc_dir / "BaldurAddonFw.cpp", [], False),
+        (svc_dir / "BaldurSysCfg.cpp", [], False),
+        (acm_dir / "MinimalAppleACMRegistry.c", [], True),
+        (acm_dir / "MinimalAppleACMProbe.cpp", [], False),
+        (acm_dir / "BaldurAcmHooks.cpp", [], False),
+        (acm_dir / "MinimalAppleACM.cpp", [], False),
+        (svc_dir / "NativeSoftGpu.cpp", [], False),
+        (svc_dir / "Macos27Services.cpp", [], False),
     ]
-    deferred_names = {"NativeKeyStoreEvents.cpp", "NativeAES.cpp", "NativeSoftGpu.cpp"}
+    deferred_names = {
+        "NativeKeyStoreEvents.cpp",
+        "NativeAES.cpp",
+        "NativeSoftGpu.cpp",
+        "BaldurSysCfg.cpp",
+        "MinimalAppleACM.cpp",
+    }
     objects: list[Path] = []
-    for path, extra in sources:
+    for path, extra, is_c in sources:
         obj = output / (path.stem + ".o")
-        cmd = build_compile_cmd(record, path, obj, includes, extra)
-        res = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        rec = c_record if is_c else record
+        cmd = build_compile_cmd(rec, path, obj, includes, extra, c_only=is_c)
+        res = subprocess.run(cmd, cwd=rec["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:
             raise SystemExit(f"{path.name} compile failed:\n{res.stdout[-6000:]}")

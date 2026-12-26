@@ -25,6 +25,8 @@ extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" IOService *native_soft_gpu_allocate(void) __attribute__((weak_import));
 extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
+extern "C" void baldur_syscfg_probe(void);
+extern "C" void minimal_appleacm_probe(void);
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
@@ -304,6 +306,9 @@ extern "C" void native_baldur_services_start(void)
                            !aks->start(resources) ? "start" : nullptr;
         printf("BALDUR Services: AppleKeyStore %s\n", step ? step : "started");
     }
+
+    baldur_syscfg_probe();
+    minimal_appleacm_probe();
 
     if (aesParentOk) {
         if (IOService *aes = native_aes_allocate()) {
