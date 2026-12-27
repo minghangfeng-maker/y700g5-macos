@@ -815,6 +815,7 @@ void wifiWorker(void *, wait_result_t)
     uint64_t activeAt = pNowMs();
     uint32_t lastBssLogged = 0u;
     uint32_t lastScans = 0u;
+    bool initialScanKicked = false;
 
     for (;;) {
         const int busy = nw_wifi_step();
@@ -830,6 +831,12 @@ void wifiWorker(void *, wait_result_t)
                    st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
                    st.channels);
             baldur_wifi_net_radio_ready(st.mac);
+        }
+
+        if (gNetRadioReady && !initialScanKicked && !nw_wifi_teardown_pending()) {
+            initialScanKicked = true;
+            const int scRc = nw_wifi_scan(nullptr, 0);
+            printf("[BALDUR-WIFI] initial scan after radio-on -> %d\n", scRc);
         }
 
         msiConfirm();

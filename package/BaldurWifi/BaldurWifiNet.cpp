@@ -278,6 +278,7 @@ LCK_GRP_DECLARE(gNetGroup, "baldur-wifi-net");
 LCK_MTX_DECLARE(gAppleLock, &gNetGroup);
 
 volatile uint32_t gRadioReady = 0;
+uint64_t gRadioReadyNs = 0;
 unsigned gSoftPower = 1;
 bool gLinkSuppressed = false;
 bool gKeyed = false;
@@ -488,6 +489,7 @@ void nwOnScanDone(void)
     gResultNext = 0;
     gResultGen++;
     lck_mtx_unlock(&gAppleLock);
+    printf("[BALDUR-WIFI] scan done: bss=%d\n", nw_wifi_bss_count());
     post80211Event(kEvScanDone, nullptr, 0);
 }
 
@@ -887,7 +889,9 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
     const int assocRes = gAssocResult;
     const bool keyed = gKeyed;
     lck_mtx_unlock(&gAppleLock);
-    const unsigned powered = (ready && softOn) ? 1u : 0u;
+    /* Report soft power (default ON) even while Ath12kWifi is still loading firmware so
+     * airportd never persists OFF during boot before the radio comes online. */
+    const unsigned powered = softOn ? 1u : 0u;
 
     switch (r->type) {
     case 43: /* DRIVER_VERSION */
@@ -1012,7 +1016,7 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
         return giveTrunc(r, io, &ev, sizeof(ev));
     }
     case 11: /* SCAN_RESULT */ {
-        if (!powered) return EIO;
+        if (!powered || !ready) return EIO;
         const int count = nw_wifi_bss_count();
         nw_bss_info b = {};
         lck_mtx_lock(&gAppleLock);
@@ -1034,7 +1038,7 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
         break;
     }
 
-    if (!powered || st.state < NW_STA_ASSOC) return ENOENT;
+    if (!powered || !ready || st.state < NW_STA_ASSOC) return ENOENT;
 
     switch (r->type) {
     case 1: /* SSID */ {
@@ -1244,18 +1248,27 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         int err = io.in(io.ctx, r->data, &p, n);
         if (err) return err;
         if (p.version != 1u || p.radios < 1u) return EINVAL;
+        const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
         unsigned wantOn = p.state[0] != 0u ? 1u : 0u;
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        static bool gSawPostReadyOn = false;
+        static uint32_t gPostReadyOffIgnored = 0u;
+        if (ready && wantOn) gSawPostReadyOn = true;
         if (!wantOn) {
-            static uint32_t gBootOffIgnored = 0u;
-            uint64_t upNs = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
-            if (upNs < 25ull * NSEC_PER_SEC &&
-                __atomic_exchange_n(&gBootOffIgnored, 1u, __ATOMIC_ACQ_REL) == 0u) {
-                printf("[BALDUR-WIFI] ignoring stale persisted airportd power-OFF at boot (%llu s)\n",
-                       (unsigned long long)(upNs / NSEC_PER_SEC));
+            if (!ready) {
+                printf("[BALDUR-WIFI] ignoring power-OFF before radio ready (%llu s)\n",
+                       (unsigned long long)(nowNs / NSEC_PER_SEC));
+                wantOn = 1u;
+            } else if (!gSawPostReadyOn && (nowNs - gRadioReadyNs) < 25ull * NSEC_PER_SEC &&
+                       __atomic_exchange_n(&gPostReadyOffIgnored, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                printf("[BALDUR-WIFI] ignoring stale persisted airportd power-OFF (%llu s after ready)\n",
+                       (unsigned long long)((nowNs - gRadioReadyNs) / NSEC_PER_SEC));
                 wantOn = 1u;
             }
         }
+        printf("[BALDUR-WIFI] power set req=%u -> want=%u (ready=%u)\n",
+               p.state[0], wantOn, ready ? 1u : 0u);
         lck_mtx_lock(&gAppleLock);
         gSoftPower = wantOn;
         if (!wantOn) {
@@ -1264,13 +1277,12 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         }
         lck_mtx_unlock(&gAppleLock);
         if (!wantOn) disconnectUser();
-        const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
         if (ready) {
             nw_wifi_power(wantOn ? 1 : 0);
             baldur_wifi_runtime_wake();
         }
-        postPowerEvent((ready && wantOn) ? 1u : 0u);
-        postDriverAvailable(ready && wantOn, true);
+        postPowerEvent(wantOn ? 1u : 0u);
+        postDriverAvailable(wantOn != 0u, true);
         return 0;
     }
     if (r->type == 90) {
@@ -1390,17 +1402,13 @@ public:
         rq.interface[15] = 0;
         memcpy(&rq.type, in + reqAt + 16, 4);
         memcpy(&rq.value, in + reqAt + 20, 4);
-        uint32_t headLen = 0;
-        uint64_t headData = 0;
-        memcpy(&headLen, in + 4, 4);
-        memcpy(&headData, in + 8, 8);
-        if (headLen != 0u || headData != 0ull) {
-            rq.length = headLen;
-            rq.data = headData;
-        } else {
-            memcpy(&rq.length, in + reqAt + 24, 4);
-            memcpy(&rq.data, in + reqAt + 32, 8);
-        }
+        /* macOS 27.3 IOUserClient envelope: {code(4), sentLen(4), data[...], apple80211req(40)}.
+         * For SET, sentLen at in+4 is the inline payload length at in+8.
+         * For GET, room==4 means a value-only query (rq.length=0, answer is 4-byte rq.value). */
+        uint32_t sentLen = 0;
+        memcpy(&sentLen, in + 4, 4);
+        memcpy(&rq.length, in + reqAt + 24, 4);
+        memcpy(&rq.data, in + reqAt + 32, 8);
 
         UcCopyCtx uc;
         uc.inBase = in;
@@ -1427,23 +1435,41 @@ public:
             uc.outDescToken = 0xffffffffffff0000ull;
         }
 
-        if (isGet && outDesc && outDescBytes) {
-            rq.data = uc.outDescToken;
-            rq.length = outDescBytes;
-        } else if (isGet && uc.outBase && uc.outBytes) {
-            rq.data = reinterpret_cast<uint64_t>(uc.outBase);
-            rq.length = uc.outBytes;
-        }
-
-        if (isSet && kUcDataAt <= inBytes && uint64_t(rq.length) <= uint64_t(inBytes - kUcDataAt)) {
-            uc.inlineIn = true;
-            rq.data = reinterpret_cast<uint64_t>(in + kUcDataAt);
+        const uint32_t outRoom = outDesc ? outDescBytes : uc.outBytes;
+        bool valueOnlyGet = false;
+        if (isGet) {
+            if (outRoom == 4u && rq.length == 0u) {
+                valueOnlyGet = true;
+                rq.length = 0u;
+                rq.data = 0ull;
+            } else if (outDesc && outDescBytes) {
+                rq.data = uc.outDescToken;
+                rq.length = outDescBytes;
+            } else if (uc.outBase && uc.outBytes) {
+                rq.data = reinterpret_cast<uint64_t>(uc.outBase);
+                rq.length = uc.outBytes;
+            }
+        } else {
+            if (rq.length == 0u) rq.length = sentLen;
+            if (kUcDataAt <= inBytes && uint64_t(rq.length) <= uint64_t(inBytes - kUcDataAt)) {
+                uc.inlineIn = true;
+                rq.data = reinterpret_cast<uint64_t>(in + kUcDataAt);
+            }
         }
 
         const IoOps io = {&uc, ucCopyIn, ucCopyOut};
         const int err = dispatchApple80211(isSet, &rq, io);
 
-        if (isGet && outDesc && outDescBytes) {
+        if (isGet && err == 0 && (valueOnlyGet || rq.length == 0u) && outRoom >= 4u) {
+            const uint32_t v = static_cast<uint32_t>(rq.value);
+            if (outDesc && outDescBytes >= 4u) {
+                (void)outDesc->writeBytes(0, &v, 4u);
+                args->structureOutputDescriptorSize = 4u;
+            } else if (uc.outBase && uc.outBytes >= 4u) {
+                memcpy(uc.outBase, &v, 4u);
+                args->structureOutputSize = 4u;
+            }
+        } else if (isGet && outDesc && outDescBytes) {
             args->structureOutputDescriptorSize = (rq.length < outDescBytes) ? rq.length : outDescBytes;
         } else if (isGet && uc.outBase && uc.outBytes) {
             args->structureOutputSize = (rq.length < uc.outBytes) ? rq.length : uc.outBytes;
@@ -1925,13 +1951,18 @@ void baldur_wifi_net_radio_ready(const uint8_t mac[6])
         memcpy(ctrl->mac, mac, 6);
     }
     nw_wifi_set_events(&gNwEvents);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    lck_mtx_lock(&gAppleLock);
+    gSoftPower = 1u;
+    gRadioReadyNs = nowNs;
+    lck_mtx_unlock(&gAppleLock);
     __atomic_store_n(&gRadioReady, 1u, __ATOMIC_RELEASE);
     nw_wifi_power(1);
-    (void)nw_wifi_scan(nullptr, 0);
     baldur_wifi_runtime_wake();
     postDriverAvailable(true, true);
     postPowerEvent(1u);
-    printf("[BALDUR-WIFI] Ath12kWifi radio bound to en0; initial scan queued\n");
+    printf("[BALDUR-WIFI] Ath12kWifi radio bound to en0 (softPower=1)\n");
 }
 
 /* ---- xnu-12377 IOKit MMIO & DMA helpers for BaldurWifiHw.c ---- */
