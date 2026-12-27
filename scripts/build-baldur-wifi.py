@@ -51,7 +51,9 @@ def emit_wifi_slots(device: Path, gen_dir: Path) -> None:
         f'#define BALDUR_WIFI_SET_FLAGS_VA {int(b["__ZN18IONetworkInterface8setFlagsEtt"], 16):#x}ULL\n'
         f'#define BALDUR_WIFI_MED_CREATE_VA {int(b["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
         f'#define BALDUR_WIFI_MED_ADD_VA {int(b["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
+        f'#define BALDUR_WIFI_MED_GET_TYPE_VA {int(b["__ZN15IONetworkMedium17getMediumWithTypeEPK12OSDictionaryjj"], 16):#x}ULL\n'
         f'#define BALDUR_WIFI_PUB_MED_VA {int(b["__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary"], 16):#x}ULL\n'
+        f'#define BALDUR_WIFI_SET_SEL_MED_VA {int(b["__ZN19IONetworkController17setSelectedMediumEPK15IONetworkMedium"], 16):#x}ULL\n'
         f'static const uint16_t baldur_wifi_slot_diversity[{len(abi["slots"])}] = {{ {ctrl_divs} }};\n'
         f'static const uint16_t baldur_wifi_iface_slot_diversity[{len(abi["interface_slots"])}] = {{ {iface_divs} }};\n',
         encoding="utf-8",

@@ -815,7 +815,9 @@ void wifiWorker(void *, wait_result_t)
     uint64_t activeAt = pNowMs();
     uint32_t lastBssLogged = 0u;
     uint32_t lastScans = 0u;
-    bool initialScanKicked = false;
+    uint32_t autoScan = 0u;
+    (void)PE_parse_boot_argn("baldur-wifi-autoscan", &autoScan, sizeof(autoScan));
+    bool initialScanKicked = (autoScan == 0u);
 
     for (;;) {
         const int busy = nw_wifi_step();
@@ -835,8 +837,13 @@ void wifiWorker(void *, wait_result_t)
 
         if (gNetRadioReady && !initialScanKicked && !nw_wifi_teardown_pending()) {
             initialScanKicked = true;
-            const int scRc = nw_wifi_scan(nullptr, 0);
-            printf("[BALDUR-WIFI] initial scan after radio-on -> %d\n", scRc);
+            static const uint32_t kInitFreqs[] = {
+                2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+                5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825,
+            };
+            const int scRc = nw_wifi_scan_frequencies(
+                nullptr, 0, kInitFreqs, sizeof(kInitFreqs) / sizeof(kInitFreqs[0]));
+            printf("[BALDUR-WIFI] autoscan (22 dual-band ch) -> %d\n", scRc);
         }
 
         msiConfirm();

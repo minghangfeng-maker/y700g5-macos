@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
  * BALDUR (TB323FU / SM8850P) macOS 27.3 (26C5035r) native Wi-Fi en0 interface
- * backed by the official UniXNU/Ath12kWifi stack (include/nw_abi.h):
- *   - Runtime-adopted IOEthernetController + IOEthernetInterface (zero
- *     IONetworkingFamily link symbols, zero IO80211Family metaclass collision)
- *   - IFNET_SUBFAMILY_WIFI (3), IOClassNameOverride = IO80211Controller /
- *     IO80211Interface, NativeSandboxGrantProcess = airportd,sharingd,wifivelocityd
- *   - BaldurWifiUserClient (CoreWiFi / airportd selectors 0/1/5/6/7)
- *   - macOS 27.3 Apple80211 protocol handler (2280-byte scan results with 0x8d0
- *     continuous-time timestamp, 0x2720-byte CHANNELS_INFO, 23-byte card
- *     capabilities with WPA2 + MFP + WPA3-SAE + named-scan + scan-done bits,
- *     592/656-byte ASSOCIATE with WPA2 PBKDF2-SHA1 & WPA3-SAE auto-detection,
- *     540-byte macOS 27.3 ASSOC_DONE event, DRIVER_AVAILABLE 0xf8-byte +
- *     POWER_CHANGED 24-byte + LINK_CHANGED 32-byte BSD kernel events)
- *   - xnu-12377 IOKit MMIO & DMA allocation helpers for BaldurWifiHw.c
+ * backed by the official UniXNU/Ath12kWifi stack (include/nw_abi.h).
+ *
+ * Follows upstream wuji (Lenovo Y700 TB324ZC, macOS 27.3) ShengEthernet.cpp +
+ * WifiNet.cpp + WifiScan{,Result,Policy}.h verbatim for the Apple80211 /
+ * IOUserClient / KEV / BPF / ifnet contract, combined with TB323FU's runtime-
+ * adopted IOEthernetController / IOEthernetInterface (zero IONetworkingFamily
+ * link symbols) and WPA2-PSK/WPA3-SAE RSN auto-detection.
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -29,6 +23,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -42,6 +37,9 @@
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
+extern "C" {
+#include <net/bpf.h>
+}
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include <stdint.h>
@@ -51,11 +49,18 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/sockio.h>
+#include <sys/systm.h>
 
 #include "BaldurWifi.h"
 #include "BaldurWifiPbkdf2.h"
 #include "BaldurWifiSlots.h"
+#include "WifiScan.h"
+#include "WifiScanPolicy.h"
+#include "WifiScanResult.h"
 #include "nw_abi.h"
+
+static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX,
+              "scan frequencies limit matches Ath12kWifi ABI");
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_wifi_net_uc_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurWifiNet.cpp");
@@ -65,10 +70,8 @@ extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 namespace {
 
 constexpr uint16_t kMetaClassBaseDiversity = 0xcda1;
-constexpr unsigned long kSiocSa80211 = 0x802869c8UL;
-constexpr unsigned long kSiocGa80211 = 0xc02869c9UL;
-constexpr uint32_t kUcSetCmd = 0x802869c8u;
-constexpr uint32_t kUcGetCmd = 0xc02869c9u;
+constexpr unsigned long kSiocSa80211 = 0x802869c8UL; /* _IOW('i', 200, struct apple80211req) */
+constexpr unsigned long kSiocGa80211 = 0xc02869c9UL; /* _IOWR('i', 201, struct apple80211req) */
 
 /* IOEthernetController slots (26C5035r net-ether-26C5035r.json). */
 constexpr unsigned kSlotGetMetaClass     = 7;
@@ -77,8 +80,8 @@ constexpr unsigned kSlotStop             = 191;
 constexpr unsigned kSlotNewUserClient    = 245;
 constexpr unsigned kSlotOutputPacket     = 273;
 constexpr unsigned kSlotGetFeatures      = 274;
-constexpr unsigned kSlotAllocatePacket   = 299;
-constexpr unsigned kSlotFreePacket       = 303;
+constexpr unsigned kSlotGetMediumDict    = 279;
+constexpr unsigned kSlotSetSelectedMed   = 309;
 constexpr unsigned kSlotSetLinkStatus    = 310;
 constexpr unsigned kSlotEnable           = 316;
 constexpr unsigned kSlotDisable          = 317;
@@ -94,113 +97,41 @@ constexpr unsigned kSlotSetPromiscMode   = 366;
 constexpr unsigned kIfaceSlotGetMetaClass  = 7;
 constexpr unsigned kIfaceSlotNewUserClient = 245;
 constexpr unsigned kIfaceSlotInit          = 273;
-constexpr unsigned kIfaceSlotInputPacket   = 277;
 constexpr unsigned kIfaceSlotGetNamePrefix = 282;
 constexpr unsigned kIfaceSlotGetUnitNumber = 289;
 constexpr unsigned kIfaceSlotPerformCmd    = 306;
 constexpr unsigned kIfaceSlotGetIfnet      = 307;
 constexpr unsigned kIfaceSlotAttachDLL     = 314;
 
-constexpr uint32_t kUcSmallReqAt = 0x3c08u;
-constexpr uint32_t kUcLargeReqAt = 0x3c008u;
-constexpr uint32_t kUcDataAt     = 0x08u;
-
 constexpr uint32_t kIONetworkFeatureNoBSDWait = 0x00000001u;
 constexpr uint32_t kIONetworkLinkValid        = 0x00000001u;
 constexpr uint32_t kIONetworkLinkActive       = 0x00000002u;
-constexpr uint32_t kIOReturnOutputSuccess     = 0x00000000u;
 constexpr uint32_t kIOMediumIEEE80211Auto     = 0x00000080u; /* IFM_IEEE80211 | IFM_AUTO */
-constexpr uint64_t kLinkBaud                  = 866000000ULL;
+constexpr uint64_t kLinkBaud                  = 1000ULL * 1000ULL * 1000ULL;
 
-/* macOS 27.3 Apple80211 wire structures. */
-struct AppleRequest {
-    char interface[16];
-    int32_t type, value;
-    uint32_t length;
-    uint32_t pad;
-    uint64_t data;
+/* Apple80211 wire request (identical to upstream wuji WifiNet.cpp). */
+struct apple80211req {
+    char req_if_name[16];
+    int32_t req_type;
+    int32_t req_val;
+    uint32_t req_len;
+    uint32_t req_kernel; /* nonzero when req_data is a kernel buffer (UC); ioctl clears it */
+    user_addr_t req_data;
 };
-static_assert(sizeof(AppleRequest) == 40 && offsetof(AppleRequest, data) == 32,
-              "Apple80211 ioctl envelope");
+static_assert(sizeof(apple80211req) == 40 && __builtin_offsetof(apple80211req, req_data) == 32,
+              "apple80211req layout");
 
-struct AppleChannel {
-    uint32_t version, channel, flags;
+enum {
+    kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7,
+    kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11, kCardCaps = 12, kState = 13,
+    kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20,
+    kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28,
+    kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
+    kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90,
+    kCurrentNetwork = 103, kLinkChangedData = 156, kChannelsInfo = 207,
+    kHwSupportedChannels = 254, kAbortScan = 382, kVirtualIfState = 503,
+    kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
-struct AppleChannels {
-    uint32_t version, count;
-    AppleChannel channels[401];
-    uint32_t unused;
-};
-static_assert(sizeof(AppleChannels) == 4824, "AppleChannels");
-
-constexpr uint32_t kChannelsInfoBytes = 0x2720u;
-constexpr uint32_t kScanResultBytes27 = 2280u;
-constexpr uint32_t kScanResultTimestampAt = 0x8d0u;
-
-struct AppleScanResultHead {
-    uint32_t version;           /* 0x00 */
-    AppleChannel channel;       /* 0x04 */
-    uint16_t noise_known;       /* 0x10 */
-    int16_t noise, snr, rssi;   /* 0x12 0x14 0x16 */
-    uint16_t beacon_interval;   /* 0x18 */
-    uint16_t capability;        /* 0x1a */
-    uint8_t bssid[6];           /* 0x1c */
-    uint8_t rate_count, unused0;/* 0x22 */
-    uint32_t rates[15];         /* 0x24 */
-    uint8_t ssid_bytes;         /* 0x60 */
-    uint8_t ssid[32];           /* 0x61 */
-    uint8_t unused1[3];
-    uint32_t age_ms;            /* 0x84 */
-    uint8_t flags, unused2;     /* 0x88 */
-    uint16_t ie_bytes;          /* 0x8a */
-};
-static_assert(sizeof(AppleScanResultHead) == 0x8c, "AppleScanResultHead");
-
-struct AppleJoinLegacy {
-    uint32_t version;
-    uint16_t mode, auth_lower, auth_upper, unused0;
-    uint32_t ssid_bytes;
-    uint8_t ssid[32], bssid[6], unused1[2];
-    uint32_t key_version, key_bytes, key_cipher;
-    uint16_t key_flags, key_index;
-    uint8_t key[64];
-};
-struct AppleJoin27 {
-    uint32_t version;
-    uint16_t mode, unused0;
-    uint32_t auth_lower, auth_upper;
-    uint32_t ssid_bytes;
-    uint8_t ssid[32], bssid[6], unused1[2];
-    uint32_t key_version, key_bytes, key_cipher;
-    uint16_t key_flags, key_index;
-    uint8_t key[64];
-};
-struct AppleLinkEvent {
-    uint8_t down, unused0[3];
-    int32_t rssi;
-    uint16_t snr, noise;
-    uint8_t unused1[4], involuntary, unused2[3];
-    uint32_t reason, subreason;
-    uint8_t unused3[4];
-};
-struct ApplePower {
-    uint32_t version, radios, state[4];
-};
-struct AppleDriverAvail {
-    uint32_t version, flags, available, unused0, reason, subreason;
-    uint8_t unused1[0xf8 - 24];
-};
-struct AppleAssocEvent27 {
-    uint8_t attempts[10][52];
-    uint32_t reserved[2], reason, result, has_result;
-};
-static_assert(sizeof(AppleJoinLegacy) == 0x88 && offsetof(AppleJoinLegacy, key) == 0x48, "JoinLegacy");
-static_assert(sizeof(AppleJoin27) == 0x8c && offsetof(AppleJoin27, key) == 0x4c, "Join27");
-static_assert(sizeof(AppleLinkEvent) == 32, "AppleLinkEvent");
-static_assert(sizeof(ApplePower) == 24, "ApplePower");
-static_assert(sizeof(AppleDriverAvail) == 0xf8, "AppleDriverAvail");
-static_assert(sizeof(AppleAssocEvent27) == 540 && offsetof(AppleAssocEvent27, result) == 0x214 &&
-              offsetof(AppleAssocEvent27, has_result) == 0x218, "AppleAssocEvent27");
 
 enum : uint32_t {
     kEvPowerChanged    = 1,
@@ -211,6 +142,7 @@ enum : uint32_t {
     kEvScanDone        = 10,
     kEvDriverAvailable = 55,
 };
+
 enum : int {
     kAssocPending = 0,
     kAssocOk      = 1,
@@ -219,18 +151,77 @@ enum : int {
     kAssocBadKey  = 21,
 };
 
-constexpr uint16_t kBaseChannelFreqs[] = {
-    /* 2.4 GHz 1..13 */
+/* 26C5035r apple80211_join_status (548 bytes, exact wuji WifiNet.cpp layout). */
+struct assoc_event27 {
+    uint8_t attempts[10][52];
+    uint32_t reserved[2], reason, result, has_result;
+    uint8_t join_addr[6], join_pad[2];
+};
+static_assert(sizeof(assoc_event27) == 548 &&
+              __builtin_offsetof(assoc_event27, result) == 0x214 &&
+              __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
+              __builtin_offsetof(assoc_event27, join_addr) == 0x21c,
+              "26C5035r assoc_event27");
+
+/* macOS 27 DRIVER_AVAILABLE (248 bytes, exact wuji WifiNet.cpp: offset 0 stays 0). */
+struct driver_available_event {
+    uint32_t version, flags, available, unused0, reason, subreason;
+    uint8_t unused1[0xf8 - 24];
+};
+static_assert(sizeof(driver_available_event) == 0xf8 &&
+              __builtin_offsetof(driver_available_event, available) == 8,
+              "driver_available_event");
+
+using channel = sheng_wifi_channel;
+struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };
+using scan_result = sheng_wifi_scan_result;
+
+struct assoc_parameters {
+    uint32_t ssid_length; uint8_t ssid[32]; uint8_t bssid[6], unused[2];
+    uint32_t key_version, key_length, key_cipher; uint16_t key_flags, key_index; uint8_t key[64];
+};
+struct assoc_request {
+    uint32_t version; uint16_t mode, auth_lower, auth_upper, unused;
+    assoc_parameters network; uint8_t rest[0x250 - 0x88];
+};
+struct assoc_request27 {
+    uint32_t version; uint16_t mode, unused; uint32_t auth_lower, auth_upper;
+    assoc_parameters network; uint8_t rest[0x290 - 0x8c];
+};
+struct link_event {
+    uint8_t down, unused0[3]; int32_t rssi; uint16_t snr, noise;
+    uint8_t unused1[4]; uint8_t involuntary, unused2[3]; uint32_t reason, subreason;
+    uint8_t unused3[4];
+};
+static_assert(sizeof(scan_result) == SHENG_WIFI_SCAN_RESULT_BYTES &&
+              __builtin_offsetof(scan_result, ssid_length) == 0x60 &&
+              __builtin_offsetof(scan_result, age_ms) == 0x84 &&
+              __builtin_offsetof(scan_result, elements) == SHENG_WIFI_SCAN_ELEMENTS &&
+              __builtin_offsetof(scan_result, timestamp) == SHENG_WIFI_SCAN_TIMESTAMP,
+              "scan_result layout");
+static_assert(sizeof(assoc_parameters) == 0x7c &&
+              __builtin_offsetof(assoc_parameters, key) == 0x3c &&
+              __builtin_offsetof(assoc_parameters, key_length) == 0x30 &&
+              __builtin_offsetof(assoc_parameters, key_cipher) == 0x34,
+              "assoc_parameters layout");
+static_assert(sizeof(assoc_request) == 592 &&
+              __builtin_offsetof(assoc_request, network) == 0x0c, "assoc_request");
+static_assert(sizeof(assoc_request27) == 656 &&
+              __builtin_offsetof(assoc_request27, network) == 0x10, "assoc_request27");
+static_assert(sizeof(channels_list) == 4824, "channels_list");
+static_assert(sizeof(link_event) == 32, "link_event");
+
+/* 2.4 GHz (1..13) + 5 GHz (UNII-1, UNII-2A, UNII-2C, UNII-3): 38 channels (<= 64).
+ * Keeps unscoped scans strictly off 6 GHz so every scan finishes in ~2-4 s. */
+constexpr uint32_t kDualBandFreqs[] = {
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-    /* 5 GHz UNII-1 (36..48) */
     5180, 5200, 5220, 5240,
-    /* 5 GHz UNII-2A DFS (52..64) */
     5260, 5280, 5300, 5320,
-    /* 5 GHz UNII-2C DFS (100..144) */
     5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
-    /* 5 GHz UNII-3 (149..165) */
     5745, 5765, 5785, 5805, 5825,
 };
+static_assert(sizeof(kDualBandFreqs) / sizeof(kDualBandFreqs[0]) <= SHENG_WIFI_SCAN_FREQUENCIES,
+              "dual-band scan list fits Ath12kWifi frequency limit");
 
 /* ---- Runtime-adopted IOEthernetController / IOEthernetInterface ---- */
 
@@ -239,8 +230,9 @@ struct BaldurWifiNetObj {
     IOService *iface;
     const void *medium;
     uint8_t mac[6];
-    uint8_t enabled;
-    uint8_t linkUp;
+    volatile uint8_t enabled;
+    volatile uint8_t linkUp;
+    uint64_t linkSpeedBps;
     char ifName[16];
 };
 static_assert(offsetof(BaldurWifiNetObj, iface) == BALDUR_WIFI_INSTANCE_SIZE,
@@ -272,26 +264,44 @@ uint64_t gAdoptedIfaceVtable[BALDUR_WIFI_IFACE_SLOT_COUNT];
 BaldurWifiNetObj *volatile gCtrl = nullptr;
 uint32_t gNetStartCalled = 0;
 
-/* ---- Ath12kWifi + Apple80211 shared state ---- */
+/* ---- Ath12kWifi + Apple80211 state (following wuji WifiNet.cpp) ---- */
 
-LCK_GRP_DECLARE(gNetGroup, "baldur-wifi-net");
-LCK_MTX_DECLARE(gAppleLock, &gNetGroup);
-
+ifnet_t gIf = nullptr;
 volatile uint32_t gRadioReady = 0;
-uint64_t gRadioReadyNs = 0;
-unsigned gSoftPower = 1;
+volatile bool gAnnounceDriver = false;
+bool gPower = true;
 bool gLinkSuppressed = false;
 bool gKeyed = false;
 bool gAssocModern = false;
 bool gJoinPending = false;
 int gAssocResult = kAssocPending;
-unsigned gResultNext = 0;
-unsigned gResultGen = 0;
-int gDriverAvailPosted = -1;
-AppleLinkEvent gLastLinkEvent = {};
-unsigned gIocLogCount = 0;
-uint32_t gRxFrames = 0;
-uint32_t gTxFrames = 0;
+uint32_t gConnectionId = 0;
+uint32_t gLastCleanedConnectionId = 0;
+uint32_t gVirtualIfState[5] = {};
+volatile uint32_t gPowerSaveMode = 0;
+uint64_t gLastPsScanMs = 0;
+unsigned gScanCursor = 0;
+unsigned gScanning = 0; /* 0 idle, 1 radio, 2 cached */
+unsigned gResultsShown = 0;
+sheng_wifi_air gAir = {};
+uint64_t gLinkUpMs = 0;
+thread_call_t gCachedScan = nullptr;
+link_event gLastLinkEvent = {};
+uint32_t gLogged[256 / 32] = {};
+
+/* RX batching + spare pool (exact wuji WifiNet.cpp). */
+mbuf_t gRxHead = nullptr, gRxTail = nullptr;
+mbuf_t gRxSpare = nullptr, gRxSpareParked = nullptr;
+uint32_t gRxPendingPackets = 0, gRxPendingBytes = 0;
+uint32_t gRxFrames = 0, gRxErrors = 0, gRxNoBuffer = 0;
+uint32_t gTxFrames = 0, gTxRefused = 0;
+
+uint64_t continuousMs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns / 1000000ull;
+}
 
 template <typename Fn>
 Fn familySlot(unsigned slot)
@@ -352,115 +362,157 @@ void installIfaceOverride(unsigned slot, void *fn)
     gAdoptedIfaceVtable[slot] = (uint64_t)(uintptr_t)signedPtr;
 }
 
+ifnet_t currentIfnet(void)
+{
+    if (gIf) return gIf;
+    BaldurWifiNetObj *ctrl = gCtrl;
+    if (ctrl && ctrl->iface && gLiveIfaceVtable) {
+        typedef ifnet_t (*GetIfnetFn)(const void *);
+        ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(ctrl->iface);
+        if (ifp) gIf = ifp;
+    }
+    return gIf;
+}
+
 void eraseMem(void *p, size_t n)
 {
     volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
     while (n--) *v++ = 0;
 }
 
-void post80211Event(uint32_t code, const void *payload, uint32_t payloadLen)
+/* ---- BSD KEV events (exact wuji WifiNet.cpp) ---- */
+
+void postEvent(uint32_t code, const void *payload, size_t length)
 {
-    char ifName[16] = "en0";
+    char name[16] = "en0";
     BaldurWifiNetObj *ctrl = gCtrl;
-    if (ctrl && ctrl->ifName[0]) {
-        strlcpy(ifName, ctrl->ifName, sizeof(ifName));
-    }
+    if (ctrl && ctrl->ifName[0]) strlcpy(name, ctrl->ifName, sizeof(name));
     struct kev_msg msg = {};
     msg.vendor_code = KEV_VENDOR_APPLE;
-    msg.kev_class = 6;     /* KEV_IEEE80211_CLASS */
+    msg.kev_class = 6; /* KEV_IEEE80211_CLASS */
     msg.kev_subclass = 1;
     msg.event_code = code;
-    msg.dv[0].data_ptr = ifName;
-    msg.dv[0].data_length = sizeof(ifName);
-    if (payload && payloadLen) {
-        msg.dv[1].data_ptr = const_cast<void *>(payload);
-        msg.dv[1].data_length = payloadLen;
+    msg.dv[0].data_length = sizeof(name);
+    msg.dv[0].data_ptr = name;
+    msg.dv[1].data_length = static_cast<uint32_t>(length);
+    msg.dv[1].data_ptr = const_cast<void *>(payload);
+    const int err = baldur_kev_post_msg(&msg);
+    if (code != kEvScanDone || err) {
+        printf("[BALDUR-WIFI] event %u bytes %u -> %d\n", code, static_cast<unsigned>(length), err);
     }
-    (void)baldur_kev_post_msg(&msg);
 }
 
-void postPowerEvent(unsigned powered)
+void postDriverAvailable(void)
 {
-    ApplePower p = {1u, 1u, {powered ? 1u : 0u, 0u, 0u, 0u}};
-    post80211Event(kEvPowerChanged, &p, sizeof(p));
+    driver_available_event ev = {};
+    ev.available = 1u; /* offset 0 (version) stays 0 per macOS 27.3 layout */
+    postEvent(kEvDriverAvailable, &ev, sizeof(ev));
+    postEvent(kEvPowerChanged, nullptr, 0);
 }
 
-void postDriverAvailable(bool avail, bool force = false)
-{
-    const int want = avail ? 1 : 0;
-    lck_mtx_lock(&gAppleLock);
-    const bool changed = force || (gDriverAvailPosted != want);
-    gDriverAvailPosted = want;
-    lck_mtx_unlock(&gAppleLock);
-    if (!changed) return;
-    AppleDriverAvail rec = {};
-    rec.version = 1u;
-    rec.available = avail ? 1u : 0u;
-    post80211Event(kEvDriverAvailable, &rec, sizeof(rec));
-}
-
-void applyLink(BaldurWifiNetObj *obj, bool up, int rssi)
+void syncControllerLink(BaldurWifiNetObj *obj)
 {
     if (!obj || !gLiveFamilyVtable) return;
     typedef bool (*SetLinkFn)(void *, uint32_t, const void *, uint64_t, void *);
     SetLinkFn setLink = familySlot<SetLinkFn>(kSlotSetLinkStatus);
-    if (up) {
-        setLink(obj, kIONetworkLinkValid | kIONetworkLinkActive, obj->medium, kLinkBaud, nullptr);
-    } else {
-        setLink(obj, kIONetworkLinkValid, nullptr, 0ULL, nullptr);
-    }
-    if (obj->iface && gLiveIfaceVtable) {
-        typedef ifnet_t (*GetIfnetFn)(const void *);
-        ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(obj->iface);
-        if (ifp) {
-            const int lqm = !up ? -2 : (!rssi || rssi >= -75) ? 100 : (rssi >= -82 ? 50 : 20);
-            (void)ifnet_set_link_quality(ifp, lqm);
+    bool up;
+    do {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const bool radioAttached = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
+        up = (obj->enabled != 0u) && (!radioAttached || obj->linkUp != 0u);
+        if (up) {
+            const uint64_t bps = obj->linkSpeedBps ? obj->linkSpeedBps : kLinkBaud;
+            setLink(obj, kIONetworkLinkValid | kIONetworkLinkActive, obj->medium, bps, nullptr);
+        } else {
+            setLink(obj, kIONetworkLinkValid, nullptr, 0ULL, nullptr);
         }
-    }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    } while (up != ((obj->enabled != 0u) &&
+                    (!(__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u) || obj->linkUp != 0u)));
 }
 
-void postLinkState(bool up, int rssi, bool involuntary, uint32_t reason)
+void postLink(bool up, int rssi = 0)
 {
+    gLinkUpMs = up ? continuousMs() : 0ull;
     BaldurWifiNetObj *ctrl = gCtrl;
     if (ctrl) {
         ctrl->linkUp = up ? 1u : 0u;
-        if (ctrl->enabled) applyLink(ctrl, up, rssi);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (ctrl->enabled) syncControllerLink(ctrl);
     }
-    AppleLinkEvent ev = {};
-    ev.down = up ? 0u : 1u;
-    ev.rssi = up ? rssi : 0;
-    ev.noise = static_cast<uint16_t>(-95);
-    ev.snr = (up && rssi > -95) ? static_cast<uint16_t>(rssi + 95) : 0u;
-    ev.involuntary = (!up && involuntary) ? 1u : 0u;
-    ev.reason = (!up && involuntary) ? reason : 0u;
-    lck_mtx_lock(&gAppleLock);
-    gLastLinkEvent = ev;
-    lck_mtx_unlock(&gAppleLock);
-
-    post80211Event(kEvSsidChanged, nullptr, 0);
-    post80211Event(kEvBssidChanged, nullptr, 0);
-    post80211Event(kEvLinkChanged, &ev, sizeof(ev));
+    ifnet_t ifp = currentIfnet();
+    if (ifp) {
+        const int lqm = !up ? -2 : (!rssi || rssi >= -75) ? 100 : (rssi >= -82 ? 50 : 20);
+        (void)ifnet_set_link_quality(ifp, lqm);
+    }
 }
 
-void postAssocResult(void)
+void postLinkDown(bool involuntary, int reason)
 {
-    lck_mtx_lock(&gAppleLock);
-    const bool modern = gAssocModern;
-    const int res = gAssocResult;
-    lck_mtx_unlock(&gAppleLock);
-    if (modern) {
-        AppleAssocEvent27 ev = {};
-        ev.result = static_cast<uint32_t>(res);
+    postLink(false);
+    link_event ev = {};
+    ev.down = 1u;
+    ev.involuntary = involuntary ? 1u : 0u;
+    ev.reason = static_cast<uint32_t>(reason);
+    gLastLinkEvent = ev;
+    postEvent(kEvLinkChanged, &ev, sizeof(ev));
+    postEvent(kEvSsidChanged, nullptr, 0);
+    postEvent(kEvBssidChanged, nullptr, 0);
+}
+
+void postAssociationResult(void)
+{
+    if (gAssocModern) {
+        assoc_event27 ev = {};
+        ev.result = static_cast<uint32_t>(gAssocResult);
         ev.has_result = 1u;
         if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-            nw_wifi_status st = {};
-            nw_wifi_status_get(&st);
-            memcpy(ev.attempts[0], st.bssid, 6);
+            nw_wifi_status current = {};
+            nw_wifi_status_get(&current);
+            memcpy(ev.attempts[0], current.bssid, 6);
+            memcpy(ev.join_addr, current.bssid, 6);
         }
-        post80211Event(kEvAssocDone, &ev, sizeof(ev));
+        postEvent(kEvAssocDone, &ev, sizeof(ev));
     } else {
-        post80211Event(kEvAssocDone, nullptr, 0);
+        postEvent(kEvAssocDone, nullptr, 0);
     }
+}
+
+void disconnectUser(void)
+{
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    gLinkSuppressed = true;
+    gAssocResult = kAssocFailed;
+    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        nw_wifi_disconnect();
+        baldur_wifi_runtime_wake();
+    }
+    printf("[BALDUR-WIFI] explicit link down\n");
+    postLinkDown(false, 0);
+    if (pending) postAssociationResult();
+}
+
+int waitTeardown(void)
+{
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return 0;
+    baldur_wifi_runtime_wake();
+    for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+        nw_wifi_status current = {};
+        nw_wifi_status_get(&current);
+        if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) {
+            gLinkSuppressed = false;
+            return 0;
+        }
+        IOSleep(10);
+    }
+    printf("[BALDUR-WIFI] disconnect did not drain within 2000 ms\n");
+    return ETIMEDOUT;
+}
+
+int drainDisconnect(void)
+{
+    disconnectUser();
+    return waitTeardown();
 }
 
 void visibleStatus(nw_wifi_status &st)
@@ -468,10 +520,10 @@ void visibleStatus(nw_wifi_status &st)
     memset(&st, 0, sizeof(st));
     if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return;
     nw_wifi_status_get(&st);
-    lck_mtx_lock(&gAppleLock);
-    const bool hide = (!gSoftPower || gLinkSuppressed);
-    lck_mtx_unlock(&gAppleLock);
-    if (hide) {
+    if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) {
+        gLinkSuppressed = false;
+    }
+    if (!gPower || gLinkSuppressed) {
         st.state = NW_STA_IDLE;
         st.ssid_len = 0;
         memset(st.ssid, 0, sizeof(st.ssid));
@@ -481,102 +533,235 @@ void visibleStatus(nw_wifi_status &st)
     }
 }
 
-/* ---- Ath12kWifi event callbacks (invoked on BaldurAth12kRuntime worker thread) ---- */
+/* ---- Async cached scan completion (exact wuji WifiNet.cpp:277-297) ---- */
 
-void nwOnScanDone(void)
+void cachedScanDone(thread_call_param_t, thread_call_param_t)
 {
-    lck_mtx_lock(&gAppleLock);
-    gResultNext = 0;
-    gResultGen++;
-    lck_mtx_unlock(&gAppleLock);
-    printf("[BALDUR-WIFI] scan done: bss=%d\n", nw_wifi_bss_count());
-    post80211Event(kEvScanDone, nullptr, 0);
-}
-
-void nwOnConnectDone(int result)
-{
-    lck_mtx_lock(&gAppleLock);
-    const bool ignore = (!gSoftPower || gLinkSuppressed);
-    lck_mtx_unlock(&gAppleLock);
-    if (ignore) return;
-
-    nw_wifi_status st = {};
-    nw_wifi_status_get(&st);
-    if (result == NW_RES_OK && st.state != NW_STA_UP) return;
-
-    const int mapped = (result == NW_RES_OK)      ? kAssocOk :
-                       (result == NW_RES_BAD_KEY) ? kAssocBadKey :
-                       (result == NW_RES_TIMEOUT) ? kAssocTimeout : kAssocFailed;
-    lck_mtx_lock(&gAppleLock);
-    gAssocResult = mapped;
-    const bool pending = gJoinPending;
-    gJoinPending = false;
-    lck_mtx_unlock(&gAppleLock);
-
-    printf("[BALDUR-WIFI] join finished: nw_res=%d -> a80211=%d freq=%u rssi=%d\n",
-           result, mapped, st.freq_mhz, static_cast<int>(st.signal_dbm));
-    postLinkState(result == NW_RES_OK, st.signal_dbm, false, 0);
-    if (pending) postAssocResult();
-}
-
-void nwOnLinkLost(int reason)
-{
-    printf("[BALDUR-WIFI] link lost: reason=%d\n", reason);
-    lck_mtx_lock(&gAppleLock);
-    gAssocResult = kAssocFailed;
-    gJoinPending = false;
-    lck_mtx_unlock(&gAppleLock);
-    postLinkState(false, 0, true, static_cast<uint32_t>(reason > 0 ? reason : 4));
-}
-
-void nwOnLinkUpdate(const nw_wifi_status *st)
-{
-    if (!st || st->state != NW_STA_UP || st->signal_dbm >= 0) return;
-    lck_mtx_lock(&gAppleLock);
-    const bool ok = (gSoftPower != 0u && !gLinkSuppressed);
-    lck_mtx_unlock(&gAppleLock);
-    if (!ok) return;
-    AppleLinkEvent ev = {};
-    ev.rssi = st->signal_dbm;
-    ev.noise = static_cast<uint16_t>(-95);
-    ev.snr = (st->signal_dbm > -95) ? static_cast<uint16_t>(st->signal_dbm + 95) : 0u;
-    lck_mtx_lock(&gAppleLock);
-    gLastLinkEvent = ev;
-    lck_mtx_unlock(&gAppleLock);
-    post80211Event(kEvLinkChanged, &ev, sizeof(ev));
-}
-
-void nwOnRxPacket(void *context, size_t length, nw_packet_reader reader)
-{
-    BaldurWifiNetObj *ctrl = gCtrl;
-    if (!ctrl || !ctrl->iface || !gLiveFamilyVtable || !gLiveIfaceVtable ||
-        length < 14u || length > 2048u) {
+    unsigned owner = 2u;
+    if (!__atomic_compare_exchange_n(&gScanning, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
-    typedef mbuf_t (*AllocPktFn)(void *, uint32_t);
-    mbuf_t m = familySlot<AllocPktFn>(kSlotAllocatePacket)(ctrl, static_cast<uint32_t>(length));
-    if (!m) return;
+    if (!gPower) return;
+    static unsigned completed = 0;
+    if (++completed <= 16u || completed % 64u == 0u) {
+        printf("[BALDUR-WIFI] cached scan done #%u (bss=%d)\n", completed, nw_wifi_bss_count());
+    }
+    postEvent(kEvScanDone, nullptr, 0);
+}
 
+int completeFromCache(uint32_t delayMs)
+{
+    thread_call_t call = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
+    if (!call) {
+        thread_call_t candidate = thread_call_allocate(cachedScanDone, nullptr);
+        if (!candidate) return ENOMEM;
+        if (__atomic_compare_exchange_n(&gCachedScan, &call, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            call = candidate;
+        } else {
+            thread_call_free(candidate);
+        }
+    }
+    gScanCursor = 0;
+    gResultsShown = 24;
+    unsigned idle = 0u;
+    if (__atomic_compare_exchange_n(&gScanning, &idle, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint64_t at = 0;
+        clock_interval_to_deadline(delayMs, kMillisecondScale, &at);
+        thread_call_enter_delayed(call, at);
+    }
+    return 0;
+}
+
+/* ---- Ath12kWifi callbacks (exact wuji WifiNet.cpp) ---- */
+
+void onScanDone(void)
+{
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    gScanCursor = 0;
+    printf("[BALDUR-WIFI] scan done: bss=%d\n", nw_wifi_bss_count());
+    postEvent(kEvScanDone, nullptr, 0);
+}
+
+void onConnectDone(int result)
+{
+    if (!gPower || gLinkSuppressed) {
+        printf("[BALDUR-WIFI] ignore join completion after disconnect: %d\n", result);
+        return;
+    }
+    nw_wifi_status snapshot = {};
+    nw_wifi_status_get(&snapshot);
+    if (result == NW_RES_OK && snapshot.state != NW_STA_UP) {
+        printf("[BALDUR-WIFI] ignore auth completion without active link\n");
+        return;
+    }
+    gAssocResult = (result == NW_RES_OK)      ? kAssocOk :
+                   (result == NW_RES_BAD_KEY) ? kAssocBadKey :
+                   (result == NW_RES_TIMEOUT) ? kAssocTimeout : kAssocFailed;
+    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    printf("[BALDUR-WIFI] join finished: nw_res=%d -> a80211=%d freq=%u rssi=%d\n",
+           result, gAssocResult, snapshot.freq_mhz, static_cast<int>(snapshot.signal_dbm));
+    if (result == NW_RES_OK && ++gConnectionId == 0u) gConnectionId = 1u;
+    postLink(result == NW_RES_OK, snapshot.signal_dbm);
+    if (pending) postAssociationResult();
+    if (result == NW_RES_OK) {
+        postEvent(kEvSsidChanged, nullptr, 0);
+        postEvent(kEvBssidChanged, nullptr, 0);
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        link_event ev = {};
+        ev.rssi = st.signal_dbm;
+        ev.noise = static_cast<uint16_t>(-95);
+        ev.snr = st.signal_dbm > -95 ? static_cast<uint16_t>(st.signal_dbm + 95) : 0u;
+        gLastLinkEvent = ev;
+        postEvent(kEvLinkChanged, &ev, sizeof(ev));
+    }
+}
+
+void onLinkLost(int reason)
+{
+    printf("[BALDUR-WIFI] link lost: reason=%d\n", reason);
+    gAssocResult = kAssocFailed;
+    postLinkDown(true, reason);
+}
+
+void onLinkUpdate(const nw_wifi_status *st)
+{
+    if (!gPower || gLinkSuppressed || !st || st->state != NW_STA_UP) return;
+    BaldurWifiNetObj *ctrl = gCtrl;
+    if (ctrl && st->tx_rate_100kbps) {
+        const uint64_t bps = static_cast<uint64_t>(st->tx_rate_100kbps) * 100000ULL;
+        const uint64_t clamped = bps > kLinkBaud ? bps : kLinkBaud;
+        if (clamped != ctrl->linkSpeedBps) {
+            ctrl->linkSpeedBps = clamped;
+            if (ctrl->enabled && ctrl->linkUp) syncControllerLink(ctrl);
+        }
+    }
+    if (st->signal_dbm >= 0) return;
+    link_event ev = {};
+    ev.rssi = st->signal_dbm;
+    ev.noise = static_cast<uint16_t>(-95);
+    ev.snr = st->signal_dbm > -95 ? static_cast<uint16_t>(st->signal_dbm + 95) : 0u;
+    gLastLinkEvent = ev;
+    postEvent(kEvLinkChanged, &ev, sizeof(ev));
+}
+
+/* ---- RX data path (exact wuji WifiNet.cpp with bpf_tap_in + ifnet_input) ---- */
+
+void freeRxList(mbuf_t list)
+{
+    while (list) {
+        mbuf_t packet = list;
+        list = mbuf_nextpkt(packet);
+        mbuf_setnextpkt(packet, nullptr);
+        mbuf_freem(packet);
+    }
+}
+
+void flushRx(void)
+{
+    ifnet_t ifp = currentIfnet();
+    if (gRxHead && ifp) {
+        mbuf_t packets = gRxHead;
+        const uint32_t count = gRxPendingPackets;
+        const uint32_t bytes = gRxPendingBytes;
+        gRxHead = gRxTail = nullptr;
+        gRxPendingPackets = gRxPendingBytes = 0;
+        const errno_t err = ifnet_input(ifp, packets, nullptr);
+        if (err) {
+            gRxErrors += count;
+        } else {
+            ifnet_stat_increment_in(ifp, count, bytes, 0);
+            gRxFrames += count;
+        }
+    } else if (gRxHead) {
+        freeRxList(gRxHead);
+        gRxHead = gRxTail = nullptr;
+        gRxPendingPackets = gRxPendingBytes = 0;
+    }
+    if (gRxSpare) {
+        freeRxList(__atomic_exchange_n(&gRxSpareParked, gRxSpare, __ATOMIC_ACQ_REL));
+        gRxSpare = nullptr;
+    }
+}
+
+mbuf_t allocateRx(size_t length)
+{
+    if (length <= 2048u) {
+        if (!gRxSpare) {
+            gRxSpare = __atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL);
+        }
+        if (!gRxSpare) {
+            unsigned chunks = 1u;
+            (void)mbuf_allocpacket_list(64u, MBUF_DONTWAIT, 2048u, &chunks, &gRxSpare);
+        }
+        if (gRxSpare) {
+            mbuf_t packet = gRxSpare;
+            gRxSpare = mbuf_nextpkt(packet);
+            mbuf_setnextpkt(packet, nullptr);
+            return packet;
+        }
+    }
+    mbuf_t packet = nullptr;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet)) return nullptr;
+    return packet;
+}
+
+void onRxPacketEx(void *context, size_t length, nw_packet_reader reader, uint32_t)
+{
+    ifnet_t ifp = currentIfnet();
+    if (!ifp || length < 14u) return;
+    enum : size_t { Align = 2u };
+    mbuf_t m = allocateRx(length + Align);
+    if (!m && gRxHead) {
+        flushRx();
+        m = allocateRx(length + Align);
+    }
+    if (!m) {
+        gRxNoBuffer++;
+        return;
+    }
     size_t done = 0;
-    for (mbuf_t n = m; n && done < length; n = mbuf_next(n)) {
-        const size_t cap = mbuf_maxlen(n) - mbuf_leadingspace(n);
-        const size_t take = (length - done < cap) ? (length - done) : cap;
-        if (reader(context, done, mbuf_data(n), take) != 0) {
-            mbuf_freem(m);
-            return;
+    bool first = true;
+    for (mbuf_t n = m; n; n = mbuf_next(n)) {
+        size_t room = mbuf_maxlen(n) - mbuf_leadingspace(n);
+        if (first) {
+            if (room < Align + 14u) break;
+            mbuf_setdata(n, static_cast<uint8_t *>(mbuf_datastart(n)) + mbuf_leadingspace(n) + Align, 0);
+            room -= Align;
+        }
+        const size_t take = (length - done < room) ? (length - done) : room;
+        if (reader(context, done, mbuf_data(n), take)) {
+            done = 0;
+            break;
         }
         mbuf_setlen(n, take);
         done += take;
+        first = false;
     }
     if (done != length) {
+        gRxNoBuffer++;
         mbuf_freem(m);
         return;
     }
     mbuf_pkthdr_setlen(m, length);
-    __atomic_fetch_add(&gRxFrames, 1u, __ATOMIC_RELAXED);
-    typedef uint32_t (*InputPktFn)(void *, mbuf_t, uint32_t, IOOptionBits, void *);
-    (void)ifaceSlot<InputPktFn>(kIfaceSlotInputPacket)(
-        ctrl->iface, m, static_cast<uint32_t>(length), 0, nullptr);
+    mbuf_pkthdr_setrcvif(m, ifp);
+    /* Deliver inbound Ethernet frames to /dev/bpf BEFORE stripping 14B header so
+     * macOS IPConfiguration arp_client_detect() receives router ARP replies immediately. */
+    bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
+    mbuf_pkthdr_setheader(m, mbuf_data(m));
+    mbuf_adj(m, 14);
+    mbuf_setnextpkt(m, nullptr);
+    if (gRxTail) mbuf_setnextpkt(gRxTail, m);
+    else gRxHead = m;
+    gRxTail = m;
+    gRxPendingPackets++;
+    gRxPendingBytes += static_cast<uint32_t>(length);
+    if (gRxPendingPackets >= 128u) flushRx();
+}
+
+void onRxPacket(void *context, size_t length, nw_packet_reader reader)
+{
+    onRxPacketEx(context, length, reader, 0u);
 }
 
 int flatPacketReader(void *context, size_t offset, void *destination, size_t length)
@@ -585,250 +770,165 @@ int flatPacketReader(void *context, size_t offset, void *destination, size_t len
     return 0;
 }
 
-void nwOnRxFlat(const uint8_t *eth, size_t length)
+void onRxFlat(const uint8_t *eth, size_t length)
 {
-    nwOnRxPacket(const_cast<uint8_t *>(eth), length, flatPacketReader);
+    onRxPacketEx(const_cast<uint8_t *>(eth), length, flatPacketReader, 0u);
 }
-
-void nwOnRxFlush(void) {}
 
 const struct nw_wifi_events gNwEvents = {
-    nwOnScanDone,
-    nwOnConnectDone,
-    nwOnLinkLost,
-    nwOnRxFlat,
-    nwOnRxFlush,
-    nwOnRxPacket,
-    nwOnLinkUpdate,
-    nullptr,
+    onScanDone,
+    onConnectDone,
+    onLinkLost,
+    onRxFlat,
+    flushRx,
+    onRxPacket,
+    onLinkUpdate,
+    onRxPacketEx,
 };
 
-/* ---- Unified CopyIn / CopyOut for BSD ioctl + IOUserClient ---- */
-
-struct IoOps {
-    void *ctx;
-    int (*in)(void *ctx, uint64_t from, void *to, uint32_t len);
-    int (*out)(void *ctx, const void *from, uint64_t to, uint32_t len);
-};
-
-int bsdCopyIn(void *, uint64_t from, void *to, uint32_t len) { return copyin(from, to, len); }
-int bsdCopyOut(void *, const void *from, uint64_t to, uint32_t len) { return copyout(from, to, len); }
-
-struct UcCopyCtx {
-    const uint8_t *inBase = nullptr;
-    uint32_t inBytes = 0;
-    uint8_t *outBase = nullptr;
-    uint32_t outBytes = 0;
-    IOMemoryDescriptor *outDesc = nullptr;
-    uint32_t outDescBytes = 0;
-    uint64_t outDescToken = 0;
-    bool inlineIn = false;
-};
-
-int ucCopyIn(void *ctx, uint64_t from, void *to, uint32_t len)
-{
-    UcCopyCtx *c = static_cast<UcCopyCtx *>(ctx);
-    if (c && c->inlineIn && c->inBase) {
-        const uint64_t base = reinterpret_cast<uint64_t>(c->inBase);
-        if (from >= base && from - base <= c->inBytes && len <= c->inBytes - (from - base)) {
-            memcpy(to, reinterpret_cast<const void *>(from), len);
-            return 0;
-        }
-    }
-    return copyin(from, to, len);
-}
-
-int ucCopyOut(void *ctx, const void *from, uint64_t to, uint32_t len)
-{
-    UcCopyCtx *c = static_cast<UcCopyCtx *>(ctx);
-    if (c && c->outDesc && c->outDescToken && to >= c->outDescToken) {
-        const uint64_t off = to - c->outDescToken;
-        if (off <= c->outDescBytes && len <= c->outDescBytes - off) {
-            return (c->outDesc->writeBytes(off, from, len) == len) ? 0 : EFAULT;
-        }
-        return EFAULT;
-    }
-    if (c && c->outBase) {
-        const uint64_t base = reinterpret_cast<uint64_t>(c->outBase);
-        if (to >= base && to - base <= c->outBytes && len <= c->outBytes - (to - base)) {
-            memcpy(reinterpret_cast<void *>(to), from, len);
-            return 0;
-        }
-    }
-    return copyout(from, to, len);
-}
-
-/* ---- macOS 27.3 Apple80211 protocol implementation ---- */
-
-int giveExact(AppleRequest *r, const IoOps &io, const void *src, size_t bytes)
-{
-    if (r->length < bytes) {
-        r->length = static_cast<uint32_t>(bytes);
-        return EMSGSIZE;
-    }
-    if (!r->data && bytes) return EFAULT;
-    return bytes ? io.out(io.ctx, src, r->data, static_cast<uint32_t>(bytes)) : 0;
-}
-
-int giveTrunc(AppleRequest *r, const IoOps &io, const void *src, size_t bytes)
-{
-    if (!r->length || !r->data) return EINVAL;
-    size_t n = r->length < bytes ? r->length : bytes;
-    return io.out(io.ctx, src, r->data, static_cast<uint32_t>(n));
-}
-
-int giveVal(AppleRequest *r, const IoOps &io, uint32_t v)
-{
-    if (!r->length || !r->data) {
-        r->value = static_cast<int32_t>(v);
-        return 0;
-    }
-    if (r->length == sizeof(uint32_t)) {
-        return io.out(io.ctx, &v, r->data, sizeof(v));
-    }
-    uint32_t w[2] = {1u, v};
-    size_t n = r->length < sizeof(w) ? r->length : sizeof(w);
-    return io.out(io.ctx, w, r->data, static_cast<uint32_t>(n));
-}
+/* ---- Apple80211 helpers (exact wuji WifiNet.cpp) ---- */
 
 bool isRadarMhz(uint32_t mhz)
 {
     return (mhz >= 5260u && mhz <= 5320u) || (mhz >= 5500u && mhz <= 5720u);
 }
 
-AppleChannel makeChannel(uint32_t frequency)
+void fillChannel(channel &c, uint32_t mhz)
 {
-    const uint32_t ch = (frequency == 2484u) ? 14u :
-                        (frequency < 2500u)  ? (frequency - 2407u) / 5u :
-                                               (frequency - 5000u) / 5u;
-    const uint32_t cf = 2u | (frequency < 2500u ? 8u : 16u) | (isRadarMhz(frequency) ? 0x100u : 0x80u);
-    return {1u, ch, cf};
-}
-
-unsigned collectChannels(uint32_t mhz[400])
-{
-    unsigned n = 0;
-    for (uint16_t f : kBaseChannelFreqs) mhz[n++] = f;
-    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-        const int bssCount = nw_wifi_bss_count();
-        for (int i = 0; i < bssCount && n < 400u; ++i) {
-            nw_bss_info b = {};
-            if (nw_wifi_bss_get(i, &b) != 0 || b.freq_mhz < 2400u || b.freq_mhz > 5900u) continue;
-            bool seen = false;
-            for (unsigned k = 0; k < n; ++k) {
-                if (mhz[k] == b.freq_mhz) { seen = true; break; }
-            }
-            if (!seen) mhz[n++] = b.freq_mhz;
-        }
-    }
-    return n;
-}
-
-void detectCountry(char cc[3])
-{
-    cc[0] = 'U'; cc[1] = 'S'; cc[2] = '\0';
-    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return;
-    int best = -200;
-    const int n = nw_wifi_bss_count();
-    for (int i = 0; i < n; ++i) {
-        nw_bss_info b = {};
-        if (nw_wifi_bss_get(i, &b) != 0 || b.signal_dbm <= best) continue;
-        const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
-        for (size_t o = 0; o + 2 <= ieLen && o + 2 + b.ie[o + 1] <= ieLen; o += 2 + b.ie[o + 1]) {
-            if (b.ie[o] == 7 && b.ie[o + 1] >= 2 &&
-                b.ie[o + 2] >= 'A' && b.ie[o + 2] <= 'Z' &&
-                b.ie[o + 3] >= 'A' && b.ie[o + 3] <= 'Z') {
-                cc[0] = static_cast<char>(b.ie[o + 2]);
-                cc[1] = static_cast<char>(b.ie[o + 3]);
-                best = b.signal_dbm;
-                break;
-            }
-        }
+    c.version = 1u;
+    if (mhz >= 4900u) {
+        c.channel = (mhz - 5000u) / 5u;
+        c.flags = 0x2u | 0x10u;
+    } else {
+        c.channel = (mhz == 2484u) ? 14u : (mhz - 2407u) / 5u;
+        c.flags = 0x2u | 0x8u;
     }
 }
 
-int emitScanResult(AppleRequest *r, const IoOps &io, const nw_bss_info *b)
+void fillResult(scan_result &r, const nw_bss_info &b, uint32_t requestBytes)
 {
-    if (r->length < sizeof(AppleScanResultHead) || !r->data) return EINVAL;
-    const uint32_t recSize = (r->length >= kScanResultBytes27) ? kScanResultBytes27 : 1164u;
-    const uint32_t outLen = (r->length < recSize) ? r->length : recSize;
+    memset(&r, 0, sizeof(r));
+    r.version = 1u;
+    fillChannel(r.ch, b.freq_mhz ? b.freq_mhz : 2412u);
+    r.noise_known = 1u;
+    r.noise = -95;
+    r.rssi = static_cast<int16_t>(b.signal_dbm);
+    r.snr = static_cast<int16_t>(b.signal_dbm + 95);
+    r.beacon_interval = b.beacon_int;
+    r.capability = b.caps;
+    memcpy(r.bssid, b.bssid, 6);
+    r.ssid_length = static_cast<uint8_t>(b.ssid_len <= 32u ? b.ssid_len : 32u);
+    memcpy(r.ssid, b.ssid, r.ssid_length);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+    const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+    sheng_wifi_scan_result_stamp(&r, b.ie, ieLen, b.age_ms, nowNs, requestBytes);
+    r.rate_count = 0;
+}
 
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocZeroData(recSize));
-    if (!buf) return ENOMEM;
+int copyOut(const apple80211req &rq, const void *src, size_t size)
+{
+    if (rq.req_len == 0 || !rq.req_data) return EINVAL;
+    const size_t n = rq.req_len < size ? rq.req_len : size;
+    if (rq.req_kernel) {
+        memcpy(reinterpret_cast<void *>(rq.req_data), src, n);
+        return 0;
+    }
+    return copyout(src, rq.req_data, n);
+}
 
-    const uint32_t maxRoom = (recSize >= kScanResultBytes27) ? 2048u : 1024u;
-    AppleScanResultHead *h = reinterpret_cast<AppleScanResultHead *>(buf);
-    h->version = 1u;
-    h->channel = makeChannel(b->freq_mhz ? b->freq_mhz : 2412u);
-    h->noise_known = 1u;
-    h->noise = -95;
-    h->rssi = static_cast<int16_t>(b->signal_dbm);
-    h->snr = static_cast<int16_t>(b->signal_dbm + 95);
-    h->beacon_interval = b->beacon_int ? b->beacon_int : 100u;
-    h->capability = b->caps ? b->caps : 0x0011u;
-    memcpy(h->bssid, b->bssid, 6);
-    h->ssid_bytes = static_cast<uint8_t>(b->ssid_len <= 32u ? b->ssid_len : 32u);
-    memcpy(h->ssid, b->ssid, h->ssid_bytes);
+int answerValue(apple80211req &rq, uint32_t value)
+{
+    if (rq.req_len == 0 || !rq.req_data) {
+        rq.req_val = static_cast<int32_t>(value);
+        return 0;
+    }
+    const uint32_t w[2] = {1u, value};
+    return copyOut(rq, w, sizeof(w));
+}
 
-    uint32_t ieCopy = b->ie_len;
-    if (ieCopy > sizeof(b->ie)) ieCopy = sizeof(b->ie);
-    if (ieCopy > maxRoom) ieCopy = 0;
-    h->ie_bytes = static_cast<uint16_t>(ieCopy);
-    if (ieCopy) memcpy(buf + sizeof(AppleScanResultHead), b->ie, ieCopy);
-    h->age_ms = b->age_ms;
+int answerBytes(apple80211req &rq, const void *src, uint32_t size)
+{
+    if (!rq.req_data) return EINVAL;
+    const uint32_t n = rq.req_len < size ? rq.req_len : size;
+    rq.req_len = size;
+    if (rq.req_kernel) {
+        memcpy(reinterpret_cast<void *>(rq.req_data), src, n);
+        return 0;
+    }
+    return copyout(src, rq.req_data, n);
+}
 
-    for (unsigned off = 0; off + 2 <= ieCopy && b->ie[off + 1] <= ieCopy - off - 2;) {
-        unsigned n = b->ie[off + 1];
-        if (b->ie[off] == 1 || b->ie[off] == 50) {
-            for (unsigned i = 0; i < n && h->rate_count < 15u; i++) {
-                unsigned rate = (b->ie[off + 2 + i] & 127u) / 2u;
-                if (rate && rate <= 54u) h->rates[h->rate_count++] = rate;
+int copyIn(const apple80211req &rq, void *dst, size_t size)
+{
+    if (!rq.req_data) return EINVAL;
+    memset(dst, 0, size);
+    const size_t n = rq.req_len < size ? rq.req_len : size;
+    if (rq.req_kernel) {
+        memcpy(dst, reinterpret_cast<const void *>(rq.req_data), n);
+        return 0;
+    }
+    return copyin(rq.req_data, dst, n);
+}
+
+int copyAssociation(const apple80211req &rq, assoc_parameters &out)
+{
+    if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27)) {
+        printf("[BALDUR-WIFI] unsupported association layout: %u bytes\n", rq.req_len);
+        return EINVAL;
+    }
+    union {
+        assoc_request legacy;
+        assoc_request27 current;
+    } wire = {};
+    int err = copyIn(rq, &wire, sizeof(wire));
+    if (!err) {
+        if (rq.req_len == sizeof(assoc_request27)) {
+            if (wire.current.version != 1u) err = EINVAL;
+            else {
+                out = wire.current.network;
+                printf("[BALDUR-WIFI] join27 auth lower=%#x upper=%#x\n",
+                       wire.current.auth_lower, wire.current.auth_upper);
+            }
+        } else {
+            if (wire.legacy.version != 1u) err = EINVAL;
+            else {
+                out = wire.legacy.network;
+                printf("[BALDUR-WIFI] join auth lower=%#x upper=%#x\n",
+                       wire.legacy.auth_lower, wire.legacy.auth_upper);
             }
         }
-        off += n + 2;
     }
-
-    if (recSize >= kScanResultBytes27) {
-        uint64_t nowContNs = 0;
-        absolutetime_to_nanoseconds(mach_continuous_time(), &nowContNs);
-        const uint64_t ageNs = static_cast<uint64_t>(b->age_ms) * 1000000ull;
-        const uint64_t tsNs = (nowContNs > ageNs) ? (nowContNs - ageNs) : nowContNs;
-        memcpy(buf + kScanResultTimestampAt, &tsNs, sizeof(tsNs));
-    }
-
-    r->length = outLen;
-    const int err = io.out(io.ctx, buf, r->data, outLen);
-    IOFreeData(buf, recSize);
+    eraseMem(&wire, sizeof(wire));
     return err;
 }
 
 bool bssWantsRawPassphrase(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid, bool hasBssid)
 {
-    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return true;
     const int count = nw_wifi_bss_count();
     bool matched = false;
     auto hasSaeAkm = [](const uint8_t *ie, size_t ieLen) -> bool {
         size_t pos = 0;
-        while (pos + 2 <= ieLen) {
+        while (pos + 2u <= ieLen) {
             const uint8_t id = ie[pos];
-            const size_t elen = ie[pos + 1];
-            if (pos + 2 + elen > ieLen) break;
-            if (id == 48 && elen >= 8) {
-                const uint8_t *p = ie + pos + 2;
+            const size_t elen = ie[pos + 1u];
+            if (pos + 2u + elen > ieLen) break;
+            if (id == 48u && elen >= 8u) {
+                const uint8_t *p = ie + pos + 2u;
                 const uint16_t pc = static_cast<uint16_t>(p[6] | (p[7] << 8));
                 size_t off = 8u + static_cast<size_t>(pc) * 4u;
                 if (off + 2u <= elen) {
-                    const uint16_t ac = static_cast<uint16_t>(p[off] | (p[off + 1] << 8));
+                    const uint16_t ac = static_cast<uint16_t>(p[off] | (p[off + 1u] << 8));
                     off += 2u;
                     for (uint16_t k = 0; k < ac && off + 4u <= elen; ++k, off += 4u) {
-                        if (p[off] == 0x00 && p[off + 1] == 0x0f && p[off + 2] == 0xac &&
-                            (p[off + 3] == 8 || p[off + 3] == 9 || p[off + 3] == 24)) {
+                        if (p[off] == 0x00 && p[off + 1u] == 0x0f && p[off + 2u] == 0xac &&
+                            (p[off + 3u] == 8u || p[off + 3u] == 9u || p[off + 3u] == 24u)) {
                             return true;
                         }
                     }
                 }
             }
-            pos += 2 + elen;
+            pos += 2u + elen;
         }
         return false;
     };
@@ -850,471 +950,507 @@ bool bssWantsRawPassphrase(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *
     return !matched;
 }
 
-void disconnectUser(void)
+void detectCountry(char cc[3])
 {
-    lck_mtx_lock(&gAppleLock);
-    const bool pending = gJoinPending;
-    gJoinPending = false;
-    gLinkSuppressed = true;
-    gAssocResult = kAssocFailed;
-    lck_mtx_unlock(&gAppleLock);
-    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-        nw_wifi_disconnect();
-        baldur_wifi_runtime_wake();
-    }
-    postLinkState(false, 0, false, 0);
-    if (pending) postAssocResult();
-}
-
-int drainDisconnect(void)
-{
-    disconnectUser();
-    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return 0;
-    for (unsigned waited = 0; waited < 2000u; waited += 10u) {
-        nw_wifi_status cur = {};
-        nw_wifi_status_get(&cur);
-        if (cur.state < NW_STA_AUTH) return 0;
-        IOSleep(10);
-    }
-    return ETIMEDOUT;
-}
-
-int apple80211Get(AppleRequest *r, const IoOps &io)
-{
-    nw_wifi_status st = {};
-    visibleStatus(st);
-    const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
-    lck_mtx_lock(&gAppleLock);
-    const unsigned softOn = gSoftPower;
-    const int assocRes = gAssocResult;
-    const bool keyed = gKeyed;
-    lck_mtx_unlock(&gAppleLock);
-    /* Report soft power (default ON) even while Ath12kWifi is still loading firmware so
-     * airportd never persists OFF during boot before the radio comes online. */
-    const unsigned powered = softOn ? 1u : 0u;
-
-    switch (r->type) {
-    case 43: /* DRIVER_VERSION */
-    case 44: /* HARDWARE_VERSION */
-    case 23: /* STATUS_DEV_NAME */ {
-        static const char name[384] = "BaldurWifi 2.0 (Ath12kWifi WCN7860)";
-        return giveTrunc(r, io, name, sizeof(name));
-    }
-    case 12: /* CARD_CAPABILITIES (23-byte macOS 27.3 bitmap) */ {
-        uint8_t caps[23] = {};
-        /* TKIP(1), AES(2), AES-CCM(3), PM(6), ShortSlot(9), ShortPreamble(10),
-         * WPA(13), WPA2(14), ShortGI20(17), TSN(19), NamedScan(22), DualBand(29),
-         * ScanDoneEvent(46), MFP(48), WPA3-SAE(75). */
-        static const uint8_t bits[] = {1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46, 48, 75};
-        for (uint8_t bit : bits) {
-            caps[bit / 8u] |= static_cast<uint8_t>(1u << (bit % 8u));
-        }
-        if (!r->data) return EFAULT;
-        const uint32_t n = (r->length < sizeof(caps)) ? r->length : static_cast<uint32_t>(sizeof(caps));
-        r->length = static_cast<uint32_t>(sizeof(caps));
-        return n ? io.out(io.ctx, caps, r->data, n) : 0;
-    }
-    case 5:   return giveVal(r, io, 0u);  /* POWERSAVE */
-    case 7:   return giveVal(r, io, 15u); /* TXPOWER */
-    case 8:   return giveVal(r, io, (powered && st.state == NW_STA_UP) ? (st.tx_rate_100kbps ? st.tx_rate_100kbps / 10u : 54u) : 0u);
-    case 28:  return giveVal(r, io, 1u);  /* LOCALE: FCC */
-    case 55:  return giveVal(r, io, 0u);  /* GUARD_INTERVAL */
-    case 57:  return giveVal(r, io, (powered && st.state == NW_STA_UP) ? 7u : 0u);
-    case 353: return giveVal(r, io, (powered && st.state == NW_STA_UP) ? 2u : 0u);
-    case 512: return giveVal(r, io, 1u);  /* INFRA_ENUMERATED */
-    case 14: /* PHY_MODE */ {
-        uint32_t phy[3] = {1u, 0x19fu, (powered && st.state == NW_STA_UP) ? 0x10u : 0u};
-        return giveTrunc(r, io, phy, sizeof(phy));
-    }
-    case 15: return giveVal(r, io, 1u); /* OP_MODE: station */
-    case 54: /* RADIO_INFO */ {
-        uint32_t ri[2] = {1u, 1u};
-        return giveTrunc(r, io, ri, sizeof(ri));
-    }
-    case 17: /* NOISE */ {
-        struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
-            a = {1u, 1u, 0u, {-95, -95, -95, -95}, -95, {-95, -95, -95, -95}, -95};
-        return giveTrunc(r, io, &a, sizeof(a));
-    }
-    case 19: /* POWER */ {
-        ApplePower p = {1u, 1u, {powered, 0u, 0u, 0u}};
-        return giveTrunc(r, io, &p, sizeof(p));
-    }
-    case 13: /* STATE */ {
-        uint32_t mapped = 0u;
-        if (powered) {
-            switch (st.state) {
-                case NW_STA_SCANNING: mapped = 1u; break;
-                case NW_STA_AUTH:     mapped = 2u; break;
-                case NW_STA_ASSOC:
-                case NW_STA_KEYS:     mapped = 3u; break;
-                case NW_STA_UP:       mapped = 4u; break;
-                default:              mapped = 0u; break;
-            }
-        }
-        return giveVal(r, io, mapped);
-    }
-    case 21: /* ASSOCIATE_RESULT */
-        return giveVal(r, io, static_cast<uint32_t>(assocRes));
-    case 51: /* COUNTRY_CODE */ {
-        char cc[3];
-        detectCountry(cc);
-        if (!r->data) return EFAULT;
-        const uint32_t n = (r->length < sizeof(cc)) ? r->length : static_cast<uint32_t>(sizeof(cc));
-        r->length = static_cast<uint32_t>(sizeof(cc));
-        return n ? io.out(io.ctx, cc, r->data, n) : 0;
-    }
-    case 27:  /* SUPPORTED_CHANNELS */
-    case 254: /* HW_SUPPORTED_CHANNELS */
-    case 207: /* CHANNELS_INFO */ {
-        uint32_t mhz[400];
-        const unsigned count = collectChannels(mhz);
-        if (r->type == 207) {
-            uint8_t *out = static_cast<uint8_t *>(IOMallocZeroData(kChannelsInfoBytes));
-            if (!out) return ENOMEM;
-            out[0] = 1u;
-            const uint16_t cnt = static_cast<uint16_t>(count <= 400u ? count : 400u);
-            out[0x0c] = static_cast<uint8_t>(cnt & 0xffu);
-            out[0x0d] = static_cast<uint8_t>(cnt >> 8);
-            for (unsigned i = 0; i < cnt; i++) {
-                const uint32_t freq = mhz[i];
-                const bool radar = isRadarMhz(freq);
-                const bool is5g = freq >= 5000u;
-                const bool canWide = is5g && freq != 5825u;
-                AppleChannel c = makeChannel(freq);
-                const uint16_t spec = static_cast<uint16_t>((is5g ? 0xd000u : 0x1000u) | (c.channel & 0xffu));
-                out[0x0e + i * 2u] = static_cast<uint8_t>(spec & 0xffu);
-                out[0x0e + i * 2u + 1u] = static_cast<uint8_t>(spec >> 8);
-                out[0x32e + i] = static_cast<uint8_t>(c.channel);
-                out[0x4be + i] = 0u; /* indoor */
-                out[0x64e + i] = radar ? 1u : 0u; /* dfs */
-                out[0x7de + i] = radar ? 1u : 0u; /* passive */
-                out[0x96e + i] = canWide ? 1u : 0u; /* wide40 */
-                out[0xafe + i] = canWide ? 1u : 0u; /* wide80 */
-                memcpy(out + 0x12d0 + i * 4u, &c.flags, 4);
-            }
-            const int err = giveExact(r, io, out, kChannelsInfoBytes);
-            IOFreeData(out, kChannelsInfoBytes);
-            return err;
-        }
-        AppleChannels *out = static_cast<AppleChannels *>(IOMallocZeroData(sizeof(*out)));
-        if (!out) return ENOMEM;
-        out->version = 1u;
-        out->count = count <= 401u ? count : 401u;
-        for (unsigned i = 0; i < out->count; i++) {
-            out->channels[i] = makeChannel(mhz[i]);
-        }
-        const int err = giveTrunc(r, io, out, sizeof(*out));
-        IOFreeData(out, sizeof(*out));
-        return err;
-    }
-    case 156: /* LINK_CHANGED_EVENT_DATA */ {
-        AppleLinkEvent ev;
-        lck_mtx_lock(&gAppleLock);
-        ev = gLastLinkEvent;
-        lck_mtx_unlock(&gAppleLock);
-        return giveTrunc(r, io, &ev, sizeof(ev));
-    }
-    case 11: /* SCAN_RESULT */ {
-        if (!powered || !ready) return EIO;
-        const int count = nw_wifi_bss_count();
-        nw_bss_info b = {};
-        lck_mtx_lock(&gAppleLock);
-        const unsigned index = gResultNext, gen = gResultGen;
-        int err = (static_cast<int>(index) >= count) ? EIO : nw_wifi_bss_get(static_cast<int>(index), &b);
-        lck_mtx_unlock(&gAppleLock);
-        if (!err) err = emitScanResult(r, io, &b);
-        else err = EIO;
-        lck_mtx_lock(&gAppleLock);
-        if (!err && gResultNext == index && gResultGen == gen) {
-            gResultNext++;
-        } else if (err == EIO && gResultNext == index && gResultGen == gen) {
-            gResultNext = 0;
-        }
-        lck_mtx_unlock(&gAppleLock);
-        return err;
-    }
-    default:
-        break;
-    }
-
-    if (!powered || !ready || st.state < NW_STA_ASSOC) return ENOENT;
-
-    switch (r->type) {
-    case 1: /* SSID */ {
-        int err = giveExact(r, io, st.ssid, st.ssid_len);
-        if (!err) r->length = st.ssid_len;
-        return err;
-    }
-    case 9: /* BSSID */
-        return giveExact(r, io, st.bssid, 6);
-    case 4: /* CHANNEL */ {
-        struct { uint32_t version; AppleChannel channel; } a = {1u, makeChannel(st.freq_mhz ? st.freq_mhz : 2412u)};
-        return giveTrunc(r, io, &a, sizeof(a));
-    }
-    case 16: /* RSSI */ {
-        if (st.state != NW_STA_UP) return ENOENT;
-        struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
-            a = {1u, 1u, 0u, {st.signal_dbm, -95, -95, -95}, st.signal_dbm,
-                 {st.signal_dbm, -95, -95, -95}, st.signal_dbm};
-        return giveTrunc(r, io, &a, sizeof(a));
-    }
-    case 2: /* AUTH_TYPE */ {
-        uint32_t auth[4] = {1u, 1u, keyed ? 0x10u : 0u, 0u};
-        return giveTrunc(r, io, auth, sizeof(auth));
-    }
-    case 103: /* CURRENT_NETWORK */ {
-        nw_bss_info cur = {};
-        bool found = false;
-        const int cnt = nw_wifi_bss_count();
-        for (int i = 0; i < cnt; ++i) {
-            if (nw_wifi_bss_get(i, &cur) == 0 && memcmp(cur.bssid, st.bssid, 6) == 0) {
-                found = true;
+    cc[0] = 'C'; cc[1] = 'N'; cc[2] = '\0';
+    int best = -200;
+    nw_bss_info b = {};
+    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+        if (nw_wifi_bss_get(i, &b) || b.signal_dbm <= best) continue;
+        const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+        for (size_t o = 0; o + 2u <= ieLen && o + 2u + b.ie[o + 1u] <= ieLen; o += 2u + b.ie[o + 1u]) {
+            if (b.ie[o] == 7u && b.ie[o + 1u] >= 2u &&
+                b.ie[o + 2u] >= 'A' && b.ie[o + 2u] <= 'Z' &&
+                b.ie[o + 3u] >= 'A' && b.ie[o + 3u] <= 'Z') {
+                cc[0] = static_cast<char>(b.ie[o + 2u]);
+                cc[1] = static_cast<char>(b.ie[o + 3u]);
+                best = b.signal_dbm;
                 break;
             }
         }
-        if (!found) {
-            memcpy(cur.bssid, st.bssid, 6);
-            cur.ssid_len = st.ssid_len;
-            memcpy(cur.ssid, st.ssid, st.ssid_len <= 32u ? st.ssid_len : 32u);
-            cur.freq_mhz = st.freq_mhz;
-            cur.signal_dbm = st.signal_dbm;
-            cur.beacon_int = 100u;
-            cur.caps = keyed ? 0x0011u : 0x0001u;
+    }
+}
+
+uint32_t effectivePowerSave(void)
+{
+    return __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE);
+}
+
+int mapState(unsigned s)
+{
+    switch (s) {
+        case NW_STA_SCANNING: return 1;
+        case NW_STA_AUTH:     return 2;
+        case NW_STA_ASSOC:
+        case NW_STA_KEYS:     return 3;
+        case NW_STA_UP:       return 4;
+        default:              return 0;
+    }
+}
+
+/* ---- Apple80211 request dispatcher (exact wuji WifiNet.cpp) ---- */
+
+int apple80211(bool set, apple80211req &rq)
+{
+    if (__atomic_exchange_n(&gAnnounceDriver, false, __ATOMIC_ACQ_REL)) {
+        postDriverAvailable();
+    }
+    nw_wifi_status st = {};
+    visibleStatus(st);
+    const int type = rq.req_type;
+
+    union Out {
+        uint8_t raw[5120];
+        channels_list chans;
+        scan_result res;
+    };
+    Out *outp = static_cast<Out *>(IOMallocZeroData(sizeof(Out)));
+    if (!outp) return ENOMEM;
+    struct Free { Out *p; ~Free() { IOFreeData(p, sizeof(Out)); } } freeOut{outp};
+    Out &out = *outp;
+    uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
+
+    if (set) {
+        switch (type) {
+        case kPower: {
+            uint32_t in[6] = {};
+            if (copyIn(rq, in, sizeof(in))) return EFAULT;
+            const bool next = in[2] != 0u;
+            static bool gSawPowerOn = false;
+            static bool gBootGuardUsed = false;
+            const uint64_t nowMs = continuousMs();
+            if (next) gSawPowerOn = true;
+            if (!next && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ull) {
+                gBootGuardUsed = true;
+                __atomic_store_n(&gPower, true, __ATOMIC_SEQ_CST);
+                printf("[BALDUR-WIFI] power set 0 ignored during boot guard (%llu ms) -> ON\n",
+                       (unsigned long long)nowMs);
+                nw_wifi_power(1);
+                baldur_wifi_runtime_wake();
+                postEvent(kEvPowerChanged, nullptr, 0);
+                postDriverAvailable();
+                return 0;
+            }
+            nw_wifi_status raw = {};
+            nw_wifi_status_get(&raw);
+            if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
+                printf("[BALDUR-WIFI] power set %u (unchanged, state=%u)\n", in[2], raw.state);
+                postEvent(kEvPowerChanged, nullptr, 0);
+                return 0;
+            }
+            __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST);
+            printf("[BALDUR-WIFI] power set %u\n", in[2]);
+            if (!gPower) disconnectUser();
+            nw_wifi_power(gPower ? 1 : 0);
+            baldur_wifi_runtime_wake();
+            postEvent(kEvPowerChanged, nullptr, 0);
+            return 0;
         }
-        return emitScanResult(r, io, &cur);
+        case kScanReq:
+        case kScanReqMultiple: {
+            if (!gPower) return ENETDOWN;
+            if (gLinkSuppressed) {
+                nw_wifi_status current = {};
+                nw_wifi_status_get(&current);
+                if (current.state >= NW_STA_AUTH || nw_wifi_teardown_pending()) return EBUSY;
+                gLinkSuppressed = false;
+            }
+            uint32_t ssidLength = 0, scanType = 0, frequencies = 0;
+            uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES] = {};
+            const uint8_t *ssid = nullptr;
+
+            if (type == kScanReq) {
+                const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS +
+                                        SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+                if (copyIn(rq, out.raw, copied)) return EFAULT;
+                memcpy(&ssidLength, out.raw + 16u, 4u);
+                ssid = out.raw + 20u;
+                memcpy(&scanType, out.raw + 0x34u, 4u);
+                const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
+                frequencies = sheng_wifi_scan_frequencies(
+                    out.raw, held, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,
+                    SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
+            } else {
+                const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS +
+                                        SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+                static_assert(0x900u >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS +
+                                            SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
+                              0x900u + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out),
+                              "parsed multiple scan names fit behind request");
+                if (copyIn(rq, out.raw, copied)) return EFAULT;
+                auto *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900u);
+                const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
+                const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
+                if (bad) return EINVAL;
+                frequencies = sheng_wifi_scan_frequencies(
+                    out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT,
+                    SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
+                scanType = names->scan_type;
+                sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
+            }
+
+            const int heldCount = nw_wifi_bss_count();
+            {
+                static unsigned said = 0;
+                if (++said <= 32u) {
+                    printf("[BALDUR-WIFI] scan req #%u t=%d scanType=%u ssidLen=%u freqs=%u held=%d\n",
+                           said, type, scanType, ssidLength, frequencies, heldCount);
+                }
+            }
+
+            if (scanType == SHENG_WIFI_SCAN_TYPE_CACHED && heldCount > 0) {
+                return completeFromCache(100u);
+            }
+
+            /* Never launch an unscoped 101-channel (including 6 GHz) scan that exceeds timeout:
+             * if caller passed no 2.4/5 GHz list, scan our 38 dual-band 2.4+5 GHz channels. */
+            if (frequencies == 0u) {
+                frequencies = static_cast<uint32_t>(sizeof(kDualBandFreqs) / sizeof(kDualBandFreqs[0]));
+                memcpy(mhz, kDualBandFreqs, sizeof(kDualBandFreqs));
+            }
+
+            const uint64_t now = continuousMs();
+            if (st.state != NW_STA_UP) gLinkUpMs = 0;
+            else if (!gLinkUpMs) gLinkUpMs = now;
+            const sheng_wifi_link link =
+                (st.state == NW_STA_UP)    ? ShengWifiLinkUp :
+                (st.state >= NW_STA_AUTH)  ? ShengWifiLinkJoining : ShengWifiLinkNone;
+            const bool psThrottle = (link == ShengWifiLinkUp && heldCount > 0 &&
+                                     effectivePowerSave() != 0u && gLastPsScanMs != 0u &&
+                                     now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000ull);
+            if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs,
+                                                      heldCount > 0, mhz, frequencies, now)) {
+                return completeFromCache(2000u);
+            }
+
+            const bool merged = (__atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) == 1u);
+            gScanCursor = 0;
+            gResultsShown = (link == ShengWifiLinkNone) ? 0u : 24u;
+            const int rc = nw_wifi_scan_frequencies(
+                (ssid && ssidLength && ssidLength <= 32u) ? ssid : nullptr,
+                (ssid && ssidLength <= 32u) ? ssidLength : 0u,
+                mhz, frequencies);
+            if (rc) {
+                __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+                return ENETDOWN;
+            }
+            if (!merged) {
+                sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+                gLastPsScanMs = now;
+            }
+            baldur_wifi_runtime_wake();
+            return 0;
+        }
+        case kAssociate: {
+            assoc_parameters a = {};
+            struct Clear { assoc_parameters &p; ~Clear() { eraseMem(&p, sizeof(p)); } } clear{a};
+            int err = copyAssociation(rq, a);
+            if (err) return err;
+            if (!a.ssid_length || a.ssid_length > 32u || a.key_length > 64u) return EINVAL;
+            if (a.key_length && !((a.key_cipher == 6u && a.key_length == 32u) ||
+                                  (a.key_cipher == 10u && a.key_length >= 8u && a.key_length <= 63u))) {
+                return EINVAL;
+            }
+            const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] |
+                                   a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
+            const bool hasKey = (a.key_length != 0u && a.key_length <= 64u);
+            if (!gPower) return ENETDOWN;
+
+            nw_wifi_status current = {};
+            nw_wifi_status_get(&current);
+            if (current.state >= NW_STA_AUTH) {
+                printf("[BALDUR-WIFI] switching network: draining state %u\n", current.state);
+                err = drainDisconnect();
+                if (err) return err;
+                if (!gPower) return ENETDOWN;
+            } else if (nw_wifi_teardown_pending()) {
+                printf("[BALDUR-WIFI] waiting for pending teardown before join\n");
+                err = waitTeardown();
+                if (err) return err;
+                if (!gPower) return ENETDOWN;
+            }
+
+            char pass[65] = {};
+            unsigned keyLength = 0;
+            static const char hex[] = "0123456789abcdef";
+            if (hasKey && a.key_cipher == 6u && a.key_length == 32u) {
+                for (int i = 0; i < 32; i++) {
+                    pass[2 * i] = hex[a.key[i] >> 4];
+                    pass[2 * i + 1] = hex[a.key[i] & 15u];
+                }
+                keyLength = 64u;
+            } else if (hasKey && a.key_cipher == 10u && a.key_length >= 8u && a.key_length <= 63u) {
+                if (bssWantsRawPassphrase(a.ssid, static_cast<uint8_t>(a.ssid_length), a.bssid, hasBssid)) {
+                    memcpy(pass, a.key, a.key_length);
+                    keyLength = a.key_length;
+                } else {
+                    uint8_t pmk[32];
+                    baldur_wpa2_pmk(reinterpret_cast<const char *>(a.key), a.key_length,
+                                    a.ssid, a.ssid_length, pmk);
+                    for (int i = 0; i < 32; i++) {
+                        pass[2 * i] = hex[pmk[i] >> 4];
+                        pass[2 * i + 1] = hex[pmk[i] & 15u];
+                    }
+                    eraseMem(pmk, sizeof(pmk));
+                    keyLength = 64u;
+                }
+            }
+
+            gAssocResult = kAssocPending;
+            gAssocModern = (rq.req_len == sizeof(assoc_request27));
+            gLinkSuppressed = false;
+            __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+            printf("[BALDUR-WIFI] join: layout=%u ssid_len=%u bssid=%d key_len=%u cipher=%u -> pass_len=%u\n",
+                   rq.req_len, a.ssid_length, hasBssid ? 1 : 0, a.key_length, a.key_cipher, keyLength);
+            gKeyed = hasKey;
+            const int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr,
+                                          hasKey ? pass : nullptr, hasKey ? keyLength : 0u);
+            if (!r) {
+                baldur_wifi_runtime_wake();
+            } else {
+                gAssocResult = kAssocFailed;
+                __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+            }
+            eraseMem(pass, sizeof(pass));
+            return r ? EINVAL : 0;
+        }
+        case kDisassociate:
+        case kDeauth:
+            printf("[BALDUR-WIFI] leave\n");
+            disconnectUser();
+            return 0;
+        case kPowerSave: {
+            uint32_t mode = 0;
+            if (rq.req_len >= 8u && rq.req_data) {
+                uint32_t v[2] = {};
+                if (copyIn(rq, v, sizeof(v))) return EFAULT;
+                mode = v[1];
+            } else if (rq.req_len >= 4u && rq.req_data) {
+                if (copyIn(rq, &mode, sizeof(mode))) return EFAULT;
+            } else {
+                mode = static_cast<uint32_t>(rq.req_val);
+            }
+            if (mode > 2u) return EINVAL;
+            __atomic_store_n(&gPowerSaveMode, mode, __ATOMIC_RELEASE);
+            return 0;
+        }
+        case kScanCacheClear:
+        case kLocale:
+        case kCountryCode:
+        case kAuthType:
+        case kCipherKey:
+        case kAbortScan:
+            return 0;
+        case kVirtualIfState: {
+            if (rq.req_len != sizeof(gVirtualIfState) || !rq.req_data) return EINVAL;
+            uint32_t vif[5] = {};
+            if (copyIn(rq, vif, sizeof(vif))) return EFAULT;
+            memcpy(gVirtualIfState, vif, sizeof(gVirtualIfState));
+            return 0;
+        }
+        case kProtocolCleanupComplete: {
+            uint32_t id = 0;
+            if (rq.req_len >= sizeof(id) && rq.req_data) {
+                if (copyIn(rq, &id, sizeof(id))) return EFAULT;
+            } else {
+                id = static_cast<uint32_t>(rq.req_val);
+            }
+            gLastCleanedConnectionId = id;
+            return 0;
+        }
+        default:
+            return EOPNOTSUPP;
+        }
+    }
+
+    switch (type) {
+    case kPower:
+        w[0] = 1u;
+        w[1] = 1u;
+        w[2] = (gPower && st.state != NW_STA_OFF) ? 1u : 0u;
+        return copyOut(rq, w, 24u);
+    case kState:
+        return answerValue(rq, static_cast<uint32_t>(gPower ? mapState(st.state) : 0));
+    case kOpMode:
+        return answerValue(rq, 1u);
+    case kAuthType:
+        w[0] = 1u; w[1] = 1u; w[2] = gKeyed ? 0x10u : 0u; w[3] = 0u;
+        return copyOut(rq, w, 16u);
+    case kPowerSave:
+        return answerValue(rq, effectivePowerSave());
+    case kCardCaps:
+        sheng_wifi_caps_fill(out.raw);
+        return answerBytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);
+    case kPhyMode:
+        w[0] = 1u;
+        w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x20u | 0x40u;
+        w[2] = (st.state == NW_STA_UP) ? 0x8u : 0u;
+        return copyOut(rq, w, 12u);
+    case kSsid:
+        if (st.state < NW_STA_ASSOC) return ENOENT;
+        return answerBytes(rq, st.ssid, st.ssid_len);
+    case kBssid:
+        if (st.state < NW_STA_ASSOC) return ENOENT;
+        return answerBytes(rq, st.bssid, 6u);
+    case kChannel:
+        if (st.state < NW_STA_AUTH) return ENOENT;
+        w[0] = 1u;
+        fillChannel(*reinterpret_cast<channel *>(out.raw + 4u), st.freq_mhz);
+        return copyOut(rq, w, 16u);
+    case kRssi:
+    case kNoise: {
+        if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
+        const uint32_t v = static_cast<uint32_t>(
+            type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+        w[0] = 1u; w[1] = 1u; w[2] = 0u;
+        for (int i = 3; i < 13; i++) w[i] = v;
+        return copyOut(rq, w, 13u * 4u);
+    }
+    case kRate:
+        return answerValue(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10u : 0u);
+    case kTxPower:
+        return answerValue(rq, 15u);
+    case kLocale:
+        return answerValue(rq, 1u);
+    case kRadioInfo:
+        w[0] = 1u; w[1] = 1u;
+        return copyOut(rq, w, 8u);
+    case kMcs:
+        return answerValue(rq, st.state == NW_STA_UP ? 7u : 0u);
+    case kDriverVersion:
+    case kHardwareVersion: {
+        const char *v = (type == kDriverVersion) ? "nativewifi 1" : "WCN7860";
+        strlcpy(reinterpret_cast<char *>(out.raw), v, 256u);
+        return copyOut(rq, out.raw, 256u);
+    }
+    case kCountryCode: {
+        char cc[3];
+        detectCountry(cc);
+        return answerBytes(rq, cc, 3u);
+    }
+    case kAssociateResult:
+        return answerValue(rq, static_cast<uint32_t>(gAssocResult));
+    case kSupportedChannels:
+    case kHwSupportedChannels: {
+        out.chans.version = 1u;
+        unsigned n = 0;
+        for (uint32_t f : kDualBandFreqs) {
+            fillChannel(out.chans.list[n], f);
+            if (!isRadarMhz(f)) out.chans.list[n].flags |= 0x80u;
+            n++;
+        }
+        out.chans.count = n;
+        return copyOut(rq, &out.chans, sizeof(out.chans));
+    }
+    case kScanResult: {
+        nw_bss_info b = {};
+        const int count = nw_wifi_bss_count();
+        do {
+            if (gScanCursor >= static_cast<unsigned>(count) ||
+                nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) {
+                gScanCursor = 0;
+                return EIO;
+            }
+            gScanCursor++;
+        } while (sheng_wifi_held_stale(b.age_ms));
+        fillResult(out.res, b, rq.req_len);
+        if (gResultsShown < 24u) {
+            ++gResultsShown;
+            printf("[BALDUR-WIFI] scan result #%u: %u MHz %d dBm %.*s\n",
+                   gScanCursor, b.freq_mhz, static_cast<int>(b.signal_dbm),
+                   static_cast<int>(b.ssid_len), reinterpret_cast<const char *>(b.ssid));
+        }
+        return copyOut(rq, &out.res, sizeof(out.res));
+    }
+    case kCurrentNetwork: {
+        if (st.state < NW_STA_ASSOC) return ENOENT;
+        nw_bss_info b = {};
+        const int count = nw_wifi_bss_count();
+        for (int i = 0; i < count; i++) {
+            if (!nw_wifi_bss_get(i, &b) && memcmp(b.bssid, st.bssid, 6) == 0) {
+                fillResult(out.res, b, rq.req_len);
+                out.res.rssi = static_cast<int16_t>(st.signal_dbm);
+                out.res.snr = (st.signal_dbm > -95 && st.signal_dbm < 0)
+                                  ? static_cast<int16_t>(st.signal_dbm + 95)
+                                  : 0;
+                return copyOut(rq, &out.res, sizeof(out.res));
+            }
+        }
+        return ENOENT;
+    }
+    case kLinkChangedData:
+        return copyOut(rq, &gLastLinkEvent, sizeof(gLastLinkEvent));
+    case kChannelsInfo: {
+        /* Exact wuji WifiNet.cpp:951 (26C5035r verified): version=1, count=0. */
+        const uint32_t hdr[4] = {1u, 0u, 0u, 0u};
+        return copyOut(rq, hdr, sizeof(hdr));
+    }
+    case kDeviceTypeInDhcpAllow: {
+        if (rq.req_len == 0 || !rq.req_data) {
+            rq.req_val = 0;
+            return 0;
+        }
+        const uint32_t allow = 0u;
+        return copyOut(rq, &allow, sizeof(allow));
+    }
+    case kConnectionId: {
+        const uint32_t id = (st.state == NW_STA_UP) ? gConnectionId : 0u;
+        if (rq.req_len == 0 || !rq.req_data) {
+            rq.req_val = static_cast<int32_t>(id);
+            return 0;
+        }
+        return copyOut(rq, &id, sizeof(id));
     }
     default:
         return EOPNOTSUPP;
     }
 }
 
-int apple80211Join(const AppleRequest *r, const IoOps &io)
+int dispatchRequest(bool fromKernel, unsigned long cmd, apple80211req &rq)
 {
-    lck_mtx_lock(&gAppleLock);
-    const unsigned softOn = gSoftPower;
-    lck_mtx_unlock(&gAppleLock);
-    if (!softOn || !__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return ENETDOWN;
-    if ((r->length != 592u && r->length != 656u) || !r->data) return EINVAL;
+    if (!fromKernel) rq.req_kernel = 0;
+    const uint32_t inLen = rq.req_len;
+    const int32_t inVal = rq.req_val;
+    const int e = apple80211(cmd == kSiocSa80211, rq);
 
-    union {
-        AppleJoinLegacy legacy;
-        AppleJoin27 modern;
-    } wire = {};
-
-    const bool is27 = (r->length == 656u);
-    const uint32_t copyLen = is27 ? sizeof(AppleJoin27) : sizeof(AppleJoinLegacy);
-    int err = io.in(io.ctx, r->data, &wire, copyLen);
-    if (err) {
-        eraseMem(&wire, sizeof(wire));
-        return err;
-    }
-
-    const uint32_t version   = is27 ? wire.modern.version    : wire.legacy.version;
-    const uint32_t authLower = is27 ? wire.modern.auth_lower : wire.legacy.auth_lower;
-    const uint32_t authUpper = is27 ? wire.modern.auth_upper : wire.legacy.auth_upper;
-    const uint32_t ssidBytes = is27 ? wire.modern.ssid_bytes : wire.legacy.ssid_bytes;
-    const uint8_t *ssid      = is27 ? wire.modern.ssid       : wire.legacy.ssid;
-    const uint8_t *bssid     = is27 ? wire.modern.bssid      : wire.legacy.bssid;
-    const uint32_t keyBytes  = is27 ? wire.modern.key_bytes  : wire.legacy.key_bytes;
-    const uint32_t keyCipher = is27 ? wire.modern.key_cipher : wire.legacy.key_cipher;
-    const uint8_t *key       = is27 ? wire.modern.key        : wire.legacy.key;
-
-    printf("[BALDUR-WIFI] a80211 join len=%u ver=%u auth=%#x/%#x ssid_len=%u key_len=%u cipher=%u\n",
-           r->length, version, authLower, authUpper, ssidBytes, keyBytes, keyCipher);
-
-    char pass[65] = {};
-    unsigned passLen = 0;
-    bool hasBssid = false;
-    bool hasKey = false;
-
-    const bool verOk = (version == 1u) || (is27 && version == 0u && authLower == 1u);
-    if (!verOk || (authLower & ~1u) || !ssidBytes || ssidBytes > 32u || keyBytes > 64u) {
-        err = EINVAL;
-        goto out;
-    }
-    if (keyBytes && !((keyCipher == 6u && keyBytes == 32u) ||
-                      (keyCipher == 10u && keyBytes >= 8u && keyBytes <= 63u))) {
-        err = EOPNOTSUPP;
-        goto out;
-    }
-
-    hasBssid = (memcmp(bssid, "\0\0\0\0\0\0", 6) != 0);
-    hasKey = (keyBytes != 0u);
-
-    {
-        nw_wifi_status cur = {};
-        nw_wifi_status_get(&cur);
-        if (cur.state >= NW_STA_AUTH) {
-            err = drainDisconnect();
-            if (err) goto out;
+    static unsigned shown = 0;
+    const int type = rq.req_type;
+    const bool first = (type >= 0 && type < 256 &&
+                        !(gLogged[type / 32] & (1u << (type % 32))));
+    if (type >= 0 && type < 256) gLogged[type / 32] |= (1u << (type % 32));
+    const bool important = (type == kPower || type == kScanReq || type == kScanReqMultiple ||
+                            type == kAssociate || type == kAssociateResult || type == kDisassociate);
+    if (shown < 120u || first || important) {
+        ++shown;
+        if (shown <= 200u) {
+            printf("[BALDUR-WIFI-IOC] #%u %s %c t=%d len=%u val=%d -> %d (len=%u val=%d)\n",
+                   shown, fromKernel ? "uc" : "ioc",
+                   cmd == kSiocSa80211 ? 'S' : 'G',
+                   type, inLen, inVal, e, rq.req_len, rq.req_val);
         }
     }
-
-    static const char hex[] = "0123456789abcdef";
-    if (hasKey && keyCipher == 6u && keyBytes == 32u) {
-        for (int i = 0; i < 32; i++) {
-            pass[2 * i] = hex[key[i] >> 4];
-            pass[2 * i + 1] = hex[key[i] & 15u];
-        }
-        passLen = 64u;
-    } else if (hasKey && keyCipher == 10u && keyBytes >= 8u && keyBytes <= 63u) {
-        if (bssWantsRawPassphrase(ssid, static_cast<uint8_t>(ssidBytes), bssid, hasBssid)) {
-            memcpy(pass, key, keyBytes);
-            passLen = keyBytes;
-        } else {
-            uint8_t pmk[32];
-            baldur_wpa2_pmk(reinterpret_cast<const char *>(key), keyBytes, ssid, ssidBytes, pmk);
-            for (int i = 0; i < 32; i++) {
-                pass[2 * i] = hex[pmk[i] >> 4];
-                pass[2 * i + 1] = hex[pmk[i] & 15u];
-            }
-            eraseMem(pmk, sizeof(pmk));
-            passLen = 64u;
-        }
-    }
-
-    lck_mtx_lock(&gAppleLock);
-    gAssocResult = kAssocPending;
-    gAssocModern = is27;
-    gLinkSuppressed = false;
-    gKeyed = hasKey;
-    gJoinPending = true;
-    lck_mtx_unlock(&gAppleLock);
-
-    {
-        const int rc = nw_wifi_connect(ssid, ssidBytes, hasBssid ? bssid : nullptr,
-                                       hasKey ? pass : nullptr, hasKey ? passLen : 0u);
-        if (rc == 0) {
-            baldur_wifi_runtime_wake();
-            err = 0;
-        } else {
-            lck_mtx_lock(&gAppleLock);
-            gAssocResult = kAssocFailed;
-            gJoinPending = false;
-            lck_mtx_unlock(&gAppleLock);
-            err = EINVAL;
-        }
-    }
-out:
-    eraseMem(pass, sizeof(pass));
-    eraseMem(&wire, sizeof(wire));
-    return err;
+    return e;
 }
 
-int apple80211Set(const AppleRequest *r, const IoOps &io)
+int kernelRequestHandler(unsigned long cmd, void *req, void *buffer, uint32_t capacity)
 {
-    if (r->type == 20) return apple80211Join(r, io);
-    if (r->type == 22 || r->type == 29) {
-        disconnectUser();
-        return 0;
-    }
-    if (r->type == 10 || r->type == 86) {
-        lck_mtx_lock(&gAppleLock);
-        const unsigned softOn = gSoftPower;
-        gResultNext = 0;
-        gResultGen++;
-        lck_mtx_unlock(&gAppleLock);
-        if (!softOn) return ENETDOWN;
-
-        uint32_t scanType = 0;
-        uint32_t ssidLen = 0;
-        uint8_t ssidBuf[32] = {};
-        if (r->type == 10 && r->data && r->length >= 0x38u) {
-            (void)io.in(io.ctx, r->data + 16u, &ssidLen, sizeof(ssidLen));
-            if (ssidLen > 0u && ssidLen <= 32u) {
-                (void)io.in(io.ctx, r->data + 20u, ssidBuf, ssidLen);
-            } else {
-                ssidLen = 0u;
-            }
-            (void)io.in(io.ctx, r->data + 0x34u, &scanType, sizeof(scanType));
-        } else if (r->type == 86 && r->data && r->length >= 0x204u) {
-            (void)io.in(io.ctx, r->data + 0x200u, &scanType, sizeof(scanType));
-        }
-        if (scanType == 3u && __atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) && nw_wifi_bss_count() > 0) {
-            return 0;
-        }
-        if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-            return 0; /* radio still booting; airportd will rescan after DRIVER_AVAILABLE */
-        }
-        const int rc = nw_wifi_scan(ssidLen ? ssidBuf : nullptr, ssidLen);
-        if (rc == 0) baldur_wifi_runtime_wake();
-        return (rc == 0) ? 0 : ENETDOWN;
-    }
-    if (r->type == 19) {
-        ApplePower p = {};
-        if (r->length < 12u || !r->data) return EINVAL;
-        const uint32_t n = r->length < sizeof(p) ? r->length : static_cast<uint32_t>(sizeof(p));
-        int err = io.in(io.ctx, r->data, &p, n);
-        if (err) return err;
-        if (p.version != 1u || p.radios < 1u) return EINVAL;
-        const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
-        unsigned wantOn = p.state[0] != 0u ? 1u : 0u;
-        uint64_t nowNs = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        static bool gSawPostReadyOn = false;
-        static uint32_t gPostReadyOffIgnored = 0u;
-        if (ready && wantOn) gSawPostReadyOn = true;
-        if (!wantOn) {
-            if (!ready) {
-                printf("[BALDUR-WIFI] ignoring power-OFF before radio ready (%llu s)\n",
-                       (unsigned long long)(nowNs / NSEC_PER_SEC));
-                wantOn = 1u;
-            } else if (!gSawPostReadyOn && (nowNs - gRadioReadyNs) < 25ull * NSEC_PER_SEC &&
-                       __atomic_exchange_n(&gPostReadyOffIgnored, 1u, __ATOMIC_ACQ_REL) == 0u) {
-                printf("[BALDUR-WIFI] ignoring stale persisted airportd power-OFF (%llu s after ready)\n",
-                       (unsigned long long)((nowNs - gRadioReadyNs) / NSEC_PER_SEC));
-                wantOn = 1u;
-            }
-        }
-        printf("[BALDUR-WIFI] power set req=%u -> want=%u (ready=%u)\n",
-               p.state[0], wantOn, ready ? 1u : 0u);
-        lck_mtx_lock(&gAppleLock);
-        gSoftPower = wantOn;
-        if (!wantOn) {
-            gResultNext = 0;
-            gResultGen++;
-        }
-        lck_mtx_unlock(&gAppleLock);
-        if (!wantOn) disconnectUser();
-        if (ready) {
-            nw_wifi_power(wantOn ? 1 : 0);
-            baldur_wifi_runtime_wake();
-        }
-        postPowerEvent(wantOn ? 1u : 0u);
-        postDriverAvailable(wantOn != 0u, true);
-        return 0;
-    }
-    if (r->type == 90) {
-        lck_mtx_lock(&gAppleLock);
-        gResultNext = 0;
-        gResultGen++;
-        lck_mtx_unlock(&gAppleLock);
-        return 0;
-    }
-    if (r->type == 28 || r->type == 51 || r->type == 5 || r->type == 2 || r->type == 3 ||
-        r->type == 46 || r->type == 382) {
-        return 0;
-    }
-    return EOPNOTSUPP;
-}
-
-int dispatchApple80211(bool isSet, AppleRequest *r, const IoOps &io)
-{
-    const int err = isSet ? apple80211Set(r, io) : apple80211Get(r, io);
-    const unsigned n = __atomic_fetch_add(&gIocLogCount, 1u, __ATOMIC_RELAXED);
-    if (n < 40u || r->type == 10 || r->type == 86 || r->type == 19 || r->type == 20 || r->type == 22) {
-        if (n < 120u) {
-            printf("[BALDUR-WIFI-IOC] #%u %c t=%d len=%u val=%d -> %d\n",
-                   n + 1u, isSet ? 'S' : 'G', r->type, r->length, r->value, err);
-        }
-    }
-    return err;
+    if (cmd != kSiocGa80211 && cmd != kSiocSa80211) return EOPNOTSUPP;
+    apple80211req rq = {};
+    memcpy(&rq, req, sizeof(rq));
+    rq.req_kernel = 1u;
+    rq.req_data = reinterpret_cast<user_addr_t>(buffer);
+    if (rq.req_len > capacity) rq.req_len = capacity;
+    if (!rq.req_len) rq.req_data = 0;
+    const int e = dispatchRequest(true, cmd, rq);
+    apple80211req *out = static_cast<apple80211req *>(req);
+    out->req_val = rq.req_val;
+    out->req_len = rq.req_len;
+    return e;
 }
 
 }  // namespace
 
-/* ---- Apple80211 IOUserClient (macOS 27.3 CoreWiFi / airportd selectors 0/1/5/6/7) ---- */
+/* ---- Apple80211 IOUserClient (exact wuji ShengEthernet.cpp:393-468) ---- */
 
 class BaldurWifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(BaldurWifiUserClient)
@@ -1354,139 +1490,89 @@ public:
         return kIOReturnBadArgument;
     }
 
-    IOReturn handleRequest(IOExternalMethodArguments *args, bool large)
+    IOReturn handleRequest(IOExternalMethodArguments *args)
     {
-        const uint32_t reqAt = large ? kUcLargeReqAt : kUcSmallReqAt;
-        uint8_t *stagedIn = nullptr;
-        const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
-        uint32_t inBytes = args->structureInputSize;
+        if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return ENXIO;
+        constexpr uint32_t inputSize = 0x3c30u;
+        constexpr uint32_t reqAt = 0x3c08u;
+        constexpr uint32_t dataAt = 8u;
+        constexpr uint32_t dataMax = 0x3c00u;
 
-        if (IOMemoryDescriptor *inDesc = args->structureInputDescriptor) {
-            const IOByteCount dlen = inDesc->getLength();
-            if (dlen < reqAt + 40u || dlen > 0x40000u) return kIOReturnBadArgument;
-            stagedIn = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(dlen)));
-            if (!stagedIn) return kIOReturnNoMemory;
-            if (inDesc->prepare(kIODirectionOut) != kIOReturnSuccess) {
-                IOFreeData(stagedIn, static_cast<size_t>(dlen));
-                return kIOReturnVMError;
+        uint8_t *input = static_cast<uint8_t *>(IOMallocData(inputSize));
+        if (!input) return kIOReturnNoMemory;
+
+        IOReturn result = kIOReturnBadArgument;
+        bool have = false;
+        if (IOMemoryDescriptor *in = args->structureInputDescriptor) {
+            if (in->getLength() == inputSize && in->prepare() == kIOReturnSuccess) {
+                have = (in->readBytes(0, input, inputSize) == inputSize);
+                in->complete();
             }
-            const bool ok = (inDesc->readBytes(0, stagedIn, static_cast<size_t>(dlen)) == dlen);
-            inDesc->complete(kIODirectionOut);
-            if (!ok) {
-                IOFreeData(stagedIn, static_cast<size_t>(dlen));
-                return kIOReturnVMError;
-            }
-            in = stagedIn;
-            inBytes = static_cast<uint32_t>(dlen);
-        }
-        if (!in || inBytes < reqAt + 40u) {
-            if (stagedIn) IOFreeData(stagedIn, inBytes);
-            return kIOReturnBadArgument;
+        } else if (args->structureInput && args->structureInputSize == inputSize) {
+            memcpy(input, args->structureInput, inputSize);
+            have = true;
         }
 
-        uint32_t cmd = 0;
-        memcpy(&cmd, in, 4);
-        const bool isSet = (cmd == kUcSetCmd);
-        const bool isGet = (cmd == kUcGetCmd);
-        if (!isSet && !isGet) {
-            if (stagedIn) IOFreeData(stagedIn, inBytes);
-            return kIOReturnBadArgument;
-        }
-        if (isSet && !fAdmin) {
-            if (stagedIn) IOFreeData(stagedIn, inBytes);
-            return kIOReturnNotPrivileged;
-        }
+        if (have) {
+            uint32_t code = 0, sent = 0, length = 0;
+            memcpy(&code, input, 4u);
+            memcpy(&sent, input + 4u, 4u);
+            memcpy(&length, input + reqAt + 24u, 4u);
+            const bool set = (code == static_cast<uint32_t>(kSiocSa80211));
+            const uint32_t outDescSize = args->structureOutputDescriptor
+                ? (args->structureOutputDescriptorSize
+                       ? args->structureOutputDescriptorSize
+                       : static_cast<uint32_t>(args->structureOutputDescriptor->getLength()))
+                : 0u;
+            const uint32_t room = args->structureOutputDescriptor ? outDescSize : args->structureOutputSize;
 
-        AppleRequest rq = {};
-        memcpy(rq.interface, in + reqAt, 16);
-        rq.interface[15] = 0;
-        memcpy(&rq.type, in + reqAt + 16, 4);
-        memcpy(&rq.value, in + reqAt + 20, 4);
-        /* macOS 27.3 IOUserClient envelope: {code(4), sentLen(4), data[...], apple80211req(40)}.
-         * For SET, sentLen at in+4 is the inline payload length at in+8.
-         * For GET, room==4 means a value-only query (rq.length=0, answer is 4-byte rq.value). */
-        uint32_t sentLen = 0;
-        memcpy(&sentLen, in + 4, 4);
-        memcpy(&rq.length, in + reqAt + 24, 4);
-        memcpy(&rq.data, in + reqAt + 32, 8);
-
-        UcCopyCtx uc;
-        uc.inBase = in;
-        uc.inBytes = inBytes;
-        uc.outBase = static_cast<uint8_t *>(args->structureOutput);
-        uc.outBytes = args->structureOutputSize;
-
-        IOMemoryDescriptor *outDesc = args->structureOutputDescriptor;
-        uint32_t outDescBytes = 0;
-        bool outPrepared = false;
-        if (outDesc) {
-            const IOByteCount olen = outDesc->getLength();
-            outDescBytes = (olen > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(olen);
-            if (args->structureOutputDescriptorSize && args->structureOutputDescriptorSize < outDescBytes) {
-                outDescBytes = args->structureOutputDescriptorSize;
+            if (!length) {
+                if (set) {
+                    length = sent;
+                } else if (room > 0u && room != 4u) {
+                    length = (room < dataMax) ? room : dataMax;
+                }
+                memcpy(input + reqAt + 24u, &length, 4u);
             }
-            if (outDesc->prepare(kIODirectionIn) != kIOReturnSuccess) {
-                if (stagedIn) IOFreeData(stagedIn, inBytes);
-                return kIOReturnVMError;
-            }
-            outPrepared = true;
-            uc.outDesc = outDesc;
-            uc.outDescBytes = outDescBytes;
-            uc.outDescToken = 0xffffffffffff0000ull;
-        }
 
-        const uint32_t outRoom = outDesc ? outDescBytes : uc.outBytes;
-        bool valueOnlyGet = false;
-        if (isGet) {
-            if (outRoom == 4u && rq.length == 0u) {
-                valueOnlyGet = true;
-                rq.length = 0u;
-                rq.data = 0ull;
-            } else if (outDesc && outDescBytes) {
-                rq.data = uc.outDescToken;
-                rq.length = outDescBytes;
-            } else if (uc.outBase && uc.outBytes) {
-                rq.data = reinterpret_cast<uint64_t>(uc.outBase);
-                rq.length = uc.outBytes;
-            }
-        } else {
-            if (rq.length == 0u) rq.length = sentLen;
-            if (kUcDataAt <= inBytes && uint64_t(rq.length) <= uint64_t(inBytes - kUcDataAt)) {
-                uc.inlineIn = true;
-                rq.data = reinterpret_cast<uint64_t>(in + kUcDataAt);
+            if ((set || code == static_cast<uint32_t>(kSiocGa80211)) &&
+                length <= dataMax && sent <= dataMax) {
+                if (set && !fAdmin) {
+                    result = kIOReturnNotPrivileged;
+                } else {
+                    if (sent < length) {
+                        memset(input + dataAt + sent, 0, length - sent);
+                    }
+                    result = static_cast<IOReturn>(
+                        kernelRequestHandler(code, input + reqAt, input + dataAt, length));
+                    if (!result && !set) {
+                        uint32_t value = 0;
+                        memcpy(&value, input + reqAt + 20u, 4u);
+                        memcpy(&length, input + reqAt + 24u, 4u);
+                        if (length > dataMax) length = dataMax;
+                        const void *from = length ? static_cast<const void *>(input + dataAt) : &value;
+                        const uint32_t bytes = length ? length : 4u;
+                        if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
+                            const uint32_t n = (bytes < outDescSize) ? bytes : outDescSize;
+                            if (out->prepare() != kIOReturnSuccess) {
+                                result = kIOReturnVMError;
+                            } else {
+                                if (out->writeBytes(0, from, n) != n) result = kIOReturnVMError;
+                                else args->structureOutputDescriptorSize = n;
+                                out->complete();
+                            }
+                        } else if (args->structureOutput) {
+                            const uint32_t n = (bytes < args->structureOutputSize) ? bytes : args->structureOutputSize;
+                            memcpy(args->structureOutput, from, n);
+                            args->structureOutputSize = n;
+                        }
+                    }
+                }
             }
         }
 
-        const IoOps io = {&uc, ucCopyIn, ucCopyOut};
-        const int err = dispatchApple80211(isSet, &rq, io);
-
-        if (isGet && err == 0 && (valueOnlyGet || rq.length == 0u) && outRoom >= 4u) {
-            const uint32_t v = static_cast<uint32_t>(rq.value);
-            if (outDesc && outDescBytes >= 4u) {
-                (void)outDesc->writeBytes(0, &v, 4u);
-                args->structureOutputDescriptorSize = 4u;
-            } else if (uc.outBase && uc.outBytes >= 4u) {
-                memcpy(uc.outBase, &v, 4u);
-                args->structureOutputSize = 4u;
-            }
-        } else if (isGet && outDesc && outDescBytes) {
-            args->structureOutputDescriptorSize = (rq.length < outDescBytes) ? rq.length : outDescBytes;
-        } else if (isGet && uc.outBase && uc.outBytes) {
-            args->structureOutputSize = (rq.length < uc.outBytes) ? rq.length : uc.outBytes;
-        } else if (isSet) {
-            uint32_t pair[2] = {rq.length, static_cast<uint32_t>(rq.value)};
-            if (outDesc && outDescBytes >= 8u) {
-                (void)outDesc->writeBytes(0, pair, 8u);
-                args->structureOutputDescriptorSize = 8u;
-            } else if (uc.outBase && uc.outBytes >= 8u) {
-                memcpy(uc.outBase, pair, 8u);
-                args->structureOutputSize = 8u;
-            }
-        }
-
-        if (outPrepared) outDesc->complete(kIODirectionIn);
-        if (stagedIn) IOFreeData(stagedIn, inBytes);
-        return (err == 0) ? kIOReturnSuccess : (err > 0 ? static_cast<IOReturn>(err) : kIOReturnError);
+        IOFreeData(input, inputSize);
+        return result;
     }
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -1494,8 +1580,7 @@ public:
     {
         if (!args) return kIOReturnBadArgument;
         switch (selector) {
-        case 0: return handleRequest(args, false);
-        case 6: return handleRequest(args, true);
+        case 0: return handleRequest(args);
         case 1: return answerByte(args, 1u);
         case 5:
         case 7: return answerByte(args, 0u);
@@ -1510,6 +1595,19 @@ namespace {
 
 IOReturn openWifiUserClient(void *self, task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
+    /* Exact wuji ShengEthernet.cpp:529-536: airportd opens its connection once at launch;
+     * hold its first open up to 15 s while Ath12kWifi completes firmware boot so airportd
+     * binds to a ready radio instead of giving up permanently. */
+    static unsigned gUcWaitedMs = 0;
+    while (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) &&
+           baldur_wifi_settle_state() >= 0 &&
+           __atomic_load_n(&gUcWaitedMs, __ATOMIC_RELAXED) < 15000u) {
+        __atomic_fetch_add(&gUcWaitedMs, 50u, __ATOMIC_RELAXED);
+        IOSleep(50);
+    }
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        return kIOReturnNotReady;
+    }
     IOService *svc = reinterpret_cast<IOService *>(self);
     BaldurWifiUserClient *client = OSTypeAlloc(BaldurWifiUserClient);
     if (!client || !client->initWithTask(owningTask, securityID, type)) {
@@ -1521,14 +1619,8 @@ IOReturn openWifiUserClient(void *self, task_t owningTask, void *securityID, UIn
         client->release();
         return kIOReturnError;
     }
+    __atomic_store_n(&gAnnounceDriver, true, __ATOMIC_RELEASE);
     *handler = client;
-    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-        lck_mtx_lock(&gAppleLock);
-        const unsigned softOn = gSoftPower;
-        lck_mtx_unlock(&gAppleLock);
-        postDriverAvailable(true, true);
-        postPowerEvent(softOn ? 1u : 0u);
-    }
     return kIOReturnSuccess;
 }
 
@@ -1548,12 +1640,14 @@ IOReturn iface_newUserClient(void *self, task_t owningTask, void *securityID, UI
 SInt32 iface_performCommand(void *self, void *controller, unsigned long cmd, void *arg0, void *arg1)
 {
     if (cmd == kSiocSa80211 || cmd == kSiocGa80211) {
-        if (!arg1) return EINVAL;
-        if (cmd == kSiocSa80211 && proc_suser(current_proc()) != 0) return EPERM;
-        AppleRequest rq = {};
+        if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) || !arg1) return ENXIO;
+        if (cmd == kSiocSa80211 &&
+            IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+            return EPERM;
+        }
+        apple80211req rq = {};
         memcpy(&rq, arg1, sizeof(rq));
-        const IoOps io = {nullptr, bsdCopyIn, bsdCopyOut};
-        const int err = dispatchApple80211(cmd == kSiocSa80211, &rq, io);
+        const int err = dispatchRequest(false, cmd, rq);
         memcpy(arg1, &rq, sizeof(rq));
         return err;
     }
@@ -1574,9 +1668,7 @@ SInt32 iface_performCommand(void *self, void *controller, unsigned long cmd, voi
 
 IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *parameter)
 {
-    typedef bool (*SetFlagsFn)(void *, unsigned short, unsigned short);
     typedef bool (*SetSubTypeFn)(void *, uint32_t);
-    (void)familyFunc<SetFlagsFn>(BALDUR_WIFI_SET_FLAGS_VA)(self, IFF_UP, 0);
     (void)familyFunc<SetSubTypeFn>(BALDUR_WIFI_SET_SUBTYPE_VA)(self, IFNET_SUBFAMILY_WIFI);
 
     typedef IOReturn (*AttachDllFn)(void *, IOOptionBits, void *);
@@ -1589,10 +1681,8 @@ IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *par
         char name[16];
         snprintf(name, sizeof(name), "%s%u", prefix ? prefix : "en", static_cast<unsigned>(unit));
         reinterpret_cast<IOService *>(self)->setProperty("IOInterfaceName", name);
-        if (gCtrl) {
-            strlcpy(gCtrl->ifName, name, sizeof(gCtrl->ifName));
-            reinterpret_cast<IOService *>(gCtrl)->setProperty("IOInterfaceName", name);
-        }
+        if (gCtrl) strlcpy(gCtrl->ifName, name, sizeof(gCtrl->ifName));
+        (void)currentIfnet();
         printf("[BALDUR-WIFI] attached %s (IFNET_SUBFAMILY_WIFI)\n", name);
     }
     return rc;
@@ -1643,18 +1733,16 @@ IOReturn wifi_getHardwareAddress(void *self, void *out)
 IOReturn wifi_enable(void *self, void *)
 {
     BaldurWifiNetObj *obj = reinterpret_cast<BaldurWifiNetObj *>(self);
-    obj->enabled = 1;
-    nw_wifi_status st = {};
-    visibleStatus(st);
-    applyLink(obj, st.state == NW_STA_UP, st.signal_dbm);
+    obj->enabled = 1u;
+    syncControllerLink(obj);
     return kIOReturnSuccess;
 }
 
 IOReturn wifi_disable(void *self, void *)
 {
     BaldurWifiNetObj *obj = reinterpret_cast<BaldurWifiNetObj *>(self);
-    obj->enabled = 0;
-    applyLink(obj, false, 0);
+    obj->enabled = 0u;
+    syncControllerLink(obj);
     return kIOReturnSuccess;
 }
 
@@ -1668,21 +1756,40 @@ void mbufPacketRelease(void *context)
     mbuf_freem(static_cast<mbuf_t>(context));
 }
 
-uint32_t wifi_outputPacket(void *self, void *pkt, void *)
+errno_t wifiTxErrno(int result)
+{
+    switch (result) {
+        case -12:  return ENOMEM;
+        case -22:  return EINVAL;
+        case -105: return ENOBUFS;
+        default:   return ENOBUFS;
+    }
+}
+
+uint32_t wifi_outputPacket(void *, void *pkt, void *)
 {
     mbuf_t m = reinterpret_cast<mbuf_t>(pkt);
-    if (!m) return kIOReturnOutputSuccess;
+    if (!m) return 0u;
+    ifnet_t ifp = currentIfnet();
     const size_t len = mbuf_pkthdr_len(m);
+    errno_t err = ENOBUFS;
     if (len >= 14u && len <= 2000u && __atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
-        if (nw_wifi_tx_packet(m, len, mbufPacketReader, mbufPacketRelease) == 0) {
+        int wakeNeeded = 0;
+        const int rc = nw_wifi_tx_packet_ex(m, len, mbufPacketReader, mbufPacketRelease, 0u, &wakeNeeded);
+        if (rc == 0) {
             __atomic_fetch_add(&gTxFrames, 1u, __ATOMIC_RELAXED);
-            baldur_wifi_runtime_wake();
-            return kIOReturnOutputSuccess;
+            if (ifp) ifnet_stat_increment_out(ifp, 1u, static_cast<uint32_t>(len), 0u);
+            if (wakeNeeded) baldur_wifi_runtime_wake();
+            return 0u;
         }
+        gTxRefused++;
+        err = wifiTxErrno(rc);
+    } else if (len < 14u || len > 2000u) {
+        err = EINVAL;
     }
-    typedef void (*FreePktFn)(void *, void *, uint32_t);
-    familySlot<FreePktFn>(kSlotFreePacket)(self, pkt, 0);
-    return kIOReturnOutputSuccess;
+    mbuf_freem(m);
+    if (ifp) ifnet_stat_increment_out(ifp, 0u, 0u, 1u);
+    return static_cast<uint32_t>(err);
 }
 
 IOReturn wifi_setMulticastMode(void *, bool) { return kIOReturnSuccess; }
@@ -1694,6 +1801,7 @@ bool wifi_start(void *self, IOService *provider)
     BaldurWifiNetObj *obj = reinterpret_cast<BaldurWifiNetObj *>(self);
     IOService *svc = reinterpret_cast<IOService *>(self);
     baldur_wifi_get_mac(obj->mac);
+    obj->linkSpeedBps = kLinkBaud;
     printf("[BALDUR-WIFI] en0 start MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
            obj->mac[0], obj->mac[1], obj->mac[2], obj->mac[3], obj->mac[4], obj->mac[5]);
 
@@ -1707,23 +1815,29 @@ bool wifi_start(void *self, IOService *provider)
     typedef OSObject *(*MedCreateFn)(uint32_t, uint64_t, uint32_t, uint32_t, const char *);
     typedef bool (*MedAddFn)(OSDictionary *, const OSObject *);
     typedef bool (*PubMedFn)(void *, const OSDictionary *);
+    typedef const OSDictionary *(*GetMedDictFn)(const void *);
+    typedef const OSObject *(*MedGetTypeFn)(const OSDictionary *, uint32_t, uint32_t);
+    typedef bool (*SetSelMedFn)(void *, const void *);
+
     OSObject *med11 = familyFunc<MedCreateFn>(BALDUR_WIFI_MED_CREATE_VA)(
         kIOMediumIEEE80211Auto, kLinkBaud, 0, 0, nullptr);
-    if (media && med11 && familyFunc<MedAddFn>(BALDUR_WIFI_MED_ADD_VA)(media, med11) &&
-        familyFunc<PubMedFn>(BALDUR_WIFI_PUB_MED_VA)(self, media)) {
-        med11->retain();
-        obj->medium = med11;
-    }
+    const bool ok = media && med11 &&
+                    familyFunc<MedAddFn>(BALDUR_WIFI_MED_ADD_VA)(media, med11) &&
+                    familyFunc<PubMedFn>(BALDUR_WIFI_PUB_MED_VA)(self, media);
+    const OSDictionary *published = ok ? familySlot<GetMedDictFn>(kSlotGetMediumDict)(self) : nullptr;
+    const OSObject *selected = published
+        ? familyFunc<MedGetTypeFn>(BALDUR_WIFI_MED_GET_TYPE_VA)(published, kIOMediumIEEE80211Auto, 0u)
+        : nullptr;
+    obj->medium = selected;
     OSSafeReleaseNULL(med11);
     OSSafeReleaseNULL(media);
+    if (!ok || !obj->medium || !familySlot<SetSelMedFn>(kSlotSetSelectedMed)(self, obj->medium)) {
+        printf("[BALDUR-WIFI] medium setup failed\n");
+        return false;
+    }
 
     svc->setProperty("IOBuiltin", true);
     svc->setProperty("IOClassNameOverride", "IO80211Controller");
-    svc->setProperty("IO80211InterfaceRole", "Infrastructure");
-    svc->setProperty("IOInterfaceNamePrefix", "en");
-    svc->setProperty("IOInterfaceName", "en0");
-    svc->setProperty("IOUserClientClass", "BaldurWifiUserClient");
-    svc->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
 
     typedef bool (*AttachIfFn)(void *, IOService **, bool);
     IOService *iface = nullptr;
@@ -1733,13 +1847,11 @@ bool wifi_start(void *self, IOService *provider)
     }
     obj->iface = iface;
     strlcpy(obj->ifName, "en0", sizeof(obj->ifName));
+    iface->setProperty("IOBuiltin", true);
     iface->setProperty("IOPrimaryInterface", true);
-    iface->setProperty("IOClassNameOverride", "IO80211Interface");
     iface->setProperty("IO80211InterfaceRole", "Infrastructure");
-    iface->setProperty("IOInterfaceNamePrefix", "en");
-    iface->setProperty("IOInterfaceName", "en0");
-    iface->setProperty("IOUserClientClass", "BaldurWifiUserClient");
-    iface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+    iface->setProperty("NativeSandboxGrantProcess",
+                       "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,WiFiAgent,networksetup,configd,ControlCenter,locationd");
     iface->registerService();
     return true;
 }
@@ -1947,22 +2059,23 @@ void baldur_wifi_net_radio_ready(const uint8_t mac[6])
 {
     baldur_wifi_net_start();
     BaldurWifiNetObj *ctrl = gCtrl;
+    for (unsigned waited = 0; !ctrl && waited < 10000u; waited += 100u) {
+        IOSleep(100);
+        ctrl = gCtrl;
+    }
     if (ctrl && mac && memcmp(mac, "\0\0\0\0\0\0", 6) != 0) {
         memcpy(ctrl->mac, mac, 6);
     }
     nw_wifi_set_events(&gNwEvents);
-    uint64_t nowNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-    lck_mtx_lock(&gAppleLock);
-    gSoftPower = 1u;
-    gRadioReadyNs = nowNs;
-    lck_mtx_unlock(&gAppleLock);
+    __atomic_store_n(&gPower, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gRadioReady, 1u, __ATOMIC_RELEASE);
-    nw_wifi_power(1);
-    baldur_wifi_runtime_wake();
-    postDriverAvailable(true, true);
-    postPowerEvent(1u);
-    printf("[BALDUR-WIFI] Ath12kWifi radio bound to en0 (softPower=1)\n");
+    if (ctrl) {
+        ctrl->linkUp = 0u;
+        if (ctrl->enabled) syncControllerLink(ctrl);
+    }
+    postDriverAvailable();
+    printf("[BALDUR-WIFI] Ath12kWifi radio bound to en0 (ifnet=%s)\n",
+           currentIfnet() ? "attached" : "pending");
 }
 
 /* ---- xnu-12377 IOKit MMIO & DMA helpers for BaldurWifiHw.c ---- */
