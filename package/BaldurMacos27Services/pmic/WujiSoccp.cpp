@@ -56,6 +56,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" {volatile int32_t wuji_soccp_stats[16]; char wuji_soccp_text[96];}
 extern "C" int wuji_soccp_pas_start(void);  // WujiSoccpStart.c
 extern "C" void wuji_soccp_pas_stop(void);
+extern "C" void wuji_audio_ipcc_doorbell(uint32_t id);  // WujiAudio.cpp
 
 namespace {
 enum Stage {StMapped = 1, StSurveyed = 2, StDoorbells = 3, StSmp2p = 4, StPing = 5, StGlink = 6, StChannel = 7, StStart = 8};
@@ -149,6 +150,7 @@ void ipccIrq(void *) {
         // sheng's QCOM_IPCC_CLIENT_LPASS (3) is the ADSP; the SOCCP is client 13 with the same signals (pandora's ed_soccp).
         if (id == qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
+        else if ((id >> 16) == QCOM_IPCC_CLIENT_LPASS) wuji_audio_ipcc_doorbell(id);
     }
     if (!bits) return;
     wuji_soccp_stats[2] = wuji_soccp_stats[2] + 1;
@@ -435,7 +437,12 @@ void attachIrqs() {
             IOSleep(250);
         }
     }
-    const uint32_t enable[2] = {qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_SMP2P), qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_GLINK_QMP)};
+    const uint32_t enable[4] = {
+        qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_SMP2P),
+        qcom_ipcc_id(kClient, QCOM_IPCC_SIGNAL_GLINK_QMP),
+        qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
+        qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
+    };
     for (uint32_t id : enable) wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
     gIrq = rc == 0;
     wuji_soccp_stats[14] = gIrq ? 1 : rc == -1 ? 0 : rc;  // -1: not tried

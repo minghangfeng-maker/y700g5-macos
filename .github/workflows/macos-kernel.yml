@@ -159,6 +159,9 @@ jobs:
       - name: Build signed macOS 27.3 unixnu-absentd (4K arm64e)
         run: python3 .work/UniXNU/scripts/absent-service/build.py out/absent-service macos27 --pagesize 4096
 
+      - name: Build signed macOS 27.3 ShengAudio.driver CoreAudio HAL (4K arm64e)
+        run: python3 tools/ci_audio_hal.py --out out/audio-hal
+
       - name: Record XNU cache state
         if: (success() || failure()) && steps.restore-xnu.outputs.cache-hit != 'true'
         run: |
@@ -190,11 +193,13 @@ jobs:
           ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
         run: |
           set -euo pipefail
-          mkdir -p out/upload/archives out/upload/wifi-userland out/upload/absent-service/bin
+          mkdir -p out/upload/archives out/upload/wifi-userland out/upload/absent-service/bin out/upload/audio-hal
           cp out/wifi-userland/baldur-wifi-userland.tar.gz out/upload/wifi-userland/
           cp out/wifi-userland/report.json out/upload/wifi-userland/
           cp out/absent-service/bin/unixnu-absentd out/upload/absent-service/bin/
           cp out/absent-service/report.json out/upload/absent-service/
+          cp out/audio-hal/baldur-audio-hal.tar.gz out/upload/audio-hal/
+          cp out/audio-hal/report.json out/upload/audio-hal/
           shopt -s nullglob
           archives=(.work/UniXNU/out/baldur/*/baldur_macos/tree/build/baldur-*/libBaldur*.a)
           if [ "${#archives[@]}" -eq 0 ]; then

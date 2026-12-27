@@ -141,8 +141,9 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     bt_dir = svc_dir / "bt"
     power_dir = svc_dir / "power"
     pmic_dir = svc_dir / "pmic"
+    audio_dir = svc_dir / "audio"
     wifi_vendor = device / "package/BaldurWifi/vendor"
-    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, audio_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
@@ -167,6 +168,18 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (pmic_dir / "WujiSoccp.cpp", [], False),
         (pmic_dir / "WujiPmicGlink.cpp", [], False),
         (pmic_dir / "WujiBattery.cpp", [], False),
+        (audio_dir / "Sm8850Platform/Sm8850Gcc.c", [], True),
+        (audio_dir / "Sm8850Platform/Sm8850Rpmh.c", [], True),
+        (audio_dir / "GeniI2c.c", [], True),
+        (audio_dir / "QcomQmp.c", [], True),
+        (audio_dir / "QcomRpmh.c", [], True),
+        (audio_dir / "WujiAudioReach.c", [], True),
+        (audio_dir / "WujiAudioI2c.c", [], True),
+        (audio_dir / "WujiAudioAmp.c", [], True),
+        (audio_dir / "WujiAudioPas.c", [], True),
+        (audio_dir / "BaldurAudioGlue.cpp", [], False),
+        (audio_dir / "ShengAudioService.cpp", [], False),
+        (audio_dir / "WujiAudio.cpp", [], False),
         (svc_dir / "NativeSoftGpu.cpp", [], False),
         (svc_dir / "Macos27Services.cpp", [], False),
     ]
@@ -178,6 +191,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         "MinimalAppleACM.cpp",
         "BaldurBacklight.cpp",
         "WujiBattery.cpp",
+        "ShengAudioService.cpp",
     }
     objects: list[Path] = []
     for path, extra, is_c in sources:
