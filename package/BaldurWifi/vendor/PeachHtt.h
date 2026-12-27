@@ -28,7 +28,7 @@ typedef struct {
     uint32_t peer_generation;
     PeachHttPeer peers[PEACH_HTT_PEERS];
     uint32_t last_message;
-    unsigned rxmac_no_watermark, srng_setup_13w, allow_nonzero_head;
+    unsigned rxmac_no_watermark, rxmac_linux_watermark, srng_setup_13w, allow_nonzero_head;
     int error;
 } PeachHtt;
 int peach_htt_init(PeachHtt *, PeachHtc *);

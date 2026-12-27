@@ -98,6 +98,8 @@ typedef struct {
     unsigned mgmt_srng_mode; /* 0=off(CE2), 1=full(HOST4+0xf6), 2=HOST4 without 0xf6 */
     unsigned scan_2g_only;   /* 1=2.4GHz channels only */
     unsigned chan_half_dbm;  /* 1=half-dBm power encoding in 0x3003 */
+    unsigned hw_mode_resp_seen;
+    uint32_t hw_mode_status;
     uint32_t last_cmd_id, last_cmd_len;
     PeachWmiMemory memory[PEACH_WMI_MEMORY_REQUESTS];
     unsigned char command[2048];
@@ -112,6 +114,8 @@ void peach_wmi_receive(PeachWmi *, const void *, size_t);
 /* Capabilities must be known before preparing host REO rings for INIT. */
 int peach_wmi_wait_services(PeachWmi *);
 int peach_wmi_bootstrap(PeachWmi *);
+/* Explicit WMI_PDEV_SET_HW_MODE (0x401e, e.g. 1 = DBS) after READY, before HTT. */
+int peach_wmi_set_hw_mode(PeachWmi *, unsigned mode);
 /* Native Peach management RX: retained coherent HOST4 ring, polled remote
  * tail; each buffer contains its 4B length prefix and an ordinary WMI event. */
 int peach_wmi_start_management(PeachWmi *, PeachHtt *);

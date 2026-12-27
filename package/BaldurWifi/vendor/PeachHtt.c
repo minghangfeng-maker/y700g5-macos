@@ -254,12 +254,18 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
      * Frame reception is still required to prove the resulting RX path. */
     unsigned no_reply = h->minor == 143;
     command[12] = no_reply ? 0 : 1u << 19;
-    if (no_reply && !h->rxmac_no_watermark && r->id == 0 && r->type == PeachHttSwToHw) {
-        /* This ring is filled by firmware. Native RXMAC setup retains
-         * its device low-watermark wakeup even though the host polls.
-         * Captured 4096-entry ring: timer 0x40, low threshold 0x400. */
-        command[11] = 0x40u << 16;
-        command[12] = r->entries / 4;
+    if (no_reply && r->id == 0 && r->type == PeachHttSwToHw) {
+        if (h->rxmac_linux_watermark) {
+            /* Linux ath12k dp_htt.c: timer 200us/8 = 0x19, low threshold entries/8 = 0x200. */
+            command[11] = 0x19u << 16;
+            command[12] = r->entries / 8;
+        } else if (!h->rxmac_no_watermark) {
+            /* This ring is filled by firmware. Native RXMAC setup retains
+             * its device low-watermark wakeup even though the host polls.
+             * Captured 4096-entry ring: timer 0x40, low threshold 0x400. */
+            command[11] = 0x40u << 16;
+            command[12] = r->entries / 4;
+        }
     }
     h->setup_pending = 1; h->setup_sent = h->setup_done = 0;
     h->setup_pdev = r->pdev; h->setup_id = r->id; h->setup_status = 0xffffffffu;

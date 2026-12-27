@@ -526,6 +526,11 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         w->ext_ready = 1;
         report(w, "WMI SERVICE_READY_EXT", len, 0);
         break;
+    case 0x4010:
+        w->hw_mode_resp_seen = 1;
+        w->hw_mode_status = (tag == 0x206 && len >= 4) ? u32(p + 4) : 0xffffffffu;
+        report(w, "WMI HW_MODE_RESP tag/status", tag, w->hw_mode_status);
+        break;
     case 0x4022:
         if (tag != TAG_EXT2 || len < 32 || w->ext2_ready) { bad(w); return; }
         w->peer_metadata_version = u32(p + 32) & 3;
@@ -568,7 +573,7 @@ static int send_command(PeachWmi *w, unsigned id, size_t n)
         }
         w->htc->ops.sleep_us(w->htc->ops.context, 1000);
     }
-    if (!err && (id == 0x4003 || id == 0x3003 || id == 0x5001 || id == 0x5008 || id == 0x3001)) {
+    if (!err && (id == 0x4003 || id == 0x401e || id == 0x3003 || id == 0x5001 || id == 0x5008 || id == 0x3001)) {
         unsigned ep = w->htc->wmi_endpoint;
         unsigned cred = (ep < PEACH_HTC_ENDPOINTS) ? w->htc->endpoint[ep].credits : 0xffu;
         report(w, "WMI cmd sent id/credits", id, cred);
@@ -857,6 +862,28 @@ int peach_wmi_probe_credits(PeachWmi *w, uint32_t stage_tag, uint32_t *out_added
     p32(w->command + 16, w->radio.tx_chains);
     WTRY(w, send_command(w, 0x4003, 20));
     return poll_credit_diag(w, stage_tag, 500000u, out_added);
+}
+int peach_wmi_set_hw_mode(PeachWmi *w, unsigned mode)
+{
+    if (!w || !w->ready) return PeachMhiInvalid;
+    if (w->error) return w->error;
+    w->hw_mode_resp_seen = 0;
+    w->hw_mode_status = 0xffffffffu;
+    memset(w->command, 0, 20);
+    tlv(w->command + 4, 0x203, 12); /* WMITLV_TAG_STRUC_wmi_pdev_set_hw_mode_cmd_param */
+    p32(w->command + 8, 0);         /* WMI_PDEV_ID_SOC */
+    p32(w->command + 12, mode);     /* 1 = WMI_HOST_HW_MODE_DBS */
+    p32(w->command + 16, 0);        /* num_band_to_mac = 0 */
+    WTRY(w, send_command(w, 0x401e, 20));
+    /* Bounded diagnostic wait: Linux ath12k does not block on 0x4010 before HTT,
+     * so log seen/status non-fatally and continue into HTT negotiation. */
+    uint64_t end = w->htc->ops.now_us(w->htc->ops.context) + 1000000u;
+    while (!w->hw_mode_resp_seen && w->htc->ops.now_us(w->htc->ops.context) < end) {
+        WTRY(w, progress(w));
+        if (!w->hw_mode_resp_seen) w->htc->ops.sleep_us(w->htc->ops.context, 1000);
+    }
+    report(w, "WMI SET_HW_MODE seen/status", w->hw_mode_resp_seen, w->hw_mode_status);
+    return poll_credit_diag(w, 0x401eu, 200000u, NULL);
 }
 static int configure_scan_channels(PeachWmi *w)
 {
