@@ -38,8 +38,18 @@ uint32_t wuji_display_transfers(void) {
 volatile uint32_t wuji_sleep_hold = 0;
 volatile uint32_t wuji_usb_stats[8] = {0};
 
-int boot_reset_guard(unsigned, uint32_t) { return 0; }
-uint32_t boot_reset_guard_left(unsigned) { return 3600; }
+static uint32_t g_reset_guards[8] = {0};
+
+int boot_reset_guard(unsigned who, uint32_t seconds) {
+    if (who < 8u) {
+        __atomic_store_n(&g_reset_guards[who], seconds, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+uint32_t boot_reset_guard_left(unsigned who) {
+    if (who == BR_GUARD_HOST) return 3600u;
+    return (who < 8u) ? __atomic_load_n(&g_reset_guards[who], __ATOMIC_ACQUIRE) : 0u;
+}
 void boot_reset_watchdog_stop(void) {}
 void wuji_autoreset_note_reboot(void) {}
 uint32_t boot_log_ask(void) { return 1; }

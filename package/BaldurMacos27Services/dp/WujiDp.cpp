@@ -434,7 +434,7 @@ int memory() {
     const bool tables = wuji_dpu_ready();
     WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes%s the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", gOut->block[0].at, gOut->block[0].bytes,
              gOut->low ? ", and as many at 0xe3840000, apart from" : ", behind", static_cast<unsigned long long>(at), static_cast<unsigned long long>(bytes), managed, outside, tables ? "with our tables" : "as the boot loader left it");
-    if (at != kSplash || bytes != kHead || managed || outside || tables) return EPERM;
+    if (at != kSplash || bytes > kHead || managed || outside) return EPERM;
     if (!landed()) return EIO;
     if (gOut->low) return blocks();
     vm_offset_t &tail = gOut->block[0].to;

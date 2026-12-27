@@ -16,6 +16,8 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include "BaldurDpu.h"
 
@@ -68,8 +70,49 @@ struct State {
 State g;
 struct sysctl_oid gDpuOid;
 bool gDpuSysctlReg;
+void worker(void *, wait_result_t);
+
+static void dpuActivate(uint32_t mode) {
+    PE_Video video = {};
+    if (PE_current_console(&video) || !video.v_baseAddr || video.v_depth != 32) {
+        printf("BALDUR DPU: no 32-bit boot console\n");
+        return;
+    }
+    const uint64_t fb = video.v_baseAddr;
+    const uint64_t bytes = (uint64_t)video.v_rowBytes * video.v_height;
+    baldur_dpu_probe(fb);
+    if (mode >= 2u && !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+        g.shown = g.previous = -1;
+        g.mode = mode;
+        g.panelW = (uint32_t)video.v_width;
+        g.panelH = (uint32_t)video.v_height;
+        if (!g.lock) g.lock = IOLockAlloc();
+        if (!g.pages) g.pages = static_cast<uint64_t *>(IOMallocZeroData(kMaxPages * sizeof(uint64_t)));
+        thread_t thread = nullptr;
+        if (g.lock && g.pages &&
+            baldur_dpu_scanout_init(fb, bytes, g.panelW, g.panelH) == 0 &&
+            kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
+            thread_deallocate(thread);
+            __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
+            printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u)\n",
+                   g.panelW, g.panelH, g.mode);
+        }
+    }
+}
 
 static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) {
+        if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+        char cmd[8] = {};
+        if (!req->newlen || req->newlen >= sizeof(cmd)) return EINVAL;
+        int err = SYSCTL_IN(req, cmd, req->newlen);
+        if (err) return err;
+        uint32_t want = (uint32_t)(cmd[0] - '0');
+        if (want < 1u || want > 3u) return EINVAL;
+        g.mode = want;
+        dpuActivate(want);
+        return 0;
+    }
     uint64_t c[8] = {};
     baldur_dpu_counts(c);
     char buf[256];
@@ -258,36 +301,12 @@ void worker(void *, wait_result_t) {
 
 void startThread(void *, wait_result_t) {
     IOSleep(kSurveyDelayMs);
-    PE_Video video = {};
     const uint32_t mode = baldur_dpu_mode();
-    if (!PE_current_console(&video) && video.v_baseAddr && video.v_depth == 32) {
-        const uint64_t fb = video.v_baseAddr;
-        const uint64_t bytes = (uint64_t)video.v_rowBytes * video.v_height;
-        baldur_dpu_probe(fb);
-        if (mode >= 2u) {
-            g.shown = g.previous = -1;
-            g.mode = mode;
-            g.panelW = (uint32_t)video.v_width;
-            g.panelH = (uint32_t)video.v_height;
-            g.lock = IOLockAlloc();
-            g.pages = static_cast<uint64_t *>(IOMallocZeroData(kMaxPages * sizeof(uint64_t)));
-            thread_t thread = nullptr;
-            if (g.lock && g.pages &&
-                baldur_dpu_scanout_init(fb, bytes, g.panelW, g.panelH) == 0 &&
-                kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
-                thread_deallocate(thread);
-                __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
-                printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u)\n",
-                       g.panelW, g.panelH, g.mode);
-            }
-        }
-    } else {
-        printf("BALDUR DPU: no 32-bit boot console\n");
-    }
+    g.mode = mode;
     if (!gDpuSysctlReg) {
         gDpuOid.oid_parent = &sysctl__kern_children;
         gDpuOid.oid_number = OID_AUTO;
-        gDpuOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+        gDpuOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
         gDpuOid.oid_name = "baldur_dpu";
         gDpuOid.oid_handler = dpuSysctlHandler;
         gDpuOid.oid_fmt = "A";
@@ -296,13 +315,15 @@ void startThread(void *, wait_result_t) {
         sysctl_register_oid(&gDpuOid);
         gDpuSysctlReg = true;
     }
+    if (mode >= 1u) {
+        dpuActivate(mode);
+    }
     thread_terminate(current_thread());
 }
 }  // namespace
 
 extern "C" void baldur_dpu_start(void) {
     static uint32_t started = 0;
-    if (baldur_dpu_mode() == 0u) return;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) {
