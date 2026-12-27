@@ -8,6 +8,7 @@
 // answering cmd 8 with 0xb8 (kSmcResultKeyIndexOutOfBounds) terminates enumeration
 // immediately and drops PerfPowerServices idle CPU from 100% to 0%.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/task.h>
