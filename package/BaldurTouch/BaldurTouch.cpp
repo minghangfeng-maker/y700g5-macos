@@ -1606,7 +1606,8 @@ void touchWorker(void *, wait_result_t)
                 emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
             }
         }
-        IOSleep(hadContacts ? 2 : 4);
+        const uint32_t idleMs = hadContacts ? 2u : (((now - lastPacketMs) >= 3000u) ? 16u : 4u);
+        IOSleep(idleMs);
     }
 }
 

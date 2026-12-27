@@ -72,7 +72,7 @@ struct sysctl_oid gDpuOid;
 bool gDpuSysctlReg;
 void worker(void *, wait_result_t);
 
-static void dpuActivate(uint32_t mode) {
+static void dpuActivate(uint32_t mode, bool explicitSysctl) {
     PE_Video video = {};
     if (PE_current_console(&video) || !video.v_baseAddr || video.v_depth != 32) {
         printf("BALDUR DPU: no 32-bit boot console\n");
@@ -81,6 +81,13 @@ static void dpuActivate(uint32_t mode) {
     const uint64_t fb = video.v_baseAddr;
     const uint64_t bytes = (uint64_t)video.v_rowBytes * video.v_height;
     baldur_dpu_probe(fb);
+    uint32_t rot = 0u;
+    PE_parse_boot_argn("baldur-rotate", &rot, sizeof(rot));
+    if (mode >= 2u && rot != 0u && !explicitSysctl) {
+        printf("BALDUR DPU: scanout skipped on boot (baldur-rotate=%u != 0; use baldur-rotate=0 for zero-copy)\n",
+               rot);
+        return;
+    }
     if (mode >= 2u && !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
         g.shown = g.previous = -1;
         g.mode = mode;
@@ -110,7 +117,7 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
         uint32_t want = (uint32_t)(cmd[0] - '0');
         if (want < 1u || want > 3u) return EINVAL;
         g.mode = want;
-        dpuActivate(want);
+        dpuActivate(want, true);
         return 0;
     }
     uint64_t c[8] = {};
@@ -316,7 +323,7 @@ void startThread(void *, wait_result_t) {
         gDpuSysctlReg = true;
     }
     if (mode >= 1u) {
-        dpuActivate(mode);
+        dpuActivate(mode, false);
     }
     thread_terminate(current_thread());
 }
@@ -343,11 +350,37 @@ extern "C" void baldur_dpu_note_prepare(void) {
     IOLockUnlock(g.lock);
 }
 
+extern "C" void baldur_dpu_power(bool on) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || !g.lock) return;
+    if (!on) {
+        Frame dropped = {};
+        bool hadPending = false;
+        IOLockLock(g.lock);
+        if (g.pending) {
+            dropped = g.frame;
+            g.pending = false;
+            hadPending = true;
+        }
+        IOLockUnlock(g.lock);
+        toPanel();
+        if (hadPending) {
+            native_legacy_gpu_complete(dropped.display, kIOReturnUnsupported);
+            if (dropped.memory) dropped.memory->release();
+        }
+    }
+}
+
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                  uint32_t width, uint32_t height, uint32_t format) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || !display || !memory) return false;
     if ((format != kBgrx8888 || width != g.panelW || height != g.panelH || !baldur_dpu_ready()) &&
         baldur_dpu_on_panel()) {
+        static uint32_t rejectLogged = 0;
+        if (!__atomic_exchange_n(&rejectLogged, 1u, __ATOMIC_RELAXED)) {
+            printf("BALDUR DPU: offer fallback (got %ux%u fmt=%u stride=%llu, want %ux%u fmt=%u ready=%d)\n",
+                   width, height, format, (unsigned long long)stride,
+                   g.panelW, g.panelH, kBgrx8888, baldur_dpu_ready() ? 1 : 0);
+        }
         IOLockLock(g.lock);
         g.offeredSeq = g.prepareSeq;
         IOLockUnlock(g.lock);

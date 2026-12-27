@@ -33,6 +33,7 @@ void baldur_dpu_counts(uint64_t out[8]);
 
 void baldur_dpu_start(void);
 void baldur_dpu_note_prepare(void);
+void baldur_dpu_power(bool on);
 bool baldur_dpu_scanout_on(void);
 
 #ifdef __cplusplus

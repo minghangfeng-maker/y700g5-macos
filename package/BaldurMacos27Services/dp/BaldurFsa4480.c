@@ -125,6 +125,19 @@ bus_acquire_pins(uint32_t saved[2])
 	}
 	fsa_bar();
 	qwait();
+	/* 9-clock I2C bus recovery if a slave or prior interrupted transaction holds SDA low. */
+	if (!read_line(FSA_PIN_SDA)) {
+		for (unsigned k = 0; k < 9u && !read_line(FSA_PIN_SDA); k++) {
+			drive_line(FSA_PIN_SCL, false);
+			qwait();
+			(void)scl_high();
+		}
+		drive_line(FSA_PIN_SDA, false);
+		qwait();
+		(void)scl_high();
+		drive_line(FSA_PIN_SDA, true);
+		qwait();
+	}
 }
 
 static void
@@ -138,15 +151,16 @@ bus_release_pins(const uint32_t saved[2])
 	fsa_bar();
 }
 
-static void
+static bool
 i2c_start(void)
 {
 	drive_line(FSA_PIN_SDA, true);
-	(void)scl_high();
+	if (!scl_high()) return false;
 	drive_line(FSA_PIN_SDA, false);
 	qwait();
 	drive_line(FSA_PIN_SCL, false);
 	qwait();
+	return true;
 }
 
 static void
@@ -178,25 +192,26 @@ i2c_out(uint8_t byte)
 	return ack;
 }
 
-static uint8_t
-i2c_in(bool ack)
+static bool
+i2c_in(bool ack, uint8_t *out)
 {
 	uint8_t byte = 0;
 	drive_line(FSA_PIN_SDA, true);
 	for (int bit = 7; bit >= 0; --bit) {
 		qwait();
-		(void)scl_high();
+		if (!scl_high()) return false;
 		byte = (uint8_t)((byte << 1) | (read_line(FSA_PIN_SDA) ? 1u : 0u));
 		drive_line(FSA_PIN_SCL, false);
 		qwait();
 	}
 	drive_line(FSA_PIN_SDA, !ack);
 	qwait();
-	(void)scl_high();
+	if (!scl_high()) return false;
 	drive_line(FSA_PIN_SCL, false);
 	qwait();
 	drive_line(FSA_PIN_SDA, true);
-	return byte;
+	if (out) *out = byte;
+	return true;
 }
 
 static int
@@ -223,14 +238,9 @@ fsa_ensure_init(void)
 static int
 fsa_read_reg(uint8_t addr, uint8_t reg, uint8_t *val)
 {
-	i2c_start();
-	bool ok = i2c_out((uint8_t)(addr << 1)) && i2c_out(reg);
+	bool ok = i2c_start() && i2c_out((uint8_t)(addr << 1)) && i2c_out(reg);
 	if (ok) {
-		i2c_start();
-		ok = i2c_out((uint8_t)((addr << 1) | 1u));
-		if (ok && val) {
-			*val = i2c_in(false);
-		}
+		ok = i2c_start() && i2c_out((uint8_t)((addr << 1) | 1u)) && i2c_in(false, val);
 	}
 	i2c_stop();
 	return ok ? 0 : EIO;
@@ -239,8 +249,7 @@ fsa_read_reg(uint8_t addr, uint8_t reg, uint8_t *val)
 static int
 fsa_write_reg(uint8_t addr, uint8_t reg, uint8_t val)
 {
-	i2c_start();
-	bool ok = i2c_out((uint8_t)(addr << 1)) && i2c_out(reg) && i2c_out(val);
+	bool ok = i2c_start() && i2c_out((uint8_t)(addr << 1)) && i2c_out(reg) && i2c_out(val);
 	i2c_stop();
 	return ok ? 0 : EIO;
 }

@@ -1142,7 +1142,8 @@ poll_worker (void *arg, wait_result_t wr_)
         }
         unlock (&dev_lock);
       }
-      assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);
+      const uint32_t wait_ms = baldur_usb_cdc_pc_connected () ? 1u : 25u;
+      assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
     } else {
       assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 100, NSEC_PER_MSEC);
     }

@@ -120,7 +120,7 @@ static int
 mdp_now(const struct mdp_clock *m)
 {
 	const uint32_t cfg = mdp_rd(m, MDP_CFG), mode = mdp_rd(m, 0);
-	if ((mdp_rd(m, MDP_CMD) & MDP_BUSY) || (cfg & ~0x1fu) != 0x100100u || mode == ~0u || !(mode >> 31) || (mode & 5u) != 5u || (mdp_rd(m, 0x04) & 7u) != 1u) {
+	if ((mdp_rd(m, MDP_CMD) & MDP_BUSY) || (cfg & ~0x10001fu) != 0x100u || mode == ~0u || !(mode >> 31) || (mode & 5u) != 5u || (mdp_rd(m, 0x04) & 7u) != 1u) {
 		return -1;
 	}
 	const uint32_t l = mdp_rd(m, 0x10) & 0xffffu, alpha = mdp_rd(m, 0x14) & 0xffffu;
@@ -135,7 +135,8 @@ mdp_now(const struct mdp_clock *m)
 static int
 mdp_divide(struct mdp_clock *m, int to, unsigned *us)
 {
-	mdp_wr(m, MDP_CFG, 0x100100u | steps[to].field);
+	const uint32_t hw = mdp_rd(m, MDP_CFG) & 0x100000u;
+	mdp_wr(m, MDP_CFG, hw | 0x100u | steps[to].field);
 	mdp_wr(m, MDP_CMD, mdp_rd(m, MDP_CMD) | 1u);
 	while ((mdp_rd(m, MDP_CMD) & 1u) && *us < MDP_ENDS_US) {
 		delay(10);      /* the reads take time, too */

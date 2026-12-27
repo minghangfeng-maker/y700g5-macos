@@ -3999,9 +3999,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = { 0 };
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
+	bool deep_idle = false;
 	for (;;) {
 		uint64_t deadline;
-		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(deep_idle ? 80u : DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
 		gpu_fault_check();
@@ -4051,12 +4052,14 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		} else {
 			uint64_t idle;
 			absolutetime_to_nanoseconds(t - idle_since, &idle);
-			if (idle >= DCVS_IDLE_NS && cur != initial) {
-				want = initial;
+			if (idle >= DCVS_IDLE_NS && cur != 1u) {
+				want = 1u;
 			}
+			deep_idle = (idle >= 200ull * NSEC_PER_MSEC && since >= boost_until);
 		}
 		if (active) {
 			idle_since = t;
+			deep_idle = false;
 		}
 		want = MAX(want, floor);
 		const uint32_t tcap = __atomic_load_n(&baldur_a840_thermal_top, __ATOMIC_RELAXED);

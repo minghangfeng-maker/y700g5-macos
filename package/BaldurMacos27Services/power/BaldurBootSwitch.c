@@ -60,13 +60,17 @@ static uint64_t g_boota_written_bytes = 0;
 static int      g_boot_wait_chan = 0;
 
 static int
-boot_open(dev_t dev, int flags __unused, int devtype __unused, struct proc *p __unused)
+boot_open(dev_t dev, int flags, int devtype __unused, struct proc *p __unused)
 {
 	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
 		return EPERM;
 	}
 	lck_mtx_lock(&g_boot_lock);
 	if (minor(dev) == 1) {
+		if (flags & FWRITE) {
+			lck_mtx_unlock(&g_boot_lock);
+			return EROFS;
+		}
 		if (!baldur_ufs_bootb_init || !baldur_ufs_bootb_read) {
 			lck_mtx_unlock(&g_boot_lock);
 			return ENXIO;
@@ -116,18 +120,22 @@ boot_close(dev_t dev, int flags __unused, int devtype __unused, struct proc *p _
 		return 0;
 	}
 	lck_mtx_lock(&g_boot_lock);
+	int err = 0;
 	if (g_boota_dirty) {
 		int src = baldur_ufs_boota_sync ? baldur_ufs_boota_sync() : -1;
 		printf("[bootswitch] wrote %llu bytes to LUN4 boot_a (first=%llu) sync_rc=%d\n",
 		       (unsigned long long)g_boota_written_bytes,
 		       (unsigned long long)g_boota_first_lba, src);
+		if (src != 0) {
+			err = EIO;
+		}
 	}
 	g_boota_header_ok = 0;
 	g_boota_dirty = 0;
 	g_boota_written_bytes = 0;
 	g_boota_open_cnt = 0;
 	lck_mtx_unlock(&g_boot_lock);
-	return 0;
+	return err;
 }
 
 static int

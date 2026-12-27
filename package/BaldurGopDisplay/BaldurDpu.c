@@ -492,8 +492,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 				if (r && dpu_rd(rec + SC_SRC_SIZE) == 0u) {
 					continue;
 				}
-				if (ref < fb_pa || ref >= fb_pa + min_fb_bytes || stride < 4u ||
-				    (uint64_t)ref - fb_pa >= stride) {
+				if (ref < fb_pa || ref >= fb_pa + min_fb_bytes || stride < 4u) {
 					continue;
 				}
 				sc.pipes[sc.npipes++] = (struct sc_pipe){
@@ -610,9 +609,22 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 			asid_used[used / 64u] |= 1ull << (used % 64u);
 		}
 	}
-	unsigned asid = 1u;
-	while (asid < 256u && ((asid_used[asid / 64u] >> (asid % 64u)) & 1u)) {
-		asid++;
+	/* Pick an unused ASID starting at 192..255 (disjoint from Wi-Fi 1..63 and USB Host bank 0..80),
+	 * falling back to 1..191 only if the upper range is exhausted. */
+	unsigned asid = 256u;
+	for (unsigned cand = 192u; cand < 256u; cand++) {
+		if (!((asid_used[cand / 64u] >> (cand % 64u)) & 1u)) {
+			asid = cand;
+			break;
+		}
+	}
+	if (asid == 256u) {
+		for (unsigned cand = 1u; cand < 192u; cand++) {
+			if (!((asid_used[cand / 64u] >> (cand % 64u)) & 1u)) {
+				asid = cand;
+				break;
+			}
+		}
 	}
 	if (asid == 256u) {
 		printf("BALDUR DPU: scanout: no free ASID\n");

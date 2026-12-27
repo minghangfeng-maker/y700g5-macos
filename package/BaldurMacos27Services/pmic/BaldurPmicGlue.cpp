@@ -57,7 +57,10 @@ int boot_log_landed(uint32_t) { return 1; }
 
 bool wuji_dpu_ready(void) { return baldur_dpu_ready(); }
 bool wuji_display_on(void) { return true; }
-void wuji_display_look(void) { (void)wuji_mdp_change(true); }
+void wuji_display_look(void) {
+    (void)wuji_mdp_change(true);
+    wuji_mdp_told(true);
+}
 bool wuji_dark(int32_t) { return false; }
 void wuji_nap(int32_t, unsigned lit, unsigned) { IOSleep(lit); }
 void wuji_idle_look(void) {}

@@ -29,6 +29,7 @@ extern "C" void baldur_syscfg_probe(void);
 extern "C" void minimal_appleacm_probe(void);
 extern "C" void baldur_bluetooth_probe(void);
 extern "C" void baldur_backlight_probe(void);
+extern "C" void baldur_apple_smc_probe(void);
 extern "C" void baldur_platform_power_probe(void);
 extern "C" void baldur_boot_switch_probe(void);
 extern "C" void baldur_cpufreq_probe(void);
@@ -383,6 +384,7 @@ extern "C" void native_baldur_services_start(void)
 
     baldur_bluetooth_probe();
     baldur_platform_power_probe();
+    baldur_apple_smc_probe();
     baldur_boot_switch_probe();
     baldur_cpufreq_probe();
     baldur_backlight_probe();

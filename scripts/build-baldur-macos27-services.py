@@ -162,6 +162,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (bt_dir / "BaldurBtPower.cpp", [], False),
         (bt_dir / "BaldurBluetooth.cpp", [], False),
         (power_dir / "BaldurBacklight.cpp", [], False),
+        (power_dir / "BaldurAppleSmc.cpp", [], False),
         (power_dir / "BaldurPlatformPower.cpp", [], False),
         (power_dir / "BaldurBootSwitch.c", [], True),
         (power_dir / "BaldurCpuFreq.cpp", [], False),
@@ -202,6 +203,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         "BaldurSysCfg.cpp",
         "MinimalAppleACM.cpp",
         "BaldurBacklight.cpp",
+        "BaldurAppleSmc.cpp",
         "WujiBattery.cpp",
         "ShengAudioService.cpp",
     }

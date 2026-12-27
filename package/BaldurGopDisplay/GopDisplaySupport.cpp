@@ -549,6 +549,7 @@ extern "C" __attribute__((weak)) bool baldur_backlight_power(bool on)
     (void)on;
     return false;
 }
+extern "C" void baldur_dpu_power(bool on);
 
 namespace {
 volatile uintptr_t gBootScanoutVa = 0;
@@ -593,7 +594,13 @@ extern "C" void native_legacy_power_transition(bool on)
     }
     lastState = next;
     printf("BALDUR GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
+    if (!on) {
+        baldur_dpu_power(false);
+    }
     (void)baldur_backlight_power(on);
+    if (on) {
+        baldur_dpu_power(true);
+    }
 }
 
 extern "C" void native_legacy_registration_observed(IOService *display)

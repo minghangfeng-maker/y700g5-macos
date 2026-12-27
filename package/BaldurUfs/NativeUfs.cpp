@@ -1953,7 +1953,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
     memcpy (&entriesLba, buffer + 72, 8);
     memcpy (&count, buffer + 80, 4);
     memcpy (&size, buffer + 84, 4);
-    if (size < 128 || size > 4096 || count > 512) continue;
+    if (size != 128 || count > 512) continue;
     for (uint32_t i = 0; i < count && !found; ++i) {
       const uint64_t at = static_cast<uint64_t> (i) * size;
       if (i == 0 || at % 4096 < size) {
@@ -2046,9 +2046,11 @@ extern "C" int baldur_ufs_boota_init (uint64_t *outFirst, uint64_t *outBlocks)
     uint32_t lun = 0;
     uint64_t first = 0, blocks = 0;
     if (!native_ufs_part_find ("boot_a", &lun, &first, &blocks)) return -2;
-    if (lun != 4U || blocks != 24576ULL) {
-      printf ("BALDUR-UFS: boot_a geometry mismatch lun=%u first=%llu blocks=%llu\n",
-              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks));
+    if (lun != 4U || blocks != 24576ULL ||
+        gLuns[4].blockBytes != 4096U || first + blocks - 1ULL > gLuns[4].last) {
+      printf ("BALDUR-UFS: boot_a geometry mismatch lun=%u first=%llu blocks=%llu blk=%u last=%u\n",
+              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks),
+              gLuns[4].blockBytes, gLuns[4].last);
       return -3;
     }
     if (!hostBootAOpen (first, blocks)) return -4;

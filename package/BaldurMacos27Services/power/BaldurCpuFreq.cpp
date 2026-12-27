@@ -416,8 +416,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
             for (unsigned cl = 0; cl < 2u; ++cl) {
                 const uint32_t avg = cnt[cl] ? (sumUtil[cl] / cnt[cl]) : 0u;
-                if (maxU[cl] >= 35u) outUtil[cl] = maxU[cl];
-                else if (maxU[cl] >= 20u) outUtil[cl] = (avg + maxU[cl] * 2u) / 3u;
+                /* Prevent a single spinning background thread from pinning all 6 M-cores to max MHz. */
+                if (cl == 1u && maxU[cl] >= 80u) outUtil[cl] = maxU[cl];
+                else if (maxU[cl] >= 35u) outUtil[cl] = (avg + maxU[cl] * 2u) / 3u;
+                else if (maxU[cl] >= 20u) outUtil[cl] = (avg + maxU[cl]) / 2u;
                 else outUtil[cl] = (avg * 2u + maxU[cl]) / 3u;
             }
             return anyValid;
@@ -426,7 +428,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint64_t lastTsensNs = 0;
         uint64_t lastThermalUpNs = 0;
         uint64_t lastLogNs = 0;
-        __atomic_store_n(&gBootBoostUntilNs, nowNs() + 25000000000ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootBoostUntilNs, nowNs() + 12000000000ULL, __ATOMIC_RELEASE);
         for (unsigned d = 0; d < scanDomains; ++d) {
             __atomic_store_n(&gCpuLiveMaxMHz[d], domMHz(d, domTarget[d]), __ATOMIC_RELEASE);
             __atomic_store_n(&gCpuLiveMHz[d], domMHz(d, domCur[d]), __ATOMIC_RELEASE);
@@ -546,7 +548,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    const uint32_t maxBoostThresh = (d == 1u) ? 70u : 55u;
+                    const uint32_t maxBoostThresh = (d == 1u) ? 80u : 75u;
                     if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;

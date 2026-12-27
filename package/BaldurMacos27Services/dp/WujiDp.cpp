@@ -133,10 +133,7 @@ enum : uint32_t {kStillAside = 64};
 
 const struct {uint32_t at, bytes;} kWindow[Wins] = {{0x00139000, 0x1000}, {0x00150000, 0x1000}, {0x00127000, 0x1000}, {0x01fd5000, 0x1000}, {0x09ba2000, 0x10000},
                                                     {0x088e8000, 0x4000}, {0x09ad2000, 0x4000}, {0x09800000, 0x190000}};
-// The switch that takes AUX to the side the plug is on hangs on this TLMM pin: low for a plug the normal way round, high for a reversed one, as Android's
-// display driver has it in its code (dp_display_usbpd_configure_cb); the device tree does not say. What the tree does have, a redriver at 0x1c on
-// i2c@a94000, is not on this board: it has never answered, under Android neither, with a picture on the monitor and its neighbour 0x4f answering.
-enum : uint32_t {kAuxPin = 66, kAuxIdle = 1, kAuxDriven = 0x201};   // its control word's low ten bits: pulled down, 2 mA, an input or an output
+/* TB323FU AUX/SBU switch is FSA4480 @ 0x43 on TLMM GPIO 52/53 (BaldurFsa4480.c); never touch GPIO 66. */
 
 // What the display controller was short of data for, and is counted with: the start, a picture that stands still (the bars, 46, 47, 56), the desktop.
 enum Phase : uint8_t {Start, Still, Desktop};
@@ -426,12 +423,13 @@ int memory() {
     const uint64_t at = video.v_baseAddr, bytes = static_cast<uint64_t>(video.v_rowBytes) * video.v_height;
     unsigned managed = 0;
     for (unsigned i = 0; i <= gOut->low; ++i) for (uint64_t a = gOut->block[i].at, end = a + gOut->block[i].bytes; a < end; a += PAGE_SIZE) managed += pmap_valid_page(static_cast<ppnum_t>(a >> PAGE_SHIFT)) != 0;
+    const bool tables = wuji_dpu_ready();
     uint32_t outside = 0;                        // VIG_0 and 1, both rectangles, what they are told to fetch and what they do
     for (unsigned i = 0; i < 8; ++i) {
         const uint32_t fetched = rd(Mdss, Out::Vig0 + (i & 1) * 0x9000 + 0x1000 + (i >> 1 & 1) * 0x2000 + (i >> 2 ? 0x64 : 0x4c));
-        outside += fetched && (fetched < kSplash || fetched >= kTail);
+        const bool inDpuSlot = tables && fetched >= 0x80000000u && fetched < 0x90000000u;
+        outside += fetched && !inDpuSlot && (fetched < kSplash || fetched >= kTail);
     }
-    const bool tables = wuji_dpu_ready();
     WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes%s the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", gOut->block[0].at, gOut->block[0].bytes,
              gOut->low ? ", and as many at 0xe3840000, apart from" : ", behind", static_cast<unsigned long long>(at), static_cast<unsigned long long>(bytes), managed, outside, tables ? "with our tables" : "as the boot loader left it");
     if (at != kSplash || bytes > kHead || managed || outside) return EPERM;
@@ -1549,7 +1547,7 @@ int reserve(uint32_t what) {
         gOut->parked = true;
         IOLockWakeup(gOut->lock, &gOut->result, false);
         IOLockUnlock(gOut->lock);
-        for (back = 0;; IOSleep(kWatchMs)) {     // or the reset comes: it is not to be taken back in its last second
+        for (back = 0; !gOut->cancel; IOSleep(kWatchMs)) {     // or the reset comes: it is not to be taken back in its last second
             if (!returned(before)) back = 0;
             else if (!back) back = nowMs();
             else if (nowMs() - back >= 3000) break;

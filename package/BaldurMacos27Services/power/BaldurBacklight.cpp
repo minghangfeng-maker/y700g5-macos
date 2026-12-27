@@ -493,6 +493,11 @@ extern "C" void baldur_backlight_sleep(bool dark) {
     }
 }
 
+extern "C" bool baldur_backlight_power(bool on) {
+    baldur_backlight_sleep(!on);
+    return gTlmmVa != nullptr;
+}
+
 extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                                       uint32_t *outWrites, uint32_t *outErrs) {
     if (outStage) *outStage = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
