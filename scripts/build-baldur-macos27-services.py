@@ -143,7 +143,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     pmic_dir = svc_dir / "pmic"
     audio_dir = svc_dir / "audio"
     wifi_vendor = device / "package/BaldurWifi/vendor"
-    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, audio_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    touch_dir = device / "package/BaldurTouch"
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, audio_dir, wifi_vendor, touch_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
@@ -160,6 +161,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (bt_dir / "BaldurBtPower.cpp", [], False),
         (bt_dir / "BaldurBluetooth.cpp", [], False),
         (power_dir / "BaldurBacklight.cpp", [], False),
+        (power_dir / "BaldurPlatformPower.cpp", [], False),
+        (power_dir / "BaldurButtons.cpp", [], False),
         (pmic_dir / "QcomSmem.c", [], True),
         (pmic_dir / "QcomSmp2p.c", [], True),
         (pmic_dir / "QcomGlink.c", [], True),
@@ -177,6 +180,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (audio_dir / "WujiAudioI2c.c", [], True),
         (audio_dir / "WujiAudioAmp.c", [], True),
         (audio_dir / "WujiAudioPas.c", [], True),
+        (audio_dir / "BaldurMicHw.cpp", [], False),
+        (audio_dir / "BaldurMic.c", [], True),
         (audio_dir / "BaldurAudioGlue.cpp", [], False),
         (audio_dir / "ShengAudioService.cpp", [], False),
         (audio_dir / "WujiAudio.cpp", [], False),

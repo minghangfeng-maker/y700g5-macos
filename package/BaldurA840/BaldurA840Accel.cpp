@@ -80,10 +80,15 @@ bool AGXAccelerator::start(IOService *provider)
     (void)PE_parse_boot_argn("baldur-a840-coherent-imports", &coherentImports, sizeof(coherentImports));
     setProperty("NativeAdrenoCoherentImports", coherentImports ? 1ULL : 0ULL, 32);
     setProperty("NativeAdrenoImportClean", coherentImports ? 0ULL : 1ULL, 32);
-    setProperty("NativeSandboxGrantProcess",
-                "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,"
-                "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"
-                "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal");
+    static char sandboxClients[1024] =
+        "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,WallpaperImageEx,"
+        "ControlCenter,MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,"
+        "Spotlight,talagentd,iconservicesagent,CoreServicesUIAgent,SecurityAgent,"
+        "MTLCompilerService,System Settings,StorageSettings,StorageSettingsI,"
+        "GeneralSettings,Battery,Sound,Displays,com.apple.WebKit,com.apple.WebKit.GPU,"
+        "Safari,Preview,QuickLookUISer,VoiceMemos,QuickTime Player,TextEdit,Terminal";
+    (void)PE_parse_boot_argn("baldur-a840-clients", sandboxClients, sizeof(sandboxClients));
+    setProperty("NativeSandboxGrantProcess", sandboxClients);
     registerService();
     printf("BALDUR A840: registered AGXAccelerator on %s (MetalPluginName=NativeAdrenoMetal)\n",
            provider->getName());

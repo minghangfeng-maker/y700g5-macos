@@ -17,16 +17,7 @@ void wuji_sns_serving(void) {}
 void wuji_sns_service(QcomGlink *, int) {}
 uint32_t wuji_sns_idle_ms(void) { return 250u; }
 
-/* Mic (TB323FU uses WCD9395 SoundWire, not PDM DMIC; wired in follow-up). */
-int wuji_mic_init(void) { return 0; }
-void wuji_mic_attach(const WujiMicLink *) {}
-int wuji_mic_prepare(void) { return ENOTSUP; }
-void wuji_mic_turn(int, uint32_t, int, int) {}
-int wuji_mic_answer(const WarAnswer *) { return 0; }
-uint32_t wuji_mic_idle_ms(uint32_t ms) { return ms; }
-int wuji_mic_idle(void) { return 1; }
-
-/* External DP audio (wired in M7.5). */
+/* External DP audio (wired in M7.5b). */
 void wuji_dpaudio_init(void) {}
 void wuji_dpaudio_attach(const WujiDpAudioLink *) {}
 void wuji_dpaudio_turn(bool, bool) {}

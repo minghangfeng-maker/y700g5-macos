@@ -39,6 +39,7 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void baldur_backlight_static_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 void baldur_backlight_probe(void);
+void baldur_backlight_sleep(bool dark);
 void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                            uint32_t *outWrites, uint32_t *outErrs);
 }
@@ -467,6 +468,18 @@ const OSMetaClass *BaldurBacklight::getMetaClass() const {
 }
 OSMetaClassConstructorInit(BaldurBacklight, IOService, )
 OSDefineDefaultStructors(BaldurBacklight, IOService)
+
+extern "C" void baldur_backlight_sleep(bool dark) {
+    static uint32_t savedLevel = kDefaultLevel;
+    if (!gTlmmVa || !gBusLock) return;
+    if (dark) {
+        const uint32_t cur = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
+        if (cur > 0u) savedLevel = cur;
+        (void)applyHardwareLevel(0u, true);
+    } else {
+        (void)applyHardwareLevel(savedLevel ? savedLevel : kDefaultLevel, true);
+    }
+}
 
 extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                                       uint32_t *outWrites, uint32_t *outErrs) {
