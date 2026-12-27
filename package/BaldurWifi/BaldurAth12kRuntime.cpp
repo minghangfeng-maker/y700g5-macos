@@ -67,6 +67,7 @@ int gLastErr = 0;
 uint32_t gDiagPhase = 0;
 const char *gDiagStep = "init";
 bool gNetRadioReady = false;
+volatile int gWifiSettled = 0;
 
 volatile uint32_t gMsiPending = 0;
 volatile uint32_t gMsiWake = 0;
@@ -655,7 +656,11 @@ void logDiscoveredBss(void)
 void wifiWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "baldur-ath12k");
-    printf("[BALDUR-WIFI] Ath12kWifi worker start (mode=%d)\n", gBootMode);
+    uint32_t delaySec = 5u;
+    (void)PE_parse_boot_argn("baldur-wifi-delay", &delaySec, sizeof(delaySec));
+    if (delaySec > 60u) delaySec = 60u;
+    if (delaySec > 0u) IOSleep(delaySec * 1000u);
+    printf("[BALDUR-WIFI] Ath12kWifi worker start (mode=%d delay=%us)\n", gBootMode, delaySec);
     publishMacToDT();
 
     /* Wait for UFS modem_a/b FAT32 BEFORE powering WCN7860 so PBL BHI never times out. */
@@ -670,6 +675,7 @@ void wifiWorker(void *, wait_result_t)
         }
         if (fwErr) {
             gLastErr = fwErr;
+            __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
             printf("[BALDUR-WIFI] modem_a firmware unavailable: %d\n", fwErr);
             thread_terminate(current_thread());
             return;
@@ -678,6 +684,7 @@ void wifiWorker(void *, wait_result_t)
         size_t amssSize = 0;
         if (pFwGet("amss.bin", &amss, &amssSize) != 0 || amssSize == 0) {
             gLastErr = ENOENT;
+            __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
             printf("[BALDUR-WIFI] amss.bin (peach/amss20.bin) load failed\n");
             thread_terminate(current_thread());
             return;
@@ -690,6 +697,7 @@ void wifiWorker(void *, wait_result_t)
     if (err) {
         gLastErr = err;
         gDiagStep = baldur_wifi_hw_step();
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] hw_link failed in %s: %d\n", gDiagStep, err);
         thread_terminate(current_thread());
         return;
@@ -700,6 +708,7 @@ void wifiWorker(void *, wait_result_t)
     if (err) {
         gLastErr = err;
         gDiagStep = "endpoint";
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] hw_endpoint failed: %d\n", err);
         thread_terminate(current_thread());
         return;
@@ -715,6 +724,7 @@ void wifiWorker(void *, wait_result_t)
     err = baldur_wifi_hw_dma(mib, &arena);
     if (err) {
         gLastErr = err;
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] hw_dma(%u MiB) failed: %d\n", mib, err);
         thread_terminate(current_thread());
         return;
@@ -722,6 +732,7 @@ void wifiWorker(void *, wait_result_t)
 
     if (gBootMode == 2) {
         gDiagStep = "probe ok";
+        __atomic_store_n(&gWifiSettled, 1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] Phase 1-4 probe PASS (WCN7860 %#x, bank %u slot %u, arena %zu B)\n",
                ep.device_id, arena.bank, arena.slot, arena.bytes);
         thread_terminate(current_thread());
@@ -731,6 +742,7 @@ void wifiWorker(void *, wait_result_t)
     if (!arenaInit(arena)) {
         gLastErr = ENOMEM;
         gDiagStep = "arena init";
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] arenaInit failed\n");
         thread_terminate(current_thread());
         return;
@@ -741,6 +753,7 @@ void wifiWorker(void *, wait_result_t)
     err = baldur_wifi_hw_master(1);
     if (err) {
         gLastErr = err;
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] hw_master(1) failed: %d\n", err);
         thread_terminate(current_thread());
         return;
@@ -784,12 +797,14 @@ void wifiWorker(void *, wait_result_t)
     if (rc) {
         gLastErr = rc;
         gDiagStep = "nw_wifi_start failed";
+        __atomic_store_n(&gWifiSettled, -1, __ATOMIC_RELEASE);
         printf("[BALDUR-WIFI] nw_wifi_start failed: %d\n", rc);
         (void)baldur_wifi_hw_master(0);
         thread_terminate(current_thread());
         return;
     }
 
+    __atomic_store_n(&gWifiSettled, 1, __ATOMIC_RELEASE);
     gDiagPhase = 7u;
     gDiagStep = "running";
     (void)msiAttach();
@@ -889,6 +904,11 @@ void baldur_wifi_runtime_wake(void)
 {
     __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMsiWake)));
+}
+
+int baldur_wifi_settle_state(void)
+{
+    return __atomic_load_n(&gWifiSettled, __ATOMIC_ACQUIRE);
 }
 
 void baldur_wifi_diag(uint32_t *outPhase, const char **outStep, int *outErr,

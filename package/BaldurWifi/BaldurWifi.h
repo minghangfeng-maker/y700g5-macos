@@ -17,8 +17,9 @@ void native_baldur_wifi_start(void);
 void baldur_wifi_diag(uint32_t *outPhase, const char **outStep, int *outErr,
                       uint32_t *outBss, uint32_t *outState);
 
-// Shared WCN7860 PMIC rail vote (also called by BaldurBtPower.cpp under shared RPMh lock).
+// Shared WCN7860 PMIC rail vote and settle state (also called by BaldurBluetooth.cpp).
 int baldur_wcn_vote_rails(void);
+int baldur_wifi_settle_state(void);
 
 // Deterministic locally-administered unicast MAC (or /chosen/mac-address-wifi0 / baldur-wifi-mac=).
 void baldur_wifi_get_mac(unsigned char out[6]);
