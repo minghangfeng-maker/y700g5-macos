@@ -25,12 +25,20 @@ static const char policy_head[] =
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+/* Idle CPU spin & dead-daemon suppressions (matching upstream UniXNU wuji BootWatchdogPolicy.c):
+ * PerfPowerServices spins at 100% CPU in -[PLSMCMetricsAgent getAllKeys] when AppleSMC is absent;
+ * coreduetd holds a big core; fskitd respawns every 10s; cameracaptured holds a GPU client. */
+static const char policy_idle_fix_jobs[] =
+    "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,"
+    "com.apple.perfpowermetricd,com.apple.coreduetd,"
+    "com.apple.filesystems.fskitd,com.apple.cameracaptured";
+static const char policy_sshd_enabled[] = "<key>com.openssh.sshd</key><false/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
 
 static int
-append_job(char *policy, size_t cap, const char **cursor)
+append_job_state(char *policy, size_t cap, const char **cursor, int disabled)
 {
     const char *p = *cursor;
     while (*p == ',') {
@@ -58,11 +66,17 @@ append_job(char *policy, size_t cap, const char **cursor)
     label[len] = '\0';
     if (strlcat(policy, "<key>", cap) >= cap ||
         strlcat(policy, label, cap) >= cap ||
-        strlcat(policy, "</key><true/>", cap) >= cap) {
+        strlcat(policy, disabled ? "</key><true/>" : "</key><false/>", cap) >= cap) {
         return ENAMETOOLONG;
     }
     *cursor = p;
     return 0;
+}
+
+static int
+append_job(char *policy, size_t cap, const char **cursor)
+{
+    return append_job_state(policy, cap, cursor, 1);
 }
 
 static void
@@ -85,15 +99,21 @@ int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
     unsigned enabled = 0;
+    unsigned idle_fix = 1;
+    unsigned ssh_keep = 1;
     char jobs[256] = { 0 };
+    char enable_jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
+    PE_parse_boot_argn("baldur-idle-fix", &idle_fix, sizeof(idle_fix));
+    PE_parse_boot_argn("baldur-ssh", &ssh_keep, sizeof(ssh_keep));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
+    PE_parse_boot_arg_str("enable-jobs", enable_jobs, sizeof(enable_jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
-    if (!enabled && !jobs[0]) {
+    if (!enabled && !idle_fix && !ssh_keep && !jobs[0] && !enable_jobs[0]) {
         baldur_watchdog_policy_status = 0;
         return 0;
     }
@@ -105,10 +125,28 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
         strlcat(policy, policy_watchdogd, sizeof(policy));
     }
     int error = 0;
+    if (idle_fix) {
+        for (const char *c = policy_idle_fix_jobs; *c;) {
+            if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
+                baldur_watchdog_policy_status = error;
+                return error;
+            }
+        }
+    }
+    if (ssh_keep) {
+        strlcat(policy, policy_sshd_enabled, sizeof(policy));
+    }
     for (const char *c = jobs; *c;) {
         if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
             baldur_watchdog_policy_status = error;
             printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
+            return error;
+        }
+    }
+    for (const char *c = enable_jobs; *c;) {
+        if ((error = append_job_state(policy, sizeof(policy), &c, 0)) != 0) {
+            baldur_watchdog_policy_status = error;
+            printf("BALDUR boot-policy: invalid enable-jobs (%d)\n", error);
             return error;
         }
     }

@@ -1227,9 +1227,13 @@ def main():
 
     records = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp_record_path = records / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    c_record_path = records / 'bsd/DEVELOPMENT/bsd_init.o.json'
     if not cpp_record_path.is_file():
         raise SystemExit(f'Missing compile record: {cpp_record_path}')
+    if not c_record_path.is_file():
+        raise SystemExit(f'Missing compile record: {c_record_path}')
     cpp_record = json.loads(cpp_record_path.read_text().strip().rstrip(','))
+    c_record = json.loads(c_record_path.read_text().strip().rstrip(','))
 
     target = helper('baldur_gop_target', framework / 'scripts/kernel_target.py')
 
@@ -1256,8 +1260,9 @@ def main():
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
 
-    includes = [output, gop_dir, device / 'package/BaldurGopDisplay', tree / '.cache/xnu-work/osfmk',
-                tree / '.cache/xnu-work/libkern']
+    includes = [output, gop_dir, device / 'package/BaldurGopDisplay',
+                device / 'package/BaldurA840/vendor',
+                tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
     objects = []
     for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
         obj = output / (path.stem + '.o')
@@ -1338,11 +1343,18 @@ def main():
     # driver archive for the SM8850P, so no Adreno macro is defined and
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
     stage_flags = []
-    for source in (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp', output / 'GopDisplayTraits.cpp'):
+    for source, is_c in (
+        (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', False),
+        (device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp', False),
+        (device / 'package/BaldurGopDisplay/BaldurDpu.c', True),
+        (device / 'package/BaldurGopDisplay/BaldurDpuPresent.cpp', False),
+        (output / 'GopDisplayTraits.cpp', False),
+    ):
         obj = output / (source.stem + '.o')
-        command = build_compile_cmd(cpp_record, source, obj, includes, stage_flags)
+        rec = c_record if is_c else cpp_record
+        command = build_compile_cmd(rec, source, obj, includes, stage_flags, c_only=is_c)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
-        result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
+        result = subprocess.run(command, cwd=rec['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / (source.stem + '.log')).write_text(result.stdout)
         if result.returncode:

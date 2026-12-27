@@ -21,6 +21,9 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -28,6 +31,39 @@
 #include "BaldurGeniSpi.h"
 #include "BaldurHidDevice.h"
 #include "BaldurTouchHid.h"
+
+SYSCTL_DECL(_kern);
+
+namespace {
+volatile uint32_t gTouchRotateDeg = 0u;
+bool gTouchSysctlReg = false;
+struct sysctl_oid gTouchRotateOid;
+
+static int touchRotateSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = (int)__atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
+    if (req->newptr) {
+        if (!kauth_cred_issuser(kauth_cred_get())) {
+            return EPERM;
+        }
+        int next = 0;
+        const int err = SYSCTL_IN(req, &next, sizeof(next));
+        if (err) {
+            return err;
+        }
+        if (next != 0 && next != 90 && next != 180 && next != 270) {
+            return EINVAL;
+        }
+        __atomic_store_n(&gTouchRotateDeg, (uint32_t)next, __ATOMIC_RELEASE);
+        IOLog("BALDUR Touch: runtime rotation -> %d\n", next);
+        val = next;
+    }
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+}  // namespace
 
 namespace {
 
@@ -1393,7 +1429,21 @@ void touchWorker(void *, wait_result_t)
 
     uint32_t rotateArg = 0u;
     (void)PE_parse_boot_argn("baldur-rotate", &rotateArg, sizeof(rotateArg));
-    const uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
+    (void)PE_parse_boot_argn("baldur-touch-rotate", &rotateArg, sizeof(rotateArg));
+    uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
+    __atomic_store_n(&gTouchRotateDeg, rotateDeg, __ATOMIC_RELEASE);
+    if (!gTouchSysctlReg) {
+        gTouchRotateOid.oid_parent = &sysctl__kern_children;
+        gTouchRotateOid.oid_number = OID_AUTO;
+        gTouchRotateOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+        gTouchRotateOid.oid_name = "baldur_touch_rotate";
+        gTouchRotateOid.oid_handler = touchRotateSysctlHandler;
+        gTouchRotateOid.oid_fmt = "I";
+        gTouchRotateOid.oid_descr = "";
+        gTouchRotateOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gTouchRotateOid);
+        gTouchSysctlReg = true;
+    }
 
     bool hidReady = false;
     for (unsigned tries = 0; tries < 25u; ++tries) {
@@ -1464,6 +1514,14 @@ void touchWorker(void *, wait_result_t)
           gTouchMode, rotateDeg, dims.width, dims.height, irqActiveLevel, pollAlways ? 1u : 0u);
 
     for (;;) {
+        const uint32_t wantRot = __atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
+        if (wantRot != rotateDeg) {
+            rotateDeg = wantRot;
+            const baldurtouch::LogicalPoint ndims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+            baldurtouch::gestureReset(gesture, gcfg, ndims.width, ndims.height);
+            hadContacts = false;
+            IOLog("BALDUR Touch: applied rot=%u logical=%dx%d\n", rotateDeg, ndims.width, ndims.height);
+        }
         const uint32_t pinLevel = rd32(gPinMap[4].va + 4u) & 1u;
         const bool irqActive = (pinLevel == irqActiveLevel);
         const uint64_t now = nowMs();

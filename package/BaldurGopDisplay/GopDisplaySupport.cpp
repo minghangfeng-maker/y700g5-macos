@@ -30,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "BaldurDpu.h"
 
 namespace {
 /* IOMobileFramebufferLegacy instance +0x2380 (26C5035r): the word
@@ -778,6 +779,7 @@ uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
 
 extern "C" bool native_legacy_prepare_scanout(void)
 {
+    baldur_dpu_note_prepare();
     static int scanoutWait = -1;
     if (scanoutWait < 0) {
         int v = 0;
@@ -1117,15 +1119,7 @@ extern "C" void baldur_gop_display_report(void)
 extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                         uint32_t width, uint32_t height, uint32_t format)
 {
-    // The Adreno presenter (NativeGOPPresenter) is not part of this archive: the
-    // backend keeps the CPU copy path and never claims a GPU fence.
-    (void)display;
-    (void)memory;
-    (void)stride;
-    (void)width;
-    (void)height;
-    (void)format;
-    return false;
+    return baldur_dpu_offer(display, memory, stride, width, height, format);
 }
 
 extern "C" void native_legacy_gpu_fallback_observed(int status)

@@ -36,6 +36,7 @@
 #include <kern/debug.h>
 #include "GopDisplayTraits.h"
 #include "OriginalLegacyFramebufferABI.h"
+#include "BaldurDpu.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -737,6 +738,7 @@ extern "C" void native_baldur_gop_display_start(void)
         printf("BALDUR GopDisplay: registerService\n");
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
+        baldur_dpu_start();
     }
     display->release();
     resources->release();
