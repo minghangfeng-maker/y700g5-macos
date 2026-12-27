@@ -43,6 +43,16 @@ BT_USERLAND_FILES = (
     ("bin/BlueTool", "sbin/BlueTool", 0o755),
     ("lib/QcaBTType0.dylib", "lib/QcaBTType0.dylib", 0o755),
 )
+WIFI_USERLAND_FILES = (
+    ("bin/unixnu-wpa_supplicant", "bin/unixnu-wpa_supplicant", 0o755, True),
+    ("etc/wifi/wpa_supplicant.conf", "etc/wifi/wpa_supplicant.conf", 0o644, False),
+    (
+        "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
+        "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
+        0o644,
+        False,
+    ),
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -237,7 +247,13 @@ def valid_trustcache_bundle(data: bytes) -> bool:
     return True
 
 
-def append_trustcache_module(tc_path: Path, cdhashes: list[bytes], work_dir: Path) -> Path:
+def append_trustcache_module(
+    tc_path: Path,
+    cdhashes: list[bytes],
+    work_dir: Path,
+    *,
+    tag: str = "bt",
+) -> Path:
     """Append a new v2 TrustCache module while keeping all existing modules byte-for-byte intact."""
     raw = tc_path.read_bytes()
     if not valid_trustcache_bundle(raw):
@@ -252,11 +268,11 @@ def append_trustcache_module(tc_path: Path, cdhashes: list[bytes], work_dir: Pat
     unique_hashes = sorted(set(cdhashes))
     if not unique_hashes:
         raise SystemExit("ERROR: refusing to append empty TrustCache module")
-    ident = uuid.uuid5(uuid.NAMESPACE_URL, "org.baldur.unixnu.bt:" + "".join(h.hex() for h in unique_hashes))
-    bt_mod = struct.pack("<I16sI", 2, ident.bytes, len(unique_hashes)) + b"".join(
+    ident = uuid.uuid5(uuid.NAMESPACE_URL, f"org.baldur.unixnu.{tag}:" + "".join(h.hex() for h in unique_hashes))
+    new_mod = struct.pack("<I16sI", 2, ident.bytes, len(unique_hashes)) + b"".join(
         h + bytes([2, 0, 0, 0]) for h in unique_hashes
     )
-    all_mods = [*existing_mods, bt_mod]
+    all_mods = [*existing_mods, new_mod]
     offsets: list[int] = []
     cursor = 4 + 4 * len(all_mods)
     for mod in all_mods:
@@ -265,10 +281,10 @@ def append_trustcache_module(tc_path: Path, cdhashes: list[bytes], work_dir: Pat
     blob = struct.pack(f"<{len(all_mods) + 1}I", len(all_mods), *offsets) + b"".join(all_mods)
     if not valid_trustcache_bundle(blob):
         raise SystemExit("ERROR: merged TrustCache bundle failed DarwinBoot validation")
-    out_tc = work_dir / "kernel.macho.bt.trustcache"
+    out_tc = work_dir / f"kernel.macho.{tag}.trustcache"
     out_tc.write_bytes(blob)
     print(
-        f"[*] Appended TrustCache module #{len(all_mods)} ({len(unique_hashes)} BT CDHashes): "
+        f"[*] Appended TrustCache module #{len(all_mods)} ({len(unique_hashes)} {tag.upper()} CDHashes): "
         f"{len(raw)} -> {len(blob)} B"
     )
     return out_tc
@@ -355,7 +371,94 @@ def inject_bt_userland(
     merged_addon.write_bytes(merged)
     print(f"[*] Merged BT userland into NGPUADD2 OK: {merged_addon} ({len(entries)} entries, {len(merged)} B)")
 
-    merged_tc = append_trustcache_module(tc_path, bt_cdhashes, work_dir)
+    merged_tc = append_trustcache_module(tc_path, bt_cdhashes, work_dir, tag="bt")
+    return merged_addon, merged_tc
+
+
+def inject_wifi_userland(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    wifi_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed unixnu-wpa_supplicant + LaunchDaemon into NGPUADD2 and append its TrustCache module."""
+    if not wifi_dir.is_dir():
+        raise SystemExit(f"ERROR: --wifi-userland-dir is not a directory: {wifi_dir}")
+
+    report_cdhash: str | None = None
+    report_path = wifi_dir / "report.json"
+    if report_path.is_file():
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        if isinstance(rep.get("cdhash"), str) and rep["cdhash"]:
+            report_cdhash = rep["cdhash"]
+
+    wifi_payloads: list[tuple[str, int, bytes]] = []
+    wifi_cdhashes: list[bytes] = []
+    for src_rel, dst_rel, mode, is_macho in WIFI_USERLAND_FILES:
+        src = wifi_dir / src_rel
+        if not src.is_file():
+            raise SystemExit(f"ERROR: missing Wi-Fi userland file {src_rel} in {wifi_dir}")
+        raw_bytes = src.read_bytes()
+        if is_macho:
+            cdh = macho_cdhash(src)
+            if report_cdhash and cdh.hex() != report_cdhash:
+                raise SystemExit(
+                    f"ERROR: CDHash mismatch for {src_rel}: computed {cdh.hex()} != report {report_cdhash}"
+                )
+            wifi_cdhashes.append(cdh)
+            print(f"[*] Staging Wi-Fi userland {dst_rel}: {len(raw_bytes)} B, cdhash={cdh.hex()}")
+        else:
+            print(f"[*] Staging Wi-Fi userland {dst_rel}: {len(raw_bytes)} B")
+        wifi_payloads.append((dst_rel, mode, raw_bytes))
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes}")
+
+    wifi_dst_names = {dst_rel for _, dst_rel, _, _ in WIFI_USERLAND_FILES}
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if name in wifi_dst_names:
+            continue
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+
+    for dst_rel, mode, raw_bytes in wifi_payloads:
+        entries.append((dst_rel, mode, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    merged_addon = work_dir / "kernel.macho.wifi.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(f"[*] Merged Wi-Fi userland into NGPUADD2 OK: {merged_addon} ({len(entries)} entries, {len(merged)} B)")
+
+    merged_tc = append_trustcache_module(tc_path, wifi_cdhashes, work_dir, tag="wifi")
     return merged_addon, merged_tc
 
 
@@ -477,6 +580,8 @@ def main() -> None:
                     help="Warn instead of failing if gen80200_zap.mbn is absent in --gpu-fw-dir")
     ap.add_argument("--bt-userland-dir", type=Path, default=None,
                     help="Directory containing QcaBluetooth userland (bin/bluetoothd, bin/BlueTool, lib/QcaBTType0.dylib)")
+    ap.add_argument("--wifi-userland-dir", type=Path, default=None,
+                    help="Directory containing Ath12kWifi supplicant userland (bin/unixnu-wpa_supplicant, etc/wifi/wpa_supplicant.conf, Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist)")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
@@ -521,6 +626,13 @@ def main() -> None:
             gpuaddon_in,
             trustcache_in,
             args.bt_userland_dir.resolve(),
+            work_dir,
+        )
+    if args.wifi_userland_dir is not None:
+        gpuaddon_in, trustcache_in = inject_wifi_userland(
+            gpuaddon_in,
+            trustcache_in,
+            args.wifi_userland_dir.resolve(),
             work_dir,
         )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])

@@ -153,6 +153,9 @@ jobs:
           BALDUR_ATH12K_DIR: ${{ github.workspace }}/.work/Ath12kWifi
         run: python3 tools/ci_kernel.py ${{ inputs.stage }}
 
+      - name: Build signed macOS 27.3 unixnu-wpa_supplicant (4K arm64e)
+        run: python3 tools/ci_wifi_userland.py --component .work/Ath12kWifi --out out/wifi-userland --jobs 4
+
       - name: Record XNU cache state
         if: (success() || failure()) && steps.restore-xnu.outputs.cache-hit != 'true'
         run: |
@@ -184,7 +187,9 @@ jobs:
           ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
         run: |
           set -euo pipefail
-          mkdir -p out/upload/archives
+          mkdir -p out/upload/archives out/upload/wifi-userland
+          cp out/wifi-userland/baldur-wifi-userland.tar.gz out/upload/wifi-userland/
+          cp out/wifi-userland/report.json out/upload/wifi-userland/
           shopt -s nullglob
           archives=(.work/UniXNU/out/baldur/*/baldur_macos/tree/build/baldur-*/libBaldur*.a)
           if [ "${#archives[@]}" -eq 0 ]; then

@@ -268,6 +268,7 @@ uint32_t gNetStartCalled = 0;
 
 ifnet_t gIf = nullptr;
 volatile uint32_t gRadioReady = 0;
+uint64_t gRadioReadyMs = 0;
 volatile bool gAnnounceDriver = false;
 bool gPower = true;
 bool gLinkSuppressed = false;
@@ -1017,16 +1018,19 @@ int apple80211(bool set, apple80211req &rq)
             if (copyIn(rq, in, sizeof(in))) return EFAULT;
             const bool next = in[2] != 0u;
             static bool gSawPowerOn = false;
-            static bool gBootGuardUsed = false;
             const uint64_t nowMs = continuousMs();
+            const uint64_t readyMs = __atomic_load_n(&gRadioReadyMs, __ATOMIC_ACQUIRE);
             if (next) gSawPowerOn = true;
-            if (!next && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ull) {
-                gBootGuardUsed = true;
+            if (!next && !gSawPowerOn && readyMs != 0ull && nowMs < readyMs + 20000ull) {
                 __atomic_store_n(&gPower, true, __ATOMIC_SEQ_CST);
-                printf("[BALDUR-WIFI] power set 0 ignored during boot guard (%llu ms) -> ON\n",
-                       (unsigned long long)nowMs);
-                nw_wifi_power(1);
-                baldur_wifi_runtime_wake();
+                nw_wifi_status raw = {};
+                nw_wifi_status_get(&raw);
+                printf("[BALDUR-WIFI] power set 0 ignored during post-ready guard (+%llu ms, state=%u) -> ON\n",
+                       (unsigned long long)(nowMs - readyMs), raw.state);
+                if (raw.state == NW_STA_OFF) {
+                    nw_wifi_power(1);
+                    baldur_wifi_runtime_wake();
+                }
                 postEvent(kEvPowerChanged, nullptr, 0);
                 postDriverAvailable();
                 return 0;
@@ -1039,7 +1043,7 @@ int apple80211(bool set, apple80211req &rq)
                 return 0;
             }
             __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST);
-            printf("[BALDUR-WIFI] power set %u\n", in[2]);
+            printf("[BALDUR-WIFI] power set %u (prev_state=%u)\n", in[2], raw.state);
             if (!gPower) disconnectUser();
             nw_wifi_power(gPower ? 1 : 0);
             baldur_wifi_runtime_wake();
@@ -1595,17 +1599,18 @@ namespace {
 
 IOReturn openWifiUserClient(void *self, task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
-    /* Exact wuji ShengEthernet.cpp:529-536: airportd opens its connection once at launch;
-     * hold its first open up to 15 s while Ath12kWifi completes firmware boot so airportd
+    /* Wait up to 45 s per caller while Ath12kWifi completes firmware boot so airportd
      * binds to a ready radio instead of giving up permanently. */
-    static unsigned gUcWaitedMs = 0;
+    unsigned waitedMs = 0u;
     while (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) &&
            baldur_wifi_settle_state() >= 0 &&
-           __atomic_load_n(&gUcWaitedMs, __ATOMIC_RELAXED) < 15000u) {
-        __atomic_fetch_add(&gUcWaitedMs, 50u, __ATOMIC_RELAXED);
+           waitedMs < 45000u) {
+        waitedMs += 50u;
         IOSleep(50);
     }
     if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        printf("[BALDUR-WIFI] openWifiUserClient timed out after %u ms (settle=%d)\n",
+               waitedMs, baldur_wifi_settle_state());
         return kIOReturnNotReady;
     }
     IOService *svc = reinterpret_cast<IOService *>(self);
@@ -2068,6 +2073,7 @@ void baldur_wifi_net_radio_ready(const uint8_t mac[6])
     }
     nw_wifi_set_events(&gNwEvents);
     __atomic_store_n(&gPower, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gRadioReadyMs, continuousMs(), __ATOMIC_RELEASE);
     __atomic_store_n(&gRadioReady, 1u, __ATOMIC_RELEASE);
     if (ctrl) {
         ctrl->linkUp = 0u;

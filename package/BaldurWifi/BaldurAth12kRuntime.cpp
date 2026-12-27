@@ -543,6 +543,7 @@ errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information)
     IOLockLock(gControlLock);
     gControlClient = owner;
     IOLockUnlock(gControlLock);
+    printf("[BALDUR-WIFI] supplicant control attached (unit=%u)\n", owner->unit);
     *information = owner;
     return 0;
 }
@@ -551,6 +552,7 @@ errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information)
 {
     if (!information) return 0;
     auto *owner = static_cast<ControlClient *>(information);
+    printf("[BALDUR-WIFI] supplicant control detached (unit=%u)\n", owner->unit);
     nw_wifi_control_detach(owner->session);
     IOLockLock(gControlLock);
     if (gControlClient == owner) gControlClient = nullptr;
@@ -888,8 +890,9 @@ void wifiWorker(void *, wait_result_t)
             nw_wifi_status st = {};
             nw_wifi_status_get(&st);
             const int bss = nw_wifi_bss_count();
-            printf("[BALDUR-WIFI] ath12k stage=%u sta=%u scans=%u bss=%d beacons=%u frames=%u msi=%u/%08x dma=%zu/%zuM\n",
-                   nw_wifi_stats.stage, st.state, nw_wifi_stats.scans, bss,
+            const unsigned ctlUp = (gControlClient != nullptr) ? 1u : 0u;
+            printf("[BALDUR-WIFI] ath12k stage=%u sta=%u ctl=%u scans=%u bss=%d beacons=%u frames=%u msi=%u/%08x dma=%zu/%zuM\n",
+                   nw_wifi_stats.stage, st.state, ctlUp, nw_wifi_stats.scans, bss,
                    nw_wifi_stats.beacons, nw_wifi_stats.frames,
                    gMsiCount, gMsiBits, gArena.used >> 20, gArena.bytes >> 20);
             if (bss > 0 && static_cast<uint32_t>(bss) != lastBssLogged) {
