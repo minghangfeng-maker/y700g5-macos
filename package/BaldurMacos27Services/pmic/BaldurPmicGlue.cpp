@@ -38,17 +38,17 @@ uint32_t wuji_display_transfers(void) {
 volatile uint32_t wuji_sleep_hold = 0;
 volatile uint32_t wuji_usb_stats[8] = {0};
 
-static uint32_t g_reset_guards[8] = {0};
+static uint32_t g_reset_guards[BR_GUARDS] = {0};
 
 int boot_reset_guard(unsigned who, uint32_t seconds) {
-    if (who < 8u) {
+    if (who < BR_GUARDS) {
         __atomic_store_n(&g_reset_guards[who], seconds, __ATOMIC_RELEASE);
     }
-    return 0;
+    return BR_GUARD_DONE;
 }
 uint32_t boot_reset_guard_left(unsigned who) {
-    if (who == BR_GUARD_HOST) return 3600u;
-    return (who < 8u) ? __atomic_load_n(&g_reset_guards[who], __ATOMIC_ACQUIRE) : 0u;
+    if (who == BR_GUARD_USER) return 3600u;
+    return (who < BR_GUARDS) ? __atomic_load_n(&g_reset_guards[who], __ATOMIC_ACQUIRE) : 0u;
 }
 void boot_reset_watchdog_stop(void) {}
 void wuji_autoreset_note_reboot(void) {}
@@ -100,7 +100,7 @@ void baldur_pmic_sysctls_init(void) {
     if (g_port_sysctls_reg) return;
     g_typec_oid.oid_parent = &sysctl__kern_children;
     g_typec_oid.oid_number = OID_AUTO;
-    g_typec_oid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    g_typec_oid.oid_kind = (int)(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     g_typec_oid.oid_name = "wuji_typec";
     g_typec_oid.oid_arg2 = 0;
     g_typec_oid.oid_handler = baldur_port_sysctl;
@@ -111,7 +111,7 @@ void baldur_pmic_sysctls_init(void) {
 
     g_dp_oid.oid_parent = &sysctl__kern_children;
     g_dp_oid.oid_number = OID_AUTO;
-    g_dp_oid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    g_dp_oid.oid_kind = (int)(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     g_dp_oid.oid_name = "wuji_dp";
     g_dp_oid.oid_arg2 = 1;
     g_dp_oid.oid_handler = baldur_port_sysctl;
