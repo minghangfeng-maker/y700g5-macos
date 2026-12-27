@@ -462,6 +462,83 @@ def inject_wifi_userland(
     return merged_addon, merged_tc
 
 
+def inject_absentd(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    absentd_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed bin/unixnu-absentd into NGPUADD2 and append its TrustCache module."""
+    if not absentd_dir.is_dir():
+        raise SystemExit(f"ERROR: --absentd-dir is not a directory: {absentd_dir}")
+
+    src = absentd_dir / "bin" / "unixnu-absentd"
+    if not src.is_file():
+        src = absentd_dir / "unixnu-absentd"
+    if not src.is_file():
+        raise SystemExit(f"ERROR: missing unixnu-absentd binary in {absentd_dir}")
+
+    cdh = macho_cdhash(src)
+    report_path = absentd_dir / "report.json"
+    if report_path.is_file():
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        rep_cdhash = rep.get("cdhash")
+        if isinstance(rep_cdhash, str) and rep_cdhash and cdh.hex() != rep_cdhash:
+            raise SystemExit(
+                f"ERROR: CDHash mismatch for bin/unixnu-absentd: computed {cdh.hex()} != report {rep_cdhash}"
+            )
+    raw_bytes = src.read_bytes()
+    print(f"[*] Staging absentd bin/unixnu-absentd: {len(raw_bytes)} B, cdhash={cdh.hex()}")
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes}")
+
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if name == "bin/unixnu-absentd":
+            continue
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+
+    entries.append(("bin/unixnu-absentd", 0o755, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    merged_addon = work_dir / "kernel.macho.absentd.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(f"[*] Merged absentd into NGPUADD2 OK: {merged_addon} ({len(entries)} entries, {len(merged)} B)")
+
+    merged_tc = append_trustcache_module(tc_path, [cdh], work_dir, tag="absentd")
+    return merged_addon, merged_tc
+
+
 def inject_gpu_firmware(
     gpuaddon_path: Path,
     gpu_fw_dir: Path,
@@ -582,6 +659,8 @@ def main() -> None:
                     help="Directory containing QcaBluetooth userland (bin/bluetoothd, bin/BlueTool, lib/QcaBTType0.dylib)")
     ap.add_argument("--wifi-userland-dir", type=Path, default=None,
                     help="Directory containing Ath12kWifi supplicant userland (bin/unixnu-wpa_supplicant, etc/wifi/wpa_supplicant.conf, Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist)")
+    ap.add_argument("--absentd-dir", type=Path, default=None,
+                    help="Directory containing signed bin/unixnu-absentd (+ report.json) for absent system daemons")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
@@ -633,6 +712,13 @@ def main() -> None:
             gpuaddon_in,
             trustcache_in,
             args.wifi_userland_dir.resolve(),
+            work_dir,
+        )
+    if args.absentd_dir is not None:
+        gpuaddon_in, trustcache_in = inject_absentd(
+            gpuaddon_in,
+            trustcache_in,
+            args.absentd_dir.resolve(),
             work_dir,
         )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])

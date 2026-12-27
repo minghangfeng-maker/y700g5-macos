@@ -28,6 +28,12 @@ extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void baldur_syscfg_probe(void);
 extern "C" void minimal_appleacm_probe(void);
 extern "C" void baldur_bluetooth_probe(void);
+extern "C" void baldur_backlight_probe(void);
+extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
+                                      uint32_t *outWrites, uint32_t *outErrs);
+extern "C" void wuji_battery_start(void);
+extern "C" volatile int32_t wuji_soccp_stats[16];
+extern "C" volatile int32_t native_battery_stats[16];
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_touch_start(void) __attribute__((weak_import));
@@ -222,13 +228,21 @@ void m45DiagThread(void *)
         if (baldur_wifi_diag) {
             baldur_wifi_diag(&wPhase, &wStep, &wErr, &wBss, &wState);
         }
+        int32_t blStg = 0;
+        uint32_t blLvl = 0, blWr = 0, blErr = 0;
+        baldur_backlight_diag(&blStg, &blLvl, &blWr, &blErr);
         printf("BALDUR M45-DIAG#%u: cdc=%d(%s,pc=%d,tr=%u:%x/%x) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
-               "usbhost=%s(e=%x,p=%u/%u,sc=%08x) wifi=p%u(%s,e=%d,bss=%u,st=%u) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
+               "usbhost=%s(e=%x,p=%u/%u,sc=%08x) wifi=p%u(%s,e=%d,bss=%u,st=%u) bl=s%d(l=%u,w=%u/%u) "
+               "bat=s%d/soc%d(%d%%,%dmV,%dmA,c=%d) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
                i + 1u, cReady, cErr ? cErr : "ok", cPc, cEv, cA, cB,
                tStep ? tStep : "?", tErr, tTrim,
                (unsigned long long)tPkt, (unsigned long long)tRpt,
                uStep ? uStep : "?", uErr, uPort, uPorts, uSc,
                wPhase, wStep ? wStep : "?", wErr, wBss, wState,
+               blStg, blLvl, blWr, blErr,
+               (int)native_battery_stats[0], (int)wuji_soccp_stats[0],
+               (int)native_battery_stats[1], (int)native_battery_stats[2],
+               (int)native_battery_stats[3], (int)native_battery_stats[6],
                gRot, (unsigned long long)gFrm, (unsigned long long)gXfr,
                (unsigned long long)gRej);
     }
@@ -348,6 +362,8 @@ extern "C" void native_baldur_services_start(void)
     }
 
     baldur_bluetooth_probe();
+    baldur_backlight_probe();
+    wuji_battery_start();
 
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);

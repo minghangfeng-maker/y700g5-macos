@@ -139,8 +139,10 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     svc_dir = device / "package/BaldurMacos27Services"
     acm_dir = svc_dir / "acm"
     bt_dir = svc_dir / "bt"
+    power_dir = svc_dir / "power"
+    pmic_dir = svc_dir / "pmic"
     wifi_vendor = device / "package/BaldurWifi/vendor"
-    includes = [output, svc_dir, acm_dir, bt_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, wifi_vendor, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
@@ -156,6 +158,15 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (bt_dir / "BaldurBtFirmware.c", [], True),
         (bt_dir / "BaldurBtPower.cpp", [], False),
         (bt_dir / "BaldurBluetooth.cpp", [], False),
+        (power_dir / "BaldurBacklight.cpp", [], False),
+        (pmic_dir / "QcomSmem.c", [], True),
+        (pmic_dir / "QcomSmp2p.c", [], True),
+        (pmic_dir / "QcomGlink.c", [], True),
+        (pmic_dir / "ShengBattmgr.c", [], True),
+        (pmic_dir / "BaldurPmicGlue.cpp", [], False),
+        (pmic_dir / "WujiSoccp.cpp", [], False),
+        (pmic_dir / "WujiPmicGlink.cpp", [], False),
+        (pmic_dir / "WujiBattery.cpp", [], False),
         (svc_dir / "NativeSoftGpu.cpp", [], False),
         (svc_dir / "Macos27Services.cpp", [], False),
     ]
@@ -165,6 +176,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         "NativeSoftGpu.cpp",
         "BaldurSysCfg.cpp",
         "MinimalAppleACM.cpp",
+        "BaldurBacklight.cpp",
+        "WujiBattery.cpp",
     }
     objects: list[Path] = []
     for path, extra, is_c in sources:
