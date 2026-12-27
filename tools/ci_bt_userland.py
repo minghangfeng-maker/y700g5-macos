@@ -71,7 +71,7 @@ def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
                     break
             if found is None:
                 raise SystemExit(f"usr/sbin/bluetoothd not found in mounted {dmg_path}")
-            shutil.copy2(found, dst_path)
+            shutil.copyfile(found, dst_path)
             print(f"Extracted {found} -> {dst_path} ({dst_path.stat().st_size} B)")
         finally:
             subprocess.run(["hdiutil", "detach", "-force", whole_dev], check=False)
