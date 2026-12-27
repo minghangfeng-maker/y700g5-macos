@@ -7,7 +7,7 @@
 #include <sys/errno.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
-#include "../WujiLog.h"
+#include "WujiLog.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
