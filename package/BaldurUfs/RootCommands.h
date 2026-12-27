@@ -586,6 +586,8 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
 // root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
 static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
+static uint64_t gBootAFirst = 0, gBootABlocks = 0;
+static bool gBootAOpen = false;
 
 #if defined(BALDUR_UFS_DATA_TAIL) && BALDUR_UFS_DATA_TAIL
 static BaldurDataWindow gBaldurDataWindow = { false, 0, 0 };
@@ -601,9 +603,28 @@ static bool hostStoreAuthorize (const BaldurDataWindow &window)
 
 static bool hostBaldurDataCommand (uint8_t lun, const uint8_t *cdb, unsigned length, unsigned direction, uint32_t bytes)
 {
-  return baldurDataWriteCommand (
-      gStoreOpen && baldurDataWindowMatches (gBaldurDataWindow, gStoreFirst, gStoreBlocks),
-      gStoreFirst, gStoreBlocks, lun, cdb, length, direction, bytes);
+  if (baldurDataWriteCommand (
+          gStoreOpen && baldurDataWindowMatches (gBaldurDataWindow, gStoreFirst, gStoreBlocks),
+          gStoreFirst, gStoreBlocks, lun, cdb, length, direction, bytes)) {
+    return true;
+  }
+  /* Strictly bounded LUN 4 boot_a write & cache sync for dual-boot / self-update. */
+  if (gBootAOpen && lun == 4u && cdb && length == 10u) {
+    if (cdb[0] == 0x35u && direction == 0u && bytes == 0u) {
+      return true;
+    }
+    if (cdb[0] == 0x2au && direction == 1u) {
+      const uint64_t lba = (uint64_t(cdb[2]) << 24) | (uint64_t(cdb[3]) << 16) |
+                           (uint64_t(cdb[4]) << 8) | uint64_t(cdb[5]);
+      const uint32_t blocks = (uint32_t(cdb[7]) << 8) | uint32_t(cdb[8]);
+      if (blocks > 0u && bytes == blocks * 4096u &&
+          lba >= gBootAFirst && blocks <= gBootABlocks &&
+          lba - gBootAFirst <= gBootABlocks - blocks) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 #endif
 
@@ -694,8 +715,6 @@ static IOReturn hostSyncCache (void)
 }
 
 // ---- Strictly bounded LUN 4 boot_a write & cache sync (for dual-boot & self-update) ----
-static uint64_t gBootAFirst = 0, gBootABlocks = 0;
-static bool gBootAOpen = false;
 
 static bool hostBootAOpen (uint64_t first, uint64_t blocks)
 {

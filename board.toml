@@ -131,7 +131,6 @@ kernel_args = [
   "kc-segment-release=0",
   "baldur-gop=1",
   "baldur-rotate=90",
-  "baldur-touch-rotate=90",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",
   "offline-legacy-validate=1",
