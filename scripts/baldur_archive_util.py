@@ -220,12 +220,55 @@ def coalesce_weak_for_fixup_chains(
     )
 
 
+def move_rodata_to_data_const(objects: list[Path], label: str) -> None:
+    """Move __TEXT,__cstring and __TEXT,__const into __DATA_CONST so the linked
+    native kernel __TEXT fits inside the 26C5035r __PRELINK_TEXT free hole."""
+    moved_bytes = 0
+    moved_objs = 0
+    for obj in objects:
+        data = bytearray(obj.read_bytes())
+        magic, _, _, filetype, ncmds = struct.unpack_from("<IiiII", data, 0)
+        if magic != 0xFEEDFACF or filetype != 1:
+            continue
+        changed = False
+        off = 32
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from("<II", data, off)
+            if cmd == 0x19:
+                for i in range(struct.unpack_from("<I", data, off + 64)[0]):
+                    s = off + 72 + 80 * i
+                    if (
+                        data[s + 16 : s + 32].rstrip(b"\0") == b"__TEXT"
+                        and data[s : s + 16].rstrip(b"\0") in (b"__cstring", b"__const")
+                    ):
+                        data[s + 16 : s + 32] = b"__DATA_CONST".ljust(16, b"\0")
+                        moved_bytes += struct.unpack_from("<Q", data, s + 40)[0]
+                        changed = True
+            off += size
+        if changed:
+            obj.write_bytes(bytes(data))
+            moved_objs += 1
+    if moved_objs:
+        print(f"{label}: moved {moved_bytes // 1024} KiB of __TEXT rodata to __DATA_CONST across {moved_objs} objects")
+
+
+RODATA_DATA_CONST_ARCHIVES = {
+    "wifi",
+    "macos27-services",
+    "gop-display",
+    "a840",
+    "source-storage",
+}
+
+
 def pack_archive_and_invalidate(
     tree: Path,
     archive: Path,
     objects: list[Path],
     stamp_name: str,
 ) -> None:
+    if stamp_name in RODATA_DATA_CONST_ARCHIVES:
+        move_rodata_to_data_const(objects, f"baldur-{stamp_name}")
     archive.parent.mkdir(parents=True, exist_ok=True)
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)
