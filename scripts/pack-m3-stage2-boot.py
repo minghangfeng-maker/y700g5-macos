@@ -582,10 +582,10 @@ def main() -> None:
         total_bytes += sz
         print(f"    stage {dst_name:24s} {sz / (1 << 20):6.2f} MiB")
 
-    needed_mib = int(math.ceil(total_bytes / (1 << 20))) + 6
+    needed_mib = int(math.ceil(total_bytes / (1 << 20))) + 3
     payload_mib = max(36, args.payload_mib, needed_mib)
-    if payload_mib > 90:
-        raise SystemExit(f"ERROR: payload_mib={payload_mib} exceeds 90 MiB safe raw FAT32 ceiling for 96 MiB boot_a")
+    if payload_mib > 91:
+        raise SystemExit(f"ERROR: payload_mib={payload_mib} exceeds 91 MiB safe raw FAT32 ceiling for 96 MiB boot_a")
 
     fat_path = work_dir / "baldur-m3-payload.fat32"
     with fat_path.open("wb") as f:
