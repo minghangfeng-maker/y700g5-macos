@@ -1,0 +1,27 @@
+ath12k: WCN7860: no firmware 11d country scan
+
+mac80211 opens the interface anew for every join here, which arms the firmware's 11d scan; it started with the
+join's own scan and was stopped at association. Suspected of leaving the vdev's transmit queue paused (the
+handshake's message 2 stays in TQM until the peer is deleted). Clearing the service bit switches off every 11d
+path in one place. A/B knob: WUJI_ATH12K_FLAGS=-DNW_WCN7860_11D_OFFLOAD=1 brings the scan back.
+
+diff --git a/mac.c b/mac.c
+index 884d63b..76a9923 100644
+--- a/mac.c
++++ b/mac.c
+@@ -14793,6 +14793,15 @@ static void ath12k_mac_setup(struct ath12k *ar)
+ 	ar->scan.arvif = NULL;
+ 	ar->vdev_id_11d_scan = ATH12K_11D_INVALID_VDEV_ID;
+ 
++#ifndef NW_WCN7860_11D_OFFLOAD
++#define NW_WCN7860_11D_OFFLOAD 0
++#endif
++	/* No firmware country scan beside a join: every 11d path tests this bit.
++	 * Peach refuses the country the scan finds, so nothing is lost.
++	 */
++	if (!NW_WCN7860_11D_OFFLOAD && ab->hw_rev == ATH12K_HW_WCN7860_HW20)
++		clear_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map);
++
+ 	spin_lock_init(&ar->data_lock);
+ 	spin_lock_init(&ar->dp.ppdu_list_lock);
+ 	INIT_LIST_HEAD(&ar->arvifs);

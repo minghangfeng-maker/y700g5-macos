@@ -1,0 +1,61 @@
+wuji: ath12k WCN7860 host capability (MLO TLVs, TLV 0x33) gated for Peach
+
+Ath12kWifi's prepare.sh removes the "!ag->mlo_capable" early return (WCN7850 firmware
+c7-00108 needs the MLO TLVs) and always sends TLV 0x33 nw_on_demand_mem = 1. Stock ath12k
+(ROCKNIX, SunUEFI) sends neither for Peach, pudding sends 0x33 = 0 and mlo_capable 0.
+For ATH12K_HW_WCN7860_HW20 only:
+- NW_WCN7860_MLO_TLV 0 (default): the stock early return is back; 1: WCN7850 behaviour.
+- NW_WCN7860_ON_DEMAND_MEM 2 (default): 0x33 = what the PHY capability TLV 0x17 said
+  (0 when absent, as pudding); 0: always 0; 1: always 1 (WCN7850 behaviour).
+WCN7850 is unchanged. The value sent is logged (ATH12K_DBG_QMI).
+
+--- a/qmi.c
++++ b/qmi.c
+@@ -10,6 +10,21 @@
+ 
+ /* the firmware said it takes host memory on demand */
+ static u8 nw_on_demand_ddr;
++
++/* WCN7860 (peach) host capability, one A/B knob each (build time):
++ * NW_WCN7860_MLO_TLV 0: the stock ath12k rule, no MLO TLVs (0x21-0x26) while the
++ *   group is not MLO capable (ROCKNIX, SunUEFI, pudding); 1: always send them, as
++ *   this copy does for the WCN7850.
++ * NW_WCN7860_ON_DEMAND_MEM: TLV 0x33 value. 0: offer nothing (pudding sends 0);
++ *   1: always offer it, as for the WCN7850; 2: offer it when the PHY capability
++ *   reply (TLV 0x17) said the firmware takes host memory on demand.
++ */
++#ifndef NW_WCN7860_MLO_TLV
++#define NW_WCN7860_MLO_TLV 0
++#endif
++#ifndef NW_WCN7860_ON_DEMAND_MEM
++#define NW_WCN7860_ON_DEMAND_MEM 2
++#endif
+ #include "core.h"
+ #include "debug.h"
+ #include <linux/of.h>
+@@ -2234,6 +2249,13 @@
+ 	u8 hw_link_id = 0;
+ 	int i, j, ret;
+ 
++	if (!NW_WCN7860_MLO_TLV && ab->hw_rev == ATH12K_HW_WCN7860_HW20 &&
++	    !ag->mlo_capable) {
++		ath12k_dbg(ab, ATH12K_DBG_QMI,
++			   "MLO is disabled hence skip QMI MLO cap");
++		return 0;
++	}
++
+ 	if (!ab->qmi.num_radios || ab->qmi.num_radios == U8_MAX) {
+ 		ag->mlo_capable = false;
+ 		ath12k_dbg(ab, ATH12K_DBG_QMI,
+@@ -2382,6 +2404,11 @@
+ 
+ 	req.nw_on_demand_mem_valid = 1;
+ 	req.nw_on_demand_mem = 1;
++	if (ab->hw_rev == ATH12K_HW_WCN7860_HW20)
++		req.nw_on_demand_mem = NW_WCN7860_ON_DEMAND_MEM == 2 ? nw_on_demand_ddr :
++				       NW_WCN7860_ON_DEMAND_MEM;
++	ath12k_dbg(ab, ATH12K_DBG_QMI, "host capability: host memory on demand %u\n",
++		   req.nw_on_demand_mem);
+ 
+ 	ret = ath12k_host_cap_parse_mlo(ab, &req);
+ 	if (ret < 0)

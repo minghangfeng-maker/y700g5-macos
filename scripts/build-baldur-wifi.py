@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build BALDUR (TB323FU / SM8850P) WCN7860 "Peach" PCIe0 Wi-Fi static kernel
-archive (libBaldurWifi.a).
+archive (libBaldurWifi.a) backed by the official UniXNU/Ath12kWifi stack.
 
 Links cleanly against ArmSmmu4K* already compiled in libBaldurA840.a and
 native_ufs_part_* in libBaldurSourceStorage.a, with zero IONetworkingFamily
@@ -58,6 +58,10 @@ def emit_wifi_slots(device: Path, gen_dir: Path) -> None:
     )
 
 
+def resolve_target_triple(target_mod) -> str:
+    return getattr(target_mod, "TRIPLE", "arm64e-apple-macos27.0")
+
+
 def main() -> None:
     device, tree, framework, _ = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
@@ -67,20 +71,50 @@ def main() -> None:
     src_dir = device / "package/BaldurWifi"
     vendor_dir = src_dir / "vendor"
     a840_vendor = device / "package/BaldurA840/vendor"
-    for d in (src_dir, vendor_dir, a840_vendor):
+    ath12k_dir = Path(os.environ.get("BALDUR_ATH12K_DIR") or (device / ".work/Ath12kWifi")).resolve()
+    patches_dir = device / "patches/Ath12kWifi"
+    for d in (src_dir, vendor_dir, a840_vendor, ath12k_dir, patches_dir):
         if not d.is_dir():
-            raise SystemExit(f"Missing BaldurWifi directory: {d}")
+            raise SystemExit(f"Missing BaldurWifi / Ath12kWifi directory: {d}")
 
     output = tree / "build/baldur-wifi"
     gen_dir = output / "gen"
+    ath12k_out = output / "ath12k"
     gen_dir.mkdir(parents=True, exist_ok=True)
     emit_wifi_slots(device, gen_dir)
+
+    triple = resolve_target_triple(target)
+    ath12k_cmd = [
+        sys.executable,
+        str(device / "scripts/build-ath12k-wifi.py"),
+        str(ath12k_dir),
+        str(ath12k_out),
+        "--patches",
+        str(patches_dir),
+        "--triple",
+        triple,
+    ]
+    print("+", " ".join(ath12k_cmd), flush=True)
+    res = subprocess.run(ath12k_cmd, stdout=subprocess.PIPE, stderr=None, text=True, check=True)
+    ath12k_objs = [
+        Path(line[4:].strip())
+        for line in res.stdout.splitlines()
+        if line.startswith("OBJ ")
+    ]
+    if not ath12k_objs:
+        raise SystemExit("build-ath12k-wifi.py produced zero object files")
+    print(f"Ath12kWifi compiled {len(ath12k_objs)} objects ({triple})", flush=True)
+
+    ath12k_inc = ath12k_dir / "out/wuji-src/include"
+    if not ath12k_inc.is_dir():
+        ath12k_inc = ath12k_dir / "include"
 
     includes = [
         gen_dir,
         src_dir,
         vendor_dir,
         a840_vendor,
+        ath12k_inc,
         tree / ".cache/xnu-work/osfmk",
         tree / ".cache/xnu-work/libkern",
     ]
@@ -101,29 +135,11 @@ def main() -> None:
         "-Wno-unused-function",
     ]
 
-    vendor_c = [
-        "FatVolume.c",
-        "PeachMhiFirmware.c",
-        "PeachMhiHost.c",
-        "PeachWlfw.c",
-        "PeachCe.c",
-        "PeachHtc.c",
-        "PeachHtt.c",
-        "PeachWmi.c",
-        "PeachSrng.c",
-        "PeachRx.c",
-        "PeachTx.c",
-        "PeachStation.c",
-        "PeachRsn.c",
-    ]
-
     jobs: list[tuple[dict, Path, Path, list[str], bool]] = [
-        (c_record, vendor_dir / name, output / (Path(name).stem + ".o"), c_flags, True)
-        for name in vendor_c
-    ]
-    jobs += [
+        (c_record, vendor_dir / "FatVolume.c", output / "FatVolume.o", c_flags, True),
         (c_record, src_dir / "BaldurWifiFirmware.c", output / "BaldurWifiFirmware.o", c_flags, True),
-        (c_record, src_dir / "BaldurWifiCore.c", output / "BaldurWifiCore.o", c_flags, True),
+        (c_record, src_dir / "BaldurWifiHw.c", output / "BaldurWifiHw.o", c_flags, True),
+        (cxx_record, src_dir / "BaldurAth12kRuntime.cpp", output / "BaldurAth12kRuntime.o", cxx_flags, False),
         (cxx_record, src_dir / "BaldurWifiNet.cpp", output / "BaldurWifiNet.o", cxx_flags, False),
     ]
 
@@ -134,16 +150,16 @@ def main() -> None:
     def compile_one(item: tuple[dict, Path, Path, list[str], bool]) -> tuple[Path, Path]:
         record, src, obj, extra, c_only = item
         cmd = build_compile_cmd(record, src, obj, includes, extra, c_only=c_only)
-        res = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (output / f"{src.stem}.log").write_text(res.stdout)
-        if res.returncode:
-            raise SystemExit(f"{src.name} compile failed:\n{res.stdout[-6000:]}")
+        r = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (output / f"{src.stem}.log").write_text(r.stdout)
+        if r.returncode:
+            raise SystemExit(f"{src.name} compile failed:\n{r.stdout[-6000:]}")
         target.check_object(obj.read_bytes(), src.name)
         return src, obj
 
     deferred = {"BaldurWifiNet.cpp": "__GLOBAL__sub_I_BaldurWifiNet.cpp"}
     max_workers = int(os.environ.get("JOBS", "4"))
-    objects: list[Path] = []
+    baldur_objs: list[Path] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         for src, obj in pool.map(compile_one, jobs):
             if src.name in deferred:
@@ -151,10 +167,11 @@ def main() -> None:
                 defer_constructor(obj, late, deferred[src.name])
                 target.check_object(late.read_bytes(), src.name + " deferred")
                 obj = late
-            objects.append(obj)
+            baldur_objs.append(obj)
 
-    coalesce_weak_for_fixup_chains(tree, output, objects, "baldur-wifi")
-    pack_archive_and_invalidate(tree, output / "libBaldurWifi.a", objects, "wifi")
+    all_objects = baldur_objs + ath12k_objs
+    coalesce_weak_for_fixup_chains(tree, output, all_objects, "baldur-wifi")
+    pack_archive_and_invalidate(tree, output / "libBaldurWifi.a", all_objects, "wifi")
 
 
 if __name__ == "__main__":

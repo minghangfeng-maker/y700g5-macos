@@ -1,0 +1,97 @@
+nw_mainline: tell whoever sends when the transmit queue is full, and when it has room again
+
+With wuji-en0-pull=1 the system queues en0's frames itself (package/ShengEthernet.cpp, outputStart). nw_wifi_tx_room() reports room
+before dequeuing, and nw_wifi_set_tx_room() registers the half-empty wakeup callback without changing include/nw_abi.h.
+
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -60,6 +60,8 @@
+ };
+ static struct tx_slot *tx_ring;
+ static unsigned tx_head, tx_tail, tx_count, tx_bytes, epoch;
++static bool tx_waits;                      /* nw_wifi_tx_room() said 0 */
++static void (*tx_room_cb)(void);           /* optional, registered separately so nw_abi.h stays unchanged */
+ static unsigned links;                     /* times en0 has been joined, also by a roam */
+ static unsigned assocs;                    /* and times an access point has said yes, which comes before that */
+ static bool stopping;
+@@ -356,7 +358,7 @@
+   sta_interactive_until_ms = 0;
+   sta_high_throughput_until_ms = 0;
+   sta_bulk_throughput_until_ms = 0;
+-  tx_head = tx_tail = tx_count = tx_bytes = 0;
++  tx_head = tx_tail = tx_count = tx_bytes = 0; tx_waits = false; tx_room_cb = NULL;
+   nw_awdl_rx_hook_unbind(NULL);
+   nw_awdl_bridge_init();
+   INIT_WORK(&transmit_work, transmit_run);
+@@ -490,8 +492,14 @@
+ }
+ static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
+   lx_shared_spin_lock(&boundary_lock);
+-  if (stopping || status.state != NW_STA_UP || !tx_ring ||
+-      tx_count >= NW_TX_RING_SLOTS || tx_bytes + slot->length > NW_TX_MAX_BYTES) {
++  if (stopping || status.state != NW_STA_UP || !tx_ring) {
++    lx_shared_spin_unlock(&boundary_lock);
++    if (wake_needed) *wake_needed = 0;
++    return -ENOBUFS;
++  }
++  if (tx_count >= NW_TX_RING_SLOTS || tx_bytes >= NW_TX_MAX_BYTES ||
++      slot->length > NW_TX_MAX_BYTES - tx_bytes) {
++    if (tx_room_cb) tx_waits = true;
+     lx_shared_spin_unlock(&boundary_lock);
+     if (wake_needed) *wake_needed = 0;
+     return -ENOBUFS;
+@@ -533,6 +541,23 @@
+ int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) {
+   return nw_wifi_tx_packet_ex(context, length, reader, release, 0u, NULL);
+ }
++void nw_wifi_set_tx_room(void (*cb)(void)) {
++  lx_shared_spin_lock(&boundary_lock); tx_room_cb = cb; lx_shared_spin_unlock(&boundary_lock);
++}
++unsigned nw_wifi_tx_room(void) {
++  unsigned room = NW_TX_RING_SLOTS;
++  lx_shared_spin_lock(&boundary_lock);
++  if (!stopping && status.state == NW_STA_UP && tx_ring) {
++    if (tx_count >= NW_TX_RING_SLOTS || tx_bytes >= NW_TX_MAX_BYTES) room = 0;
++    else {
++      const unsigned slots = NW_TX_RING_SLOTS - tx_count, by_bytes = (NW_TX_MAX_BYTES - tx_bytes) / 2000u;
++      room = slots < by_bytes ? slots : by_bytes;
++    }
++    if (!room) tx_waits = true;
++  } else tx_waits = false;
++  lx_shared_spin_unlock(&boundary_lock);
++  return room;
++}
+ static void apply_tx_csum(struct sk_buff *packet, u32 csum_flags) {
+   if (!csum_flags || packet->len < ETH_HLEN) return;
+   const u8 *d = packet->data;
+@@ -593,7 +618,7 @@
+   u64 started = lx_now_ns();
+   for (unsigned budget = 0; budget < 512; budget++) {
+     struct tx_slot item = { 0 };
+-    bool have = false, allowed = false;
++    bool have = false, allowed = false; void (*room_cb)(void) = NULL;
+     lx_shared_spin_lock(&boundary_lock);
+     if (tx_count && tx_ring) {
+       item = tx_ring[tx_head];
+@@ -602,9 +627,11 @@
+       tx_bytes -= item.length;
+       have = true;
+       allowed = !stopping && status.state == NW_STA_UP && item.epoch == epoch;
++      if (tx_waits && tx_count <= NW_TX_RING_SLOTS / 2 && tx_bytes <= NW_TX_MAX_BYTES / 2) { tx_waits = false; room_cb = tx_room_cb; }
+     }
+     lx_shared_spin_unlock(&boundary_lock);
+     if (!have) return;
++    if (room_cb) room_cb();
+     struct net_device *dev = nw_cfg80211_primary();
+     if (allowed && dev && netif_running(dev)) {
+       unsigned reserve = dev->needed_headroom + 64;
+@@ -744,7 +771,7 @@
+   if (nw_mainline_tx_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
+ }
+ void nw_mainline_shutdown(void) {
+-  lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
++  lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; tx_waits = false; tx_room_cb = NULL; join_waiting = false; active_scan_unscoped = false;
+   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
+   clear_connection(NW_STA_OFF); epoch++;
+   sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;

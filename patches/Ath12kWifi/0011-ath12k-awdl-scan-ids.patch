@@ -1,0 +1,124 @@
+ath12k: a scan id for each AWDL stay, and events only for the scan they are about
+
+Every scan had the id 0xa000. A remain-on-channel request of the AWDL bridge now carries the one nw_awdl_roc_submit() gives it as the last
+thing before the request is sent, 0xa001..0xafff, or is not sent when that says no; it is stopped by that id, and nw_awdl_roc_event() hears
+every event with such an id, and of which interface it is.
+
+From the first such request on, an event moves the running scan only if it is of that scan's interface, and of its number if it has one: a
+late word on a stay that was given up neither finishes the next stay nor a scan of en0. This is looked at under data_lock, where the state
+changes. A firmware that leaves the number out is told by the interface alone, as before, and the bridge hears of it.
+
+Without such a request, so in every start without awdl=1, all commands and all steps are the ones from before. The two new fields fill a
+hole of struct ath12k: no other function changes.
+
+diff --git a/core.h b/core.h
+--- a/core.h
++++ b/core.h
+@@ -627,6 +627,8 @@ struct ath12k {
+ 		struct delayed_work timeout;
+ 		enum ath12k_scan_state state;
+ 		bool is_roc;
++		bool awdl;	/* a stay of the AWDL bridge has gone out since the start */
++		u16 id;		/* scan_id of the last request */
+ 		int roc_freq;
+ 		bool roc_notify;
+ 		struct wiphy_work vdev_clean_wk;
+diff --git a/mac.c b/mac.c
+--- a/mac.c
++++ b/mac.c
+@@ -5207,7 +5207,7 @@ static int ath12k_scan_stop(struct ath12k *ar)
+ {
+ 	struct ath12k_wmi_scan_cancel_arg arg = {
+ 		.req_type = WLAN_SCAN_CANCEL_SINGLE,
+-		.scan_id = ATH12K_SCAN_ID,
++		.scan_id = ar->scan.id,
+ 	};
+ 	int ret;
+ 
+@@ -5645,6 +5645,7 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
+ 		reinit_completion(&ar->scan.completed);
+ 		ar->scan.state = ATH12K_SCAN_STARTING;
+ 		ar->scan.is_roc = false;
++		ar->scan.id = ATH12K_SCAN_ID;
+ 		ar->scan.arvif = arvif;
+ 		ret = 0;
+ 		break;
+@@ -13751,6 +13752,7 @@ int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,
+ 		reinit_completion(&ar->scan.on_channel);
+ 		ar->scan.state = ATH12K_SCAN_STARTING;
+ 		ar->scan.is_roc = true;
++		ar->scan.id = ATH12K_SCAN_ID;
+ 		ar->scan.arvif = arvif;
+ 		ar->scan.roc_freq = chan->center_freq;
+ 		ar->scan.roc_notify = true;
+@@ -13815,8 +13817,19 @@ int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,
+ 		}
+ 	}
+ 	arg->burst_duration = duration;
++	if (awdl_roc) {
++		/* The last look before the request goes out, and an id of its own for every stay: 0 when
++		 * awdl0 has been told to stop, or no stay may go out now.
++		 */
++		extern u32 nw_awdl_roc_submit(u32 vdev_id, u32 dwell_ms);
++		arg->scan_id = nw_awdl_roc_submit(arg->vdev_id, fw_dwell);
++		spin_lock_bh(&ar->data_lock);
++		ar->scan.id = arg->scan_id;
++		ar->scan.awdl = true;
++		spin_unlock_bh(&ar->data_lock);
++	}
+ 
+-	ret = ath12k_start_scan(ar, arg);
++	ret = arg->scan_id ? ath12k_start_scan(ar, arg) : -ENETDOWN;
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to start roc scan: %d\n", ret);
+ 
+diff --git a/wmi.c b/wmi.c
+--- a/wmi.c
++++ b/wmi.c
+@@ -7448,6 +7448,9 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
+ {
+ 	struct ath12k *ar;
+ 	struct wmi_scan_event scan_ev = {};
++	extern void nw_awdl_roc_event(u32 type, u32 scan_id, u32 vdev_id);
++	bool numbered;
++	u32 scan_id;
+ 
+ 	if (ath12k_pull_scan_ev(ab, skb, &scan_ev) != 0) {
+ 		ath12k_warn(ab, "failed to extract scan event");
+@@ -7482,6 +7485,13 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
+ 				  le32_to_cpu(scan_ev.channel_freq));
+ 	}
+ 
++	/* every AWDL stay has a scan_id of its own (ath12k_mac_op_remain_on_channel()) */
++	scan_id = le32_to_cpu(scan_ev.scan_id);
++	numbered = scan_id > ATH12K_SCAN_ID && scan_id <= ATH12K_SCAN_ID + 0xfff;
++	if (numbered)
++		nw_awdl_roc_event(le32_to_cpu(scan_ev.event_type), scan_id,
++				  le32_to_cpu(scan_ev.vdev_id));
++
+ 	if (!ar) {
+ 		ath12k_warn(ab, "Received scan event for unknown vdev");
+ 		rcu_read_unlock();
+@@ -7490,6 +7500,22 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
+ 
+ 	spin_lock_bh(&ar->data_lock);
+ 
++	/* Once there have been AWDL stays, an event may be a late one, of a stay given up. It moves only the
++	 * scan it is about: the one of its interface, and of its number if it has one. Without a number
++	 * (a firmware that does not return them) the bridge is told so.
++	 */
++	if (ar->scan.awdl) {
++		if (!ar->scan.arvif || ar->scan.arvif->vdev_id != le32_to_cpu(scan_ev.vdev_id) ||
++		    (numbered && scan_id != ar->scan.id)) {
++			spin_unlock_bh(&ar->data_lock);
++			rcu_read_unlock();
++			return;
++		}
++		if (!numbered && ar->scan.is_roc)
++			nw_awdl_roc_event(le32_to_cpu(scan_ev.event_type), 0,
++					  le32_to_cpu(scan_ev.vdev_id));
++	}
++
+ 	ath12k_dbg(ab, ATH12K_DBG_WMI,
+ 		   "scan event %s type %d reason %d freq %d req_id %d scan_id %d vdev_id %d state %s (%d)\n",
+ 		   ath12k_wmi_event_scan_type_str(le32_to_cpu(scan_ev.event_type),

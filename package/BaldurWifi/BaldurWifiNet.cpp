@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * BALDUR (TB323FU / SM8850P) macOS 27.3 (26C5035r) native Wi-Fi en0 interface:
+ * BALDUR (TB323FU / SM8850P) macOS 27.3 (26C5035r) native Wi-Fi en0 interface
+ * backed by the official UniXNU/Ath12kWifi stack (include/nw_abi.h):
  *   - Runtime-adopted IOEthernetController + IOEthernetInterface (zero
  *     IONetworkingFamily link symbols, zero IO80211Family metaclass collision)
  *   - IFNET_SUBFAMILY_WIFI (3), IOClassNameOverride = IO80211Controller /
@@ -8,11 +9,11 @@
  *   - BaldurWifiUserClient (CoreWiFi / airportd selectors 0/1/5/6/7)
  *   - macOS 27.3 Apple80211 protocol handler (2280-byte scan results with 0x8d0
  *     continuous-time timestamp, 0x2720-byte CHANNELS_INFO, 23-byte card
- *     capabilities with named-scan + scan-done bits, 592/656-byte ASSOCIATE,
- *     DRIVER_AVAILABLE 0xf8-byte + POWER_CHANGED 24-byte + LINK_CHANGED 32-byte
- *     BSD kernel events)
- *   - PeachNet.h TX/RX/control backend bridging BaldurWifiCore's WCN7860 worker
- *   - xnu-12377 IOKit MMIO & DMA allocation helpers for BaldurWifiCore.c
+ *     capabilities with WPA2 + MFP + WPA3-SAE + named-scan + scan-done bits,
+ *     592/656-byte ASSOCIATE with WPA2 PBKDF2-SHA1 & WPA3-SAE auto-detection,
+ *     540-byte macOS 27.3 ASSOC_DONE event, DRIVER_AVAILABLE 0xf8-byte +
+ *     POWER_CHANGED 24-byte + LINK_CHANGED 32-byte BSD kernel events)
+ *   - xnu-12377 IOKit MMIO & DMA allocation helpers for BaldurWifiHw.c
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -46,19 +47,15 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/errno.h>
-#include <sys/kern_control.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/sockio.h>
 
 #include "BaldurWifi.h"
+#include "BaldurWifiPbkdf2.h"
 #include "BaldurWifiSlots.h"
-
-extern "C" {
-#include "vendor/PeachControl.h"
-#include "vendor/PeachNet.h"
-}
+#include "nw_abi.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_wifi_net_uc_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurWifiNet.cpp");
@@ -113,7 +110,7 @@ constexpr uint32_t kIONetworkLinkValid        = 0x00000001u;
 constexpr uint32_t kIONetworkLinkActive       = 0x00000002u;
 constexpr uint32_t kIOReturnOutputSuccess     = 0x00000000u;
 constexpr uint32_t kIOMediumIEEE80211Auto     = 0x00000080u; /* IFM_IEEE80211 | IFM_AUTO */
-constexpr uint64_t kLinkBaud                  = 300000000ULL;
+constexpr uint64_t kLinkBaud                  = 866000000ULL;
 
 /* macOS 27.3 Apple80211 wire structures. */
 struct AppleRequest {
@@ -193,11 +190,17 @@ struct AppleDriverAvail {
     uint32_t version, flags, available, unused0, reason, subreason;
     uint8_t unused1[0xf8 - 24];
 };
+struct AppleAssocEvent27 {
+    uint8_t attempts[10][52];
+    uint32_t reserved[2], reason, result, has_result;
+};
 static_assert(sizeof(AppleJoinLegacy) == 0x88 && offsetof(AppleJoinLegacy, key) == 0x48, "JoinLegacy");
 static_assert(sizeof(AppleJoin27) == 0x8c && offsetof(AppleJoin27, key) == 0x4c, "Join27");
 static_assert(sizeof(AppleLinkEvent) == 32, "AppleLinkEvent");
 static_assert(sizeof(ApplePower) == 24, "ApplePower");
 static_assert(sizeof(AppleDriverAvail) == 0xf8, "AppleDriverAvail");
+static_assert(sizeof(AppleAssocEvent27) == 540 && offsetof(AppleAssocEvent27, result) == 0x214 &&
+              offsetof(AppleAssocEvent27, has_result) == 0x218, "AppleAssocEvent27");
 
 enum : uint32_t {
     kEvPowerChanged    = 1,
@@ -208,10 +211,25 @@ enum : uint32_t {
     kEvScanDone        = 10,
     kEvDriverAvailable = 55,
 };
+enum : int {
+    kAssocPending = 0,
+    kAssocOk      = 1,
+    kAssocFailed  = 2,
+    kAssocTimeout = 9,
+    kAssocBadKey  = 21,
+};
 
-constexpr uint16_t kDefaultChannelFreqs[] = {
+constexpr uint16_t kBaseChannelFreqs[] = {
+    /* 2.4 GHz 1..13 */
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-    5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825,
+    /* 5 GHz UNII-1 (36..48) */
+    5180, 5200, 5220, 5240,
+    /* 5 GHz UNII-2A DFS (52..64) */
+    5260, 5280, 5300, 5320,
+    /* 5 GHz UNII-2C DFS (100..144) */
+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+    /* 5 GHz UNII-3 (149..165) */
+    5745, 5765, 5785, 5805, 5825,
 };
 
 /* ---- Runtime-adopted IOEthernetController / IOEthernetInterface ---- */
@@ -254,31 +272,25 @@ uint64_t gAdoptedIfaceVtable[BALDUR_WIFI_IFACE_SLOT_COUNT];
 BaldurWifiNetObj *volatile gCtrl = nullptr;
 uint32_t gNetStartCalled = 0;
 
-/* ---- PeachNet & Apple80211 shared state ---- */
+/* ---- Ath12kWifi + Apple80211 shared state ---- */
 
-constexpr unsigned kTxQueue = 64u;
 LCK_GRP_DECLARE(gNetGroup, "baldur-wifi-net");
-LCK_MTX_DECLARE(gNetLock, &gNetGroup);
 LCK_MTX_DECLARE(gAppleLock, &gNetGroup);
 
-kern_ctl_ref gNetControl = nullptr;
-PeachControlStatusData gNetSnapshot = {};
-PeachNetInfo gNetInfo = {};
-PeachWmiBss gNetBss[PEACH_WMI_BSS_ENTRIES] = {};
-PeachWmiScanChannel gNetChannels[PEACH_WMI_SCAN_CHANNELS] = {};
-unsigned gNetChannelCount = 0;
-unsigned gNetJoinPending = 0, gNetScanPending = 0, gNetLeavePending = 0;
-PeachNetRequest gNetRequest = {};
-mbuf_t gTxRing[kTxQueue] = {};
-mbuf_t gTxPending = nullptr;
-unsigned gTxHead = 0, gTxCount = 0, gNetOnline = 0;
-unsigned char gTxFrame[1518];
-
-unsigned gResultNext = 0, gResultGen = 0;
+volatile uint32_t gRadioReady = 0;
 unsigned gSoftPower = 1;
+bool gLinkSuppressed = false;
+bool gKeyed = false;
+bool gAssocModern = false;
+bool gJoinPending = false;
+int gAssocResult = kAssocPending;
+unsigned gResultNext = 0;
+unsigned gResultGen = 0;
 int gDriverAvailPosted = -1;
 AppleLinkEvent gLastLinkEvent = {};
 unsigned gIocLogCount = 0;
+uint32_t gRxFrames = 0;
+uint32_t gTxFrames = 0;
 
 template <typename Fn>
 Fn familySlot(unsigned slot)
@@ -406,6 +418,189 @@ void applyLink(BaldurWifiNetObj *obj, bool up, int rssi)
     }
 }
 
+void postLinkState(bool up, int rssi, bool involuntary, uint32_t reason)
+{
+    BaldurWifiNetObj *ctrl = gCtrl;
+    if (ctrl) {
+        ctrl->linkUp = up ? 1u : 0u;
+        if (ctrl->enabled) applyLink(ctrl, up, rssi);
+    }
+    AppleLinkEvent ev = {};
+    ev.down = up ? 0u : 1u;
+    ev.rssi = up ? rssi : 0;
+    ev.noise = static_cast<uint16_t>(-95);
+    ev.snr = (up && rssi > -95) ? static_cast<uint16_t>(rssi + 95) : 0u;
+    ev.involuntary = (!up && involuntary) ? 1u : 0u;
+    ev.reason = (!up && involuntary) ? reason : 0u;
+    lck_mtx_lock(&gAppleLock);
+    gLastLinkEvent = ev;
+    lck_mtx_unlock(&gAppleLock);
+
+    post80211Event(kEvSsidChanged, nullptr, 0);
+    post80211Event(kEvBssidChanged, nullptr, 0);
+    post80211Event(kEvLinkChanged, &ev, sizeof(ev));
+}
+
+void postAssocResult(void)
+{
+    lck_mtx_lock(&gAppleLock);
+    const bool modern = gAssocModern;
+    const int res = gAssocResult;
+    lck_mtx_unlock(&gAppleLock);
+    if (modern) {
+        AppleAssocEvent27 ev = {};
+        ev.result = static_cast<uint32_t>(res);
+        ev.has_result = 1u;
+        if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+            nw_wifi_status st = {};
+            nw_wifi_status_get(&st);
+            memcpy(ev.attempts[0], st.bssid, 6);
+        }
+        post80211Event(kEvAssocDone, &ev, sizeof(ev));
+    } else {
+        post80211Event(kEvAssocDone, nullptr, 0);
+    }
+}
+
+void visibleStatus(nw_wifi_status &st)
+{
+    memset(&st, 0, sizeof(st));
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return;
+    nw_wifi_status_get(&st);
+    lck_mtx_lock(&gAppleLock);
+    const bool hide = (!gSoftPower || gLinkSuppressed);
+    lck_mtx_unlock(&gAppleLock);
+    if (hide) {
+        st.state = NW_STA_IDLE;
+        st.ssid_len = 0;
+        memset(st.ssid, 0, sizeof(st.ssid));
+        memset(st.bssid, 0, sizeof(st.bssid));
+        st.freq_mhz = 0;
+        st.signal_dbm = 0;
+    }
+}
+
+/* ---- Ath12kWifi event callbacks (invoked on BaldurAth12kRuntime worker thread) ---- */
+
+void nwOnScanDone(void)
+{
+    lck_mtx_lock(&gAppleLock);
+    gResultNext = 0;
+    gResultGen++;
+    lck_mtx_unlock(&gAppleLock);
+    post80211Event(kEvScanDone, nullptr, 0);
+}
+
+void nwOnConnectDone(int result)
+{
+    lck_mtx_lock(&gAppleLock);
+    const bool ignore = (!gSoftPower || gLinkSuppressed);
+    lck_mtx_unlock(&gAppleLock);
+    if (ignore) return;
+
+    nw_wifi_status st = {};
+    nw_wifi_status_get(&st);
+    if (result == NW_RES_OK && st.state != NW_STA_UP) return;
+
+    const int mapped = (result == NW_RES_OK)      ? kAssocOk :
+                       (result == NW_RES_BAD_KEY) ? kAssocBadKey :
+                       (result == NW_RES_TIMEOUT) ? kAssocTimeout : kAssocFailed;
+    lck_mtx_lock(&gAppleLock);
+    gAssocResult = mapped;
+    const bool pending = gJoinPending;
+    gJoinPending = false;
+    lck_mtx_unlock(&gAppleLock);
+
+    printf("[BALDUR-WIFI] join finished: nw_res=%d -> a80211=%d freq=%u rssi=%d\n",
+           result, mapped, st.freq_mhz, static_cast<int>(st.signal_dbm));
+    postLinkState(result == NW_RES_OK, st.signal_dbm, false, 0);
+    if (pending) postAssocResult();
+}
+
+void nwOnLinkLost(int reason)
+{
+    printf("[BALDUR-WIFI] link lost: reason=%d\n", reason);
+    lck_mtx_lock(&gAppleLock);
+    gAssocResult = kAssocFailed;
+    gJoinPending = false;
+    lck_mtx_unlock(&gAppleLock);
+    postLinkState(false, 0, true, static_cast<uint32_t>(reason > 0 ? reason : 4));
+}
+
+void nwOnLinkUpdate(const nw_wifi_status *st)
+{
+    if (!st || st->state != NW_STA_UP || st->signal_dbm >= 0) return;
+    lck_mtx_lock(&gAppleLock);
+    const bool ok = (gSoftPower != 0u && !gLinkSuppressed);
+    lck_mtx_unlock(&gAppleLock);
+    if (!ok) return;
+    AppleLinkEvent ev = {};
+    ev.rssi = st->signal_dbm;
+    ev.noise = static_cast<uint16_t>(-95);
+    ev.snr = (st->signal_dbm > -95) ? static_cast<uint16_t>(st->signal_dbm + 95) : 0u;
+    lck_mtx_lock(&gAppleLock);
+    gLastLinkEvent = ev;
+    lck_mtx_unlock(&gAppleLock);
+    post80211Event(kEvLinkChanged, &ev, sizeof(ev));
+}
+
+void nwOnRxPacket(void *context, size_t length, nw_packet_reader reader)
+{
+    BaldurWifiNetObj *ctrl = gCtrl;
+    if (!ctrl || !ctrl->iface || !gLiveFamilyVtable || !gLiveIfaceVtable ||
+        length < 14u || length > 2048u) {
+        return;
+    }
+    typedef mbuf_t (*AllocPktFn)(void *, uint32_t);
+    mbuf_t m = familySlot<AllocPktFn>(kSlotAllocatePacket)(ctrl, static_cast<uint32_t>(length));
+    if (!m) return;
+
+    size_t done = 0;
+    for (mbuf_t n = m; n && done < length; n = mbuf_next(n)) {
+        const size_t cap = mbuf_maxlen(n) - mbuf_leadingspace(n);
+        const size_t take = (length - done < cap) ? (length - done) : cap;
+        if (reader(context, done, mbuf_data(n), take) != 0) {
+            mbuf_freem(m);
+            return;
+        }
+        mbuf_setlen(n, take);
+        done += take;
+    }
+    if (done != length) {
+        mbuf_freem(m);
+        return;
+    }
+    mbuf_pkthdr_setlen(m, length);
+    __atomic_fetch_add(&gRxFrames, 1u, __ATOMIC_RELAXED);
+    typedef uint32_t (*InputPktFn)(void *, mbuf_t, uint32_t, IOOptionBits, void *);
+    (void)ifaceSlot<InputPktFn>(kIfaceSlotInputPacket)(
+        ctrl->iface, m, static_cast<uint32_t>(length), 0, nullptr);
+}
+
+int flatPacketReader(void *context, size_t offset, void *destination, size_t length)
+{
+    memcpy(destination, static_cast<const uint8_t *>(context) + offset, length);
+    return 0;
+}
+
+void nwOnRxFlat(const uint8_t *eth, size_t length)
+{
+    nwOnRxPacket(const_cast<uint8_t *>(eth), length, flatPacketReader);
+}
+
+void nwOnRxFlush(void) {}
+
+const struct nw_wifi_events gNwEvents = {
+    nwOnScanDone,
+    nwOnConnectDone,
+    nwOnLinkLost,
+    nwOnRxFlat,
+    nwOnRxFlush,
+    nwOnRxPacket,
+    nwOnLinkUpdate,
+    nullptr,
+};
+
 /* ---- Unified CopyIn / CopyOut for BSD ioctl + IOUserClient ---- */
 
 struct IoOps {
@@ -494,27 +689,63 @@ int giveVal(AppleRequest *r, const IoOps &io, uint32_t v)
     return io.out(io.ctx, w, r->data, static_cast<uint32_t>(n));
 }
 
-AppleChannel makeChannel(unsigned frequency, unsigned flags)
+bool isRadarMhz(uint32_t mhz)
+{
+    return (mhz >= 5260u && mhz <= 5320u) || (mhz >= 5500u && mhz <= 5720u);
+}
+
+AppleChannel makeChannel(uint32_t frequency)
 {
     const uint32_t ch = (frequency == 2484u) ? 14u :
                         (frequency < 2500u)  ? (frequency - 2407u) / 5u :
                                                (frequency - 5000u) / 5u;
-    /* PeachWmi regulatory flags: bit1(0x2)=No-IR, bit2(0x4)=Radar/DFS, bit3(0x8)=Indoor. */
-    const uint32_t cf = 2u | (frequency < 2500u ? 8u : 16u) | (!(flags & 6u) ? 0x80u : 0u);
+    const uint32_t cf = 2u | (frequency < 2500u ? 8u : 16u) | (isRadarMhz(frequency) ? 0x100u : 0x80u);
     return {1u, ch, cf};
 }
 
-AppleChannel bssChannel(unsigned frequency)
+unsigned collectChannels(uint32_t mhz[400])
 {
-    PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
-    unsigned n = peach_net_channels(channels, PEACH_WMI_SCAN_CHANNELS);
-    for (unsigned i = 0; i < n; i++) {
-        if (channels[i].frequency == frequency) return makeChannel(frequency, channels[i].flags);
+    unsigned n = 0;
+    for (uint16_t f : kBaseChannelFreqs) mhz[n++] = f;
+    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        const int bssCount = nw_wifi_bss_count();
+        for (int i = 0; i < bssCount && n < 400u; ++i) {
+            nw_bss_info b = {};
+            if (nw_wifi_bss_get(i, &b) != 0 || b.freq_mhz < 2400u || b.freq_mhz > 5900u) continue;
+            bool seen = false;
+            for (unsigned k = 0; k < n; ++k) {
+                if (mhz[k] == b.freq_mhz) { seen = true; break; }
+            }
+            if (!seen) mhz[n++] = b.freq_mhz;
+        }
     }
-    return makeChannel(frequency, 6u); /* conservative passive default without regulatory rule */
+    return n;
 }
 
-int emitScanResult(AppleRequest *r, const IoOps &io, const PeachWmiBss *b)
+void detectCountry(char cc[3])
+{
+    cc[0] = 'U'; cc[1] = 'S'; cc[2] = '\0';
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return;
+    int best = -200;
+    const int n = nw_wifi_bss_count();
+    for (int i = 0; i < n; ++i) {
+        nw_bss_info b = {};
+        if (nw_wifi_bss_get(i, &b) != 0 || b.signal_dbm <= best) continue;
+        const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+        for (size_t o = 0; o + 2 <= ieLen && o + 2 + b.ie[o + 1] <= ieLen; o += 2 + b.ie[o + 1]) {
+            if (b.ie[o] == 7 && b.ie[o + 1] >= 2 &&
+                b.ie[o + 2] >= 'A' && b.ie[o + 2] <= 'Z' &&
+                b.ie[o + 3] >= 'A' && b.ie[o + 3] <= 'Z') {
+                cc[0] = static_cast<char>(b.ie[o + 2]);
+                cc[1] = static_cast<char>(b.ie[o + 3]);
+                best = b.signal_dbm;
+                break;
+            }
+        }
+    }
+}
+
+int emitScanResult(AppleRequest *r, const IoOps &io, const nw_bss_info *b)
 {
     if (r->length < sizeof(AppleScanResultHead) || !r->data) return EINVAL;
     const uint32_t recSize = (r->length >= kScanResultBytes27) ? kScanResultBytes27 : 1164u;
@@ -524,38 +755,31 @@ int emitScanResult(AppleRequest *r, const IoOps &io, const PeachWmiBss *b)
     if (!buf) return ENOMEM;
 
     const uint32_t maxRoom = (recSize >= kScanResultBytes27) ? 2048u : 1024u;
-
     AppleScanResultHead *h = reinterpret_cast<AppleScanResultHead *>(buf);
     h->version = 1u;
-    h->channel = bssChannel(b->frequency);
+    h->channel = makeChannel(b->freq_mhz ? b->freq_mhz : 2412u);
     h->noise_known = 1u;
     h->noise = -95;
-    h->rssi = static_cast<int16_t>(b->rssi);
-    h->snr = static_cast<int16_t>(b->rssi + 95);
-    h->beacon_interval = b->beacon_interval ? b->beacon_interval : 100u;
-    h->capability = b->capability;
+    h->rssi = static_cast<int16_t>(b->signal_dbm);
+    h->snr = static_cast<int16_t>(b->signal_dbm + 95);
+    h->beacon_interval = b->beacon_int ? b->beacon_int : 100u;
+    h->capability = b->caps ? b->caps : 0x0011u;
     memcpy(h->bssid, b->bssid, 6);
-    h->ssid_bytes = static_cast<uint8_t>(b->ssid_bytes <= 32u ? b->ssid_bytes : 32u);
+    h->ssid_bytes = static_cast<uint8_t>(b->ssid_len <= 32u ? b->ssid_len : 32u);
     memcpy(h->ssid, b->ssid, h->ssid_bytes);
 
-    uint32_t ieCopy = b->ie_bytes;
-    if (ieCopy > sizeof(b->ies)) ieCopy = sizeof(b->ies);
+    uint32_t ieCopy = b->ie_len;
+    if (ieCopy > sizeof(b->ie)) ieCopy = sizeof(b->ie);
     if (ieCopy > maxRoom) ieCopy = 0;
     h->ie_bytes = static_cast<uint16_t>(ieCopy);
-    if (ieCopy) memcpy(buf + sizeof(AppleScanResultHead), b->ies, ieCopy);
+    if (ieCopy) memcpy(buf + sizeof(AppleScanResultHead), b->ie, ieCopy);
+    h->age_ms = b->age_ms;
 
-    uint64_t nowAbsNs = 0, nowContNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowAbsNs);
-    absolutetime_to_nanoseconds(mach_continuous_time(), &nowContNs);
-    const uint64_t ageUs = (nowAbsNs / 1000ull > b->seen_us) ? (nowAbsNs / 1000ull - b->seen_us) : 0ull;
-    const uint64_t ageMs = ageUs / 1000ull;
-    h->age_ms = (ageMs > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ageMs);
-
-    for (unsigned off = 0; off + 2 <= b->ie_bytes && b->ies[off + 1] <= b->ie_bytes - off - 2;) {
-        unsigned n = b->ies[off + 1];
-        if (b->ies[off] == 1 || b->ies[off] == 50) {
+    for (unsigned off = 0; off + 2 <= ieCopy && b->ie[off + 1] <= ieCopy - off - 2;) {
+        unsigned n = b->ie[off + 1];
+        if (b->ie[off] == 1 || b->ie[off] == 50) {
             for (unsigned i = 0; i < n && h->rate_count < 15u; i++) {
-                unsigned rate = (b->ies[off + 2 + i] & 127u) / 2u;
+                unsigned rate = (b->ie[off + 2 + i] & 127u) / 2u;
                 if (rate && rate <= 54u) h->rates[h->rate_count++] = rate;
             }
         }
@@ -563,41 +787,123 @@ int emitScanResult(AppleRequest *r, const IoOps &io, const PeachWmiBss *b)
     }
 
     if (recSize >= kScanResultBytes27) {
-        const uint64_t ageNs = ageUs * 1000ull;
+        uint64_t nowContNs = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &nowContNs);
+        const uint64_t ageNs = static_cast<uint64_t>(b->age_ms) * 1000000ull;
         const uint64_t tsNs = (nowContNs > ageNs) ? (nowContNs - ageNs) : nowContNs;
         memcpy(buf + kScanResultTimestampAt, &tsNs, sizeof(tsNs));
     }
 
     r->length = outLen;
-    int err = io.out(io.ctx, buf, r->data, outLen);
+    const int err = io.out(io.ctx, buf, r->data, outLen);
     IOFreeData(buf, recSize);
     return err;
 }
 
+bool bssWantsRawPassphrase(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid, bool hasBssid)
+{
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return true;
+    const int count = nw_wifi_bss_count();
+    bool matched = false;
+    auto hasSaeAkm = [](const uint8_t *ie, size_t ieLen) -> bool {
+        size_t pos = 0;
+        while (pos + 2 <= ieLen) {
+            const uint8_t id = ie[pos];
+            const size_t elen = ie[pos + 1];
+            if (pos + 2 + elen > ieLen) break;
+            if (id == 48 && elen >= 8) {
+                const uint8_t *p = ie + pos + 2;
+                const uint16_t pc = static_cast<uint16_t>(p[6] | (p[7] << 8));
+                size_t off = 8u + static_cast<size_t>(pc) * 4u;
+                if (off + 2u <= elen) {
+                    const uint16_t ac = static_cast<uint16_t>(p[off] | (p[off + 1] << 8));
+                    off += 2u;
+                    for (uint16_t k = 0; k < ac && off + 4u <= elen; ++k, off += 4u) {
+                        if (p[off] == 0x00 && p[off + 1] == 0x0f && p[off + 2] == 0xac &&
+                            (p[off + 3] == 8 || p[off + 3] == 9 || p[off + 3] == 24)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            pos += 2 + elen;
+        }
+        return false;
+    };
+    for (int pass = 0; pass < 2 && !matched; ++pass) {
+        if (pass == 0 && !hasBssid) continue;
+        const bool byBssid = (pass == 0);
+        for (int i = 0; i < count; ++i) {
+            nw_bss_info b = {};
+            if (nw_wifi_bss_get(i, &b) != 0) continue;
+            const bool hit = byBssid
+                ? (memcmp(b.bssid, bssid, 6) == 0)
+                : (b.ssid_len == ssidLen && memcmp(b.ssid, ssid, ssidLen) == 0);
+            if (!hit) continue;
+            matched = true;
+            const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+            if (hasSaeAkm(b.ie, ieLen)) return true;
+        }
+    }
+    return !matched;
+}
+
+void disconnectUser(void)
+{
+    lck_mtx_lock(&gAppleLock);
+    const bool pending = gJoinPending;
+    gJoinPending = false;
+    gLinkSuppressed = true;
+    gAssocResult = kAssocFailed;
+    lck_mtx_unlock(&gAppleLock);
+    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        nw_wifi_disconnect();
+        baldur_wifi_runtime_wake();
+    }
+    postLinkState(false, 0, false, 0);
+    if (pending) postAssocResult();
+}
+
+int drainDisconnect(void)
+{
+    disconnectUser();
+    if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return 0;
+    for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+        nw_wifi_status cur = {};
+        nw_wifi_status_get(&cur);
+        if (cur.state < NW_STA_AUTH) return 0;
+        IOSleep(10);
+    }
+    return ETIMEDOUT;
+}
+
 int apple80211Get(AppleRequest *r, const IoOps &io)
 {
-    PeachNetInfo info;
-    peach_net_info(&info);
+    nw_wifi_status st = {};
+    visibleStatus(st);
+    const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
     lck_mtx_lock(&gAppleLock);
     const unsigned softOn = gSoftPower;
+    const int assocRes = gAssocResult;
+    const bool keyed = gKeyed;
     lck_mtx_unlock(&gAppleLock);
-    const unsigned powered = (info.powered && softOn) ? 1u : 0u;
+    const unsigned powered = (ready && softOn) ? 1u : 0u;
 
     switch (r->type) {
     case 43: /* DRIVER_VERSION */
     case 44: /* HARDWARE_VERSION */
     case 23: /* STATUS_DEV_NAME */ {
-        static const char name[384] = "BaldurWifi 1.0 (WCN7860 Peach)";
+        static const char name[384] = "BaldurWifi 2.0 (Ath12kWifi WCN7860)";
         return giveTrunc(r, io, name, sizeof(name));
     }
     case 12: /* CARD_CAPABILITIES (23-byte macOS 27.3 bitmap) */ {
         uint8_t caps[23] = {};
         /* TKIP(1), AES(2), AES-CCM(3), PM(6), ShortSlot(9), ShortPreamble(10),
          * WPA(13), WPA2(14), ShortGI20(17), TSN(19), NamedScan(22), DualBand(29),
-         * ScanDoneEvent(46). */
-        static const uint8_t bits[] = {1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46};
-        for (unsigned i = 0; i < sizeof(bits); i++) {
-            caps[bits[i] / 8u] |= static_cast<uint8_t>(1u << (bits[i] % 8u));
+         * ScanDoneEvent(46), MFP(48), WPA3-SAE(75). */
+        static const uint8_t bits[] = {1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46, 48, 75};
+        for (uint8_t bit : bits) {
+            caps[bit / 8u] |= static_cast<uint8_t>(1u << (bit % 8u));
         }
         if (!r->data) return EFAULT;
         const uint32_t n = (r->length < sizeof(caps)) ? r->length : static_cast<uint32_t>(sizeof(caps));
@@ -606,13 +912,14 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
     }
     case 5:   return giveVal(r, io, 0u);  /* POWERSAVE */
     case 7:   return giveVal(r, io, 15u); /* TXPOWER */
-    case 8:   return giveVal(r, io, (powered && info.state == PeachNetOnline) ? 54u : 0u);
+    case 8:   return giveVal(r, io, (powered && st.state == NW_STA_UP) ? (st.tx_rate_100kbps ? st.tx_rate_100kbps / 10u : 54u) : 0u);
+    case 28:  return giveVal(r, io, 1u);  /* LOCALE: FCC */
     case 55:  return giveVal(r, io, 0u);  /* GUARD_INTERVAL */
-    case 57:  return giveVal(r, io, (powered && info.state == PeachNetOnline) ? 7u : 0u); /* MCS */
-    case 353: return giveVal(r, io, (powered && info.state == PeachNetOnline) ? 1u : 0u); /* NSS */
+    case 57:  return giveVal(r, io, (powered && st.state == NW_STA_UP) ? 7u : 0u);
+    case 353: return giveVal(r, io, (powered && st.state == NW_STA_UP) ? 2u : 0u);
     case 512: return giveVal(r, io, 1u);  /* INFRA_ENUMERATED */
     case 14: /* PHY_MODE */ {
-        uint32_t phy[3] = {1u, 0x19fu, (powered && info.state == PeachNetOnline) ? 0x10u : 0u};
+        uint32_t phy[3] = {1u, 0x19fu, (powered && st.state == NW_STA_UP) ? 0x10u : 0u};
         return giveTrunc(r, io, phy, sizeof(phy));
     }
     case 15: return giveVal(r, io, 1u); /* OP_MODE: station */
@@ -626,28 +933,28 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
         return giveTrunc(r, io, &a, sizeof(a));
     }
     case 19: /* POWER */ {
-        if (info.state == PeachNetFailed) return ENXIO;
         ApplePower p = {1u, 1u, {powered, 0u, 0u, 0u}};
         return giveTrunc(r, io, &p, sizeof(p));
     }
     case 13: /* STATE */ {
-        uint32_t st = !powered ? 0u :
-            info.state == PeachNetOnline      ? 4u :
-            info.state == PeachNetAssociating ? 2u :
-            info.state == PeachNetHandshake   ? 3u :
-            info.state == PeachNetScanning    ? 1u : 0u;
-        return giveVal(r, io, st);
+        uint32_t mapped = 0u;
+        if (powered) {
+            switch (st.state) {
+                case NW_STA_SCANNING: mapped = 1u; break;
+                case NW_STA_AUTH:     mapped = 2u; break;
+                case NW_STA_ASSOC:
+                case NW_STA_KEYS:     mapped = 3u; break;
+                case NW_STA_UP:       mapped = 4u; break;
+                default:              mapped = 0u; break;
+            }
+        }
+        return giveVal(r, io, mapped);
     }
     case 21: /* ASSOCIATE_RESULT */
-        return giveVal(r, io, info.result);
+        return giveVal(r, io, static_cast<uint32_t>(assocRes));
     case 51: /* COUNTRY_CODE */ {
-        char cc[3] = {'X', 'X', '\0'};
-        uint8_t c0 = static_cast<uint8_t>(info.country & 0xffu);
-        uint8_t c1 = static_cast<uint8_t>((info.country >> 8) & 0xffu);
-        if (c0 >= 'A' && c0 <= 'Z' && c1 >= 'A' && c1 <= 'Z') {
-            cc[0] = static_cast<char>(c0);
-            cc[1] = static_cast<char>(c1);
-        }
+        char cc[3];
+        detectCountry(cc);
         if (!r->data) return EFAULT;
         const uint32_t n = (r->length < sizeof(cc)) ? r->length : static_cast<uint32_t>(sizeof(cc));
         r->length = static_cast<uint32_t>(sizeof(cc));
@@ -656,34 +963,33 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
     case 27:  /* SUPPORTED_CHANNELS */
     case 254: /* HW_SUPPORTED_CHANNELS */
     case 207: /* CHANNELS_INFO */ {
-        PeachWmiScanChannel channels[PEACH_WMI_SCAN_CHANNELS];
-        unsigned count = peach_net_channels(channels, PEACH_WMI_SCAN_CHANNELS);
-        const bool fallback = (count == 0);
-        if (fallback) {
-            count = static_cast<unsigned>(sizeof(kDefaultChannelFreqs) / sizeof(kDefaultChannelFreqs[0]));
-        }
+        uint32_t mhz[400];
+        const unsigned count = collectChannels(mhz);
         if (r->type == 207) {
             uint8_t *out = static_cast<uint8_t *>(IOMallocZeroData(kChannelsInfoBytes));
             if (!out) return ENOMEM;
-            out[0] = 1u; /* version = 1 */
+            out[0] = 1u;
             const uint16_t cnt = static_cast<uint16_t>(count <= 400u ? count : 400u);
             out[0x0c] = static_cast<uint8_t>(cnt & 0xffu);
             out[0x0d] = static_cast<uint8_t>(cnt >> 8);
             for (unsigned i = 0; i < cnt; i++) {
-                const unsigned freq = fallback ? kDefaultChannelFreqs[i] : channels[i].frequency;
-                const unsigned flg = fallback ? 0u : channels[i].flags;
-                AppleChannel c = makeChannel(freq, flg);
-                const uint16_t spec = static_cast<uint16_t>(((freq >= 4900u) ? 0xd000u : 0x1000u) | (c.channel & 0xffu));
+                const uint32_t freq = mhz[i];
+                const bool radar = isRadarMhz(freq);
+                const bool is5g = freq >= 5000u;
+                const bool canWide = is5g && freq != 5825u;
+                AppleChannel c = makeChannel(freq);
+                const uint16_t spec = static_cast<uint16_t>((is5g ? 0xd000u : 0x1000u) | (c.channel & 0xffu));
                 out[0x0e + i * 2u] = static_cast<uint8_t>(spec & 0xffu);
                 out[0x0e + i * 2u + 1u] = static_cast<uint8_t>(spec >> 8);
                 out[0x32e + i] = static_cast<uint8_t>(c.channel);
-                /* PeachWmi regulatory flags: bit1(0x2)=No-IR, bit2(0x4)=Radar/DFS, bit3(0x8)=Indoor. */
-                out[0x4be + i] = static_cast<uint8_t>(!!(flg & 8u));
-                out[0x64e + i] = static_cast<uint8_t>(!!(flg & 4u));
-                out[0x7de + i] = static_cast<uint8_t>(!!(flg & 6u));
+                out[0x4be + i] = 0u; /* indoor */
+                out[0x64e + i] = radar ? 1u : 0u; /* dfs */
+                out[0x7de + i] = radar ? 1u : 0u; /* passive */
+                out[0x96e + i] = canWide ? 1u : 0u; /* wide40 */
+                out[0xafe + i] = canWide ? 1u : 0u; /* wide80 */
                 memcpy(out + 0x12d0 + i * 4u, &c.flags, 4);
             }
-            int err = giveExact(r, io, out, kChannelsInfoBytes);
+            const int err = giveExact(r, io, out, kChannelsInfoBytes);
             IOFreeData(out, kChannelsInfoBytes);
             return err;
         }
@@ -692,11 +998,9 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
         out->version = 1u;
         out->count = count <= 401u ? count : 401u;
         for (unsigned i = 0; i < out->count; i++) {
-            const unsigned freq = fallback ? kDefaultChannelFreqs[i] : channels[i].frequency;
-            const unsigned flg = fallback ? 0u : channels[i].flags;
-            out->channels[i] = makeChannel(freq, flg);
+            out->channels[i] = makeChannel(mhz[i]);
         }
-        int err = giveTrunc(r, io, out, sizeof(*out));
+        const int err = giveTrunc(r, io, out, sizeof(*out));
         IOFreeData(out, sizeof(*out));
         return err;
     }
@@ -709,17 +1013,19 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
     }
     case 11: /* SCAN_RESULT */ {
         if (!powered) return EIO;
-        PeachWmiBss b;
+        const int count = nw_wifi_bss_count();
+        nw_bss_info b = {};
         lck_mtx_lock(&gAppleLock);
         const unsigned index = gResultNext, gen = gResultGen;
-        int err = peach_net_bss(index, &b);
+        int err = (static_cast<int>(index) >= count) ? EIO : nw_wifi_bss_get(static_cast<int>(index), &b);
         lck_mtx_unlock(&gAppleLock);
         if (!err) err = emitScanResult(r, io, &b);
+        else err = EIO;
         lck_mtx_lock(&gAppleLock);
         if (!err && gResultNext == index && gResultGen == gen) {
             gResultNext++;
         } else if (err == EIO && gResultNext == index && gResultGen == gen) {
-            gResultNext = 0; /* rewind cursor at end of list */
+            gResultNext = 0;
         }
         lck_mtx_unlock(&gAppleLock);
         return err;
@@ -728,32 +1034,52 @@ int apple80211Get(AppleRequest *r, const IoOps &io)
         break;
     }
 
-    if (!powered || info.state != PeachNetOnline) return ENOENT;
+    if (!powered || st.state < NW_STA_ASSOC) return ENOENT;
 
     switch (r->type) {
     case 1: /* SSID */ {
-        int err = giveExact(r, io, info.current.ssid, info.current.ssid_bytes);
-        if (!err) r->length = info.current.ssid_bytes;
+        int err = giveExact(r, io, st.ssid, st.ssid_len);
+        if (!err) r->length = st.ssid_len;
         return err;
     }
     case 9: /* BSSID */
-        return giveExact(r, io, info.current.bssid, 6);
+        return giveExact(r, io, st.bssid, 6);
     case 4: /* CHANNEL */ {
-        struct { uint32_t version; AppleChannel channel; } a = {1u, bssChannel(info.current.frequency)};
+        struct { uint32_t version; AppleChannel channel; } a = {1u, makeChannel(st.freq_mhz ? st.freq_mhz : 2412u)};
         return giveTrunc(r, io, &a, sizeof(a));
     }
     case 16: /* RSSI */ {
+        if (st.state != NW_STA_UP) return ENOENT;
         struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
-            a = {1u, 1u, 0u, {info.current.rssi, -95, -95, -95}, info.current.rssi,
-                 {info.current.rssi, -95, -95, -95}, info.current.rssi};
+            a = {1u, 1u, 0u, {st.signal_dbm, -95, -95, -95}, st.signal_dbm,
+                 {st.signal_dbm, -95, -95, -95}, st.signal_dbm};
         return giveTrunc(r, io, &a, sizeof(a));
     }
     case 2: /* AUTH_TYPE */ {
-        uint32_t auth[4] = {1u, 1u, (info.security == PeachStationWpa2Psk) ? 8u : 0u, 0u};
+        uint32_t auth[4] = {1u, 1u, keyed ? 0x10u : 0u, 0u};
         return giveTrunc(r, io, auth, sizeof(auth));
     }
-    case 103: /* CURRENT_NETWORK */
-        return emitScanResult(r, io, &info.current);
+    case 103: /* CURRENT_NETWORK */ {
+        nw_bss_info cur = {};
+        bool found = false;
+        const int cnt = nw_wifi_bss_count();
+        for (int i = 0; i < cnt; ++i) {
+            if (nw_wifi_bss_get(i, &cur) == 0 && memcmp(cur.bssid, st.bssid, 6) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            memcpy(cur.bssid, st.bssid, 6);
+            cur.ssid_len = st.ssid_len;
+            memcpy(cur.ssid, st.ssid, st.ssid_len <= 32u ? st.ssid_len : 32u);
+            cur.freq_mhz = st.freq_mhz;
+            cur.signal_dbm = st.signal_dbm;
+            cur.beacon_int = 100u;
+            cur.caps = keyed ? 0x0011u : 0x0001u;
+        }
+        return emitScanResult(r, io, &cur);
+    }
     default:
         return EOPNOTSUPP;
     }
@@ -764,14 +1090,13 @@ int apple80211Join(const AppleRequest *r, const IoOps &io)
     lck_mtx_lock(&gAppleLock);
     const unsigned softOn = gSoftPower;
     lck_mtx_unlock(&gAppleLock);
-    if (!softOn) return ENETDOWN;
+    if (!softOn || !__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) return ENETDOWN;
     if ((r->length != 592u && r->length != 656u) || !r->data) return EINVAL;
 
     union {
         AppleJoinLegacy legacy;
         AppleJoin27 modern;
     } wire = {};
-    PeachNetRequest req = {};
 
     const bool is27 = (r->length == 656u);
     const uint32_t copyLen = is27 ? sizeof(AppleJoin27) : sizeof(AppleJoinLegacy);
@@ -781,51 +1106,95 @@ int apple80211Join(const AppleRequest *r, const IoOps &io)
         return err;
     }
 
-    const uint32_t version    = is27 ? wire.modern.version    : wire.legacy.version;
-    const uint32_t authLower  = is27 ? wire.modern.auth_lower : wire.legacy.auth_lower;
-    const uint32_t authUpper  = is27 ? wire.modern.auth_upper : wire.legacy.auth_upper;
-    const uint32_t ssidBytes  = is27 ? wire.modern.ssid_bytes : wire.legacy.ssid_bytes;
-    const uint8_t *ssid       = is27 ? wire.modern.ssid       : wire.legacy.ssid;
-    const uint8_t *bssid      = is27 ? wire.modern.bssid      : wire.legacy.bssid;
-    const uint32_t keyBytes   = is27 ? wire.modern.key_bytes  : wire.legacy.key_bytes;
-    const uint32_t keyCipher  = is27 ? wire.modern.key_cipher : wire.legacy.key_cipher;
-    const uint8_t *key        = is27 ? wire.modern.key        : wire.legacy.key;
+    const uint32_t version   = is27 ? wire.modern.version    : wire.legacy.version;
+    const uint32_t authLower = is27 ? wire.modern.auth_lower : wire.legacy.auth_lower;
+    const uint32_t authUpper = is27 ? wire.modern.auth_upper : wire.legacy.auth_upper;
+    const uint32_t ssidBytes = is27 ? wire.modern.ssid_bytes : wire.legacy.ssid_bytes;
+    const uint8_t *ssid      = is27 ? wire.modern.ssid       : wire.legacy.ssid;
+    const uint8_t *bssid     = is27 ? wire.modern.bssid      : wire.legacy.bssid;
+    const uint32_t keyBytes  = is27 ? wire.modern.key_bytes  : wire.legacy.key_bytes;
+    const uint32_t keyCipher = is27 ? wire.modern.key_cipher : wire.legacy.key_cipher;
+    const uint8_t *key       = is27 ? wire.modern.key        : wire.legacy.key;
 
     printf("[BALDUR-WIFI] a80211 join len=%u ver=%u auth=%#x/%#x ssid_len=%u key_len=%u cipher=%u\n",
            r->length, version, authLower, authUpper, ssidBytes, keyBytes, keyCipher);
 
+    char pass[65] = {};
+    unsigned passLen = 0;
+    bool hasBssid = false;
+    bool hasKey = false;
+
     const bool verOk = (version == 1u) || (is27 && version == 0u && authLower == 1u);
-    if (!verOk || (authLower & ~1u) || !ssidBytes || ssidBytes > 32u) {
+    if (!verOk || (authLower & ~1u) || !ssidBytes || ssidBytes > 32u || keyBytes > 64u) {
+        err = EINVAL;
+        goto out;
+    }
+    if (keyBytes && !((keyCipher == 6u && keyBytes == 32u) ||
+                      (keyCipher == 10u && keyBytes >= 8u && keyBytes <= 63u))) {
         err = EOPNOTSUPP;
         goto out;
     }
 
-    req.action = PeachControlJoin;
-    req.join.version = PEACH_CONTROL_VERSION;
-    req.join.ssid_bytes = ssidBytes;
-    memcpy(req.join.ssid, ssid, ssidBytes);
-    if (memcmp(bssid, "\0\0\0\0\0\0", 6) != 0) {
-        req.join.bssid_valid = 1u;
-        memcpy(req.join.bssid, bssid, 6);
+    hasBssid = (memcmp(bssid, "\0\0\0\0\0\0", 6) != 0);
+    hasKey = (keyBytes != 0u);
+
+    {
+        nw_wifi_status cur = {};
+        nw_wifi_status_get(&cur);
+        if (cur.state >= NW_STA_AUTH) {
+            err = drainDisconnect();
+            if (err) goto out;
+        }
     }
 
-    if (!keyBytes && !authUpper) {
-        req.join.security = PeachStationOpen;
-    } else if ((authUpper & (0x02u | 0x08u | 0x10u | 0x40u | 0x0400u)) && keyCipher == 6u && keyBytes == 32u) {
-        req.join.security = PeachStationWpa2Psk;
-        memcpy(req.join.pmk, key, 32);
-    } else if ((authUpper & (0x02u | 0x08u | 0x10u | 0x40u | 0x0400u)) && keyCipher == 10u && keyBytes >= 8u && keyBytes <= 63u) {
-        req.join.security = PeachStationWpa2Psk;
-        req.passphrase_bytes = keyBytes;
-        memcpy(req.passphrase, key, keyBytes);
-    } else {
-        err = EOPNOTSUPP;
-        goto out;
+    static const char hex[] = "0123456789abcdef";
+    if (hasKey && keyCipher == 6u && keyBytes == 32u) {
+        for (int i = 0; i < 32; i++) {
+            pass[2 * i] = hex[key[i] >> 4];
+            pass[2 * i + 1] = hex[key[i] & 15u];
+        }
+        passLen = 64u;
+    } else if (hasKey && keyCipher == 10u && keyBytes >= 8u && keyBytes <= 63u) {
+        if (bssWantsRawPassphrase(ssid, static_cast<uint8_t>(ssidBytes), bssid, hasBssid)) {
+            memcpy(pass, key, keyBytes);
+            passLen = keyBytes;
+        } else {
+            uint8_t pmk[32];
+            baldur_wpa2_pmk(reinterpret_cast<const char *>(key), keyBytes, ssid, ssidBytes, pmk);
+            for (int i = 0; i < 32; i++) {
+                pass[2 * i] = hex[pmk[i] >> 4];
+                pass[2 * i + 1] = hex[pmk[i] & 15u];
+            }
+            eraseMem(pmk, sizeof(pmk));
+            passLen = 64u;
+        }
     }
-    err = peach_net_request(&req);
+
+    lck_mtx_lock(&gAppleLock);
+    gAssocResult = kAssocPending;
+    gAssocModern = is27;
+    gLinkSuppressed = false;
+    gKeyed = hasKey;
+    gJoinPending = true;
+    lck_mtx_unlock(&gAppleLock);
+
+    {
+        const int rc = nw_wifi_connect(ssid, ssidBytes, hasBssid ? bssid : nullptr,
+                                       hasKey ? pass : nullptr, hasKey ? passLen : 0u);
+        if (rc == 0) {
+            baldur_wifi_runtime_wake();
+            err = 0;
+        } else {
+            lck_mtx_lock(&gAppleLock);
+            gAssocResult = kAssocFailed;
+            gJoinPending = false;
+            lck_mtx_unlock(&gAppleLock);
+            err = EINVAL;
+        }
+    }
 out:
+    eraseMem(pass, sizeof(pass));
     eraseMem(&wire, sizeof(wire));
-    eraseMem(&req, sizeof(req));
     return err;
 }
 
@@ -833,14 +1202,8 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
 {
     if (r->type == 20) return apple80211Join(r, io);
     if (r->type == 22 || r->type == 29) {
-        PeachNetInfo info;
-        peach_net_info(&info);
-        if (info.state == PeachNetReady || info.state == PeachNetScanning || info.state == PeachNetRecovering) {
-            return 0;
-        }
-        PeachNetRequest req = {};
-        req.action = PeachControlLeave;
-        return peach_net_request(&req);
+        disconnectUser();
+        return 0;
     }
     if (r->type == 10 || r->type == 86) {
         lck_mtx_lock(&gAppleLock);
@@ -850,30 +1213,29 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         lck_mtx_unlock(&gAppleLock);
         if (!softOn) return ENETDOWN;
 
-        /* Check for cached scan (scan_type == 3): answer immediately with held results. */
         uint32_t scanType = 0;
+        uint32_t ssidLen = 0;
+        uint8_t ssidBuf[32] = {};
         if (r->type == 10 && r->data && r->length >= 0x38u) {
+            (void)io.in(io.ctx, r->data + 16u, &ssidLen, sizeof(ssidLen));
+            if (ssidLen > 0u && ssidLen <= 32u) {
+                (void)io.in(io.ctx, r->data + 20u, ssidBuf, ssidLen);
+            } else {
+                ssidLen = 0u;
+            }
             (void)io.in(io.ctx, r->data + 0x34u, &scanType, sizeof(scanType));
         } else if (r->type == 86 && r->data && r->length >= 0x204u) {
             (void)io.in(io.ctx, r->data + 0x200u, &scanType, sizeof(scanType));
         }
-        if (scanType == 3u) {
+        if (scanType == 3u && __atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) && nw_wifi_bss_count() > 0) {
             return 0;
         }
-
-        PeachNetInfo info;
-        peach_net_info(&info);
-        if (!info.powered) {
-            return 0; /* radio still booting; let airportd retry after DRIVER_AVAILABLE */
+        if (!__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+            return 0; /* radio still booting; airportd will rescan after DRIVER_AVAILABLE */
         }
-        PeachNetRequest req = {};
-        req.action = PeachControlScan;
-        int err = peach_net_request(&req);
-        if (err == EBUSY) {
-            peach_net_info(&info);
-            if (info.state == PeachNetScanning) err = 0;
-        }
-        return err;
+        const int rc = nw_wifi_scan(ssidLen ? ssidBuf : nullptr, ssidLen);
+        if (rc == 0) baldur_wifi_runtime_wake();
+        return (rc == 0) ? 0 : ENETDOWN;
     }
     if (r->type == 19) {
         ApplePower p = {};
@@ -881,9 +1243,6 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         const uint32_t n = r->length < sizeof(p) ? r->length : static_cast<uint32_t>(sizeof(p));
         int err = io.in(io.ctx, r->data, &p, n);
         if (err) return err;
-        PeachNetInfo info;
-        peach_net_info(&info);
-        if (info.state == PeachNetFailed) return ENXIO;
         if (p.version != 1u || p.radios < 1u) return EINVAL;
         unsigned wantOn = p.state[0] != 0u ? 1u : 0u;
         if (!wantOn) {
@@ -904,13 +1263,14 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
             gResultGen++;
         }
         lck_mtx_unlock(&gAppleLock);
-        if (!wantOn && (info.state == PeachNetOnline || info.state == PeachNetAssociating ||
-                        info.state == PeachNetHandshake)) {
-            PeachNetRequest leaveReq = {};
-            leaveReq.action = PeachControlLeave;
-            (void)peach_net_request(&leaveReq);
+        if (!wantOn) disconnectUser();
+        const bool ready = (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) != 0u);
+        if (ready) {
+            nw_wifi_power(wantOn ? 1 : 0);
+            baldur_wifi_runtime_wake();
         }
-        postPowerEvent((info.powered && wantOn) ? 1u : 0u);
+        postPowerEvent((ready && wantOn) ? 1u : 0u);
+        postDriverAvailable(ready && wantOn, true);
         return 0;
     }
     if (r->type == 90) {
@@ -920,7 +1280,8 @@ int apple80211Set(const AppleRequest *r, const IoOps &io)
         lck_mtx_unlock(&gAppleLock);
         return 0;
     }
-    if (r->type == 28 || r->type == 51 || r->type == 5 || r->type == 2 || r->type == 3) {
+    if (r->type == 28 || r->type == 51 || r->type == 5 || r->type == 2 || r->type == 3 ||
+        r->type == 46 || r->type == 382) {
         return 0;
     }
     return EOPNOTSUPP;
@@ -1029,7 +1390,6 @@ public:
         rq.interface[15] = 0;
         memcpy(&rq.type, in + reqAt + 16, 4);
         memcpy(&rq.value, in + reqAt + 20, 4);
-        /* macOS 27.3 IOUserClient envelope places length/data at head (+4/+8); fall back to tail (+24/+32). */
         uint32_t headLen = 0;
         uint64_t headData = 0;
         memcpy(&headLen, in + 4, 4);
@@ -1136,9 +1496,7 @@ IOReturn openWifiUserClient(void *self, task_t owningTask, void *securityID, UIn
         return kIOReturnError;
     }
     *handler = client;
-    PeachNetInfo info;
-    peach_net_info(&info);
-    if (info.powered) {
+    if (__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
         lck_mtx_lock(&gAppleLock);
         const unsigned softOn = gSoftPower;
         lck_mtx_unlock(&gAppleLock);
@@ -1179,9 +1537,9 @@ SInt32 iface_performCommand(void *self, void *controller, unsigned long cmd, voi
         m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
         m->ifm_mask = 0;
         m->ifm_count = 1;
-        lck_mtx_lock(&gNetLock);
-        m->ifm_status = IFM_AVALID | (gNetOnline ? IFM_ACTIVE : 0);
-        lck_mtx_unlock(&gNetLock);
+        nw_wifi_status st = {};
+        visibleStatus(st);
+        m->ifm_status = IFM_AVALID | (st.state == NW_STA_UP ? IFM_ACTIVE : 0);
         return 0;
     }
     typedef SInt32 (*PerformFn)(void *, void *, unsigned long, void *, void *);
@@ -1209,9 +1567,6 @@ IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *par
             strlcpy(gCtrl->ifName, name, sizeof(gCtrl->ifName));
             reinterpret_cast<IOService *>(gCtrl)->setProperty("IOInterfaceName", name);
         }
-        lck_mtx_lock(&gNetLock);
-        strlcpy(gNetSnapshot.interface_name, name, sizeof(gNetSnapshot.interface_name));
-        lck_mtx_unlock(&gNetLock);
         printf("[BALDUR-WIFI] attached %s (IFNET_SUBFAMILY_WIFI)\n", name);
     }
     return rc;
@@ -1263,11 +1618,9 @@ IOReturn wifi_enable(void *self, void *)
 {
     BaldurWifiNetObj *obj = reinterpret_cast<BaldurWifiNetObj *>(self);
     obj->enabled = 1;
-    lck_mtx_lock(&gNetLock);
-    const bool up = (gNetOnline != 0);
-    const int rssi = gNetInfo.current.rssi;
-    lck_mtx_unlock(&gNetLock);
-    applyLink(obj, up, rssi);
+    nw_wifi_status st = {};
+    visibleStatus(st);
+    applyLink(obj, st.state == NW_STA_UP, st.signal_dbm);
     return kIOReturnSuccess;
 }
 
@@ -1279,23 +1632,30 @@ IOReturn wifi_disable(void *self, void *)
     return kIOReturnSuccess;
 }
 
+int mbufPacketReader(void *context, size_t offset, void *destination, size_t length)
+{
+    return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination);
+}
+
+void mbufPacketRelease(void *context)
+{
+    mbuf_freem(static_cast<mbuf_t>(context));
+}
+
 uint32_t wifi_outputPacket(void *self, void *pkt, void *)
 {
     mbuf_t m = reinterpret_cast<mbuf_t>(pkt);
     if (!m) return kIOReturnOutputSuccess;
     const size_t len = mbuf_pkthdr_len(m);
-    int err = (len < 14u || len > sizeof(gTxFrame)) ? EMSGSIZE : 0;
-    lck_mtx_lock(&gNetLock);
-    if (!err) err = !gNetOnline ? ENETDOWN : (gTxCount == kTxQueue ? ENOBUFS : 0);
-    if (!err) {
-        gTxRing[(gTxHead + gTxCount) % kTxQueue] = m;
-        gTxCount++;
+    if (len >= 14u && len <= 2000u && __atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE)) {
+        if (nw_wifi_tx_packet(m, len, mbufPacketReader, mbufPacketRelease) == 0) {
+            __atomic_fetch_add(&gTxFrames, 1u, __ATOMIC_RELAXED);
+            baldur_wifi_runtime_wake();
+            return kIOReturnOutputSuccess;
+        }
     }
-    lck_mtx_unlock(&gNetLock);
-    if (err) {
-        typedef void (*FreePktFn)(void *, void *, uint32_t);
-        familySlot<FreePktFn>(kSlotFreePacket)(self, pkt, 0);
-    }
+    typedef void (*FreePktFn)(void *, void *, uint32_t);
+    familySlot<FreePktFn>(kSlotFreePacket)(self, pkt, 0);
     return kIOReturnOutputSuccess;
 }
 
@@ -1544,98 +1904,7 @@ void wifiNetWorker(void *, wait_result_t)
     thread_terminate(current_thread());
 }
 
-/* ---- kern_control (org.unixnu.nezha.wifi) ---- */
-
-errno_t ctlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **p) { *p = nullptr; return 0; }
-errno_t ctlDisconnect(kern_ctl_ref, u_int32_t, void *) { return 0; }
-
-errno_t ctlSet(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t len)
-{
-    if (((opt == PeachControlScan || opt == PeachControlLeave) && len) ||
-        (opt == PeachControlJoin && (!data || len != sizeof(PeachControlJoinData)))) {
-        return EINVAL;
-    }
-    PeachNetRequest req = {};
-    req.action = static_cast<unsigned>(opt);
-    if (opt == PeachControlJoin) memcpy(&req.join, data, len);
-    int err = peach_net_request(&req);
-    eraseMem(&req, sizeof(req));
-    return err;
-}
-
-errno_t ctlGet(kern_ctl_ref, u_int32_t, void *, int opt, void *data, size_t *len)
-{
-    if (opt != PeachControlStatus) return ENOPROTOOPT;
-    if (!data) {
-        *len = sizeof(gNetSnapshot);
-        return 0;
-    }
-    if (*len < sizeof(gNetSnapshot)) {
-        *len = sizeof(gNetSnapshot);
-        return EMSGSIZE;
-    }
-    lck_mtx_lock(&gNetLock);
-    memcpy(data, &gNetSnapshot, sizeof(gNetSnapshot));
-    lck_mtx_unlock(&gNetLock);
-    *len = sizeof(gNetSnapshot);
-    return 0;
-}
-
-void setLinkState(unsigned up, unsigned voluntary)
-{
-    lck_mtx_lock(&gNetLock);
-    const unsigned changed = (gNetOnline != !!up);
-    gNetOnline = !!up;
-    const int rssi = gNetInfo.current.rssi;
-    lck_mtx_unlock(&gNetLock);
-
-    if (!up) {
-        if (gTxPending) {
-            mbuf_freem(gTxPending);
-            gTxPending = nullptr;
-        }
-        for (;;) {
-            mbuf_t m = nullptr;
-            lck_mtx_lock(&gNetLock);
-            if (gTxCount) {
-                m = gTxRing[gTxHead];
-                gTxRing[gTxHead] = nullptr;
-                gTxHead = (gTxHead + 1u) % kTxQueue;
-                gTxCount--;
-            }
-            lck_mtx_unlock(&gNetLock);
-            if (!m) break;
-            mbuf_freem(m);
-        }
-    }
-
-    if (!changed) return;
-
-    BaldurWifiNetObj *ctrl = gCtrl;
-    if (ctrl) {
-        ctrl->linkUp = up ? 1u : 0u;
-        if (ctrl->enabled) applyLink(ctrl, up != 0, rssi);
-    }
-
-    AppleLinkEvent ev = {};
-    ev.down = up ? 0u : 1u;
-    ev.rssi = up ? rssi : 0;
-    ev.noise = static_cast<uint16_t>(-95);
-    ev.snr = up ? static_cast<uint16_t>(rssi + 95) : 0u;
-    ev.involuntary = (!up && !voluntary) ? 1u : 0u;
-    ev.reason = (!up && !voluntary) ? 4u : 0u;
-    lck_mtx_lock(&gAppleLock);
-    gLastLinkEvent = ev;
-    lck_mtx_unlock(&gAppleLock);
-
-    post80211Event(kEvSsidChanged, nullptr, 0);
-    post80211Event(kEvBssidChanged, nullptr, 0);
-    post80211Event(kEvLinkChanged, &ev, sizeof(ev));
-}
-
 }  // namespace
-
-/* ---- PeachNet.h C API implementation ---- */
 
 extern "C" {
 
@@ -1648,281 +1917,24 @@ void baldur_wifi_net_start(void)
     }
 }
 
-int peach_net_init(void)
+void baldur_wifi_net_radio_ready(const uint8_t mac[6])
 {
-    if (gNetControl) return 0;
-    struct kern_ctl_reg c = {};
-    strlcpy(c.ctl_name, PEACH_CONTROL_NAME, sizeof(c.ctl_name));
-    c.ctl_flags = CTL_FLAG_PRIVILEGED;
-    c.ctl_connect = ctlConnect;
-    c.ctl_disconnect = ctlDisconnect;
-    c.ctl_setopt = ctlSet;
-    c.ctl_getopt = ctlGet;
-    gNetSnapshot.version = PEACH_CONTROL_VERSION;
-    return ctl_register(&c, &gNetControl);
-}
-
-int peach_net_request(const PeachNetRequest *request)
-{
-    if (!request) return EINVAL;
-    const unsigned opt = request->action;
-    if (opt != PeachControlJoin && opt != PeachControlScan && opt != PeachControlLeave)
-        return ENOPROTOOPT;
-    if (opt == PeachControlJoin) {
-        const PeachControlJoinData *j = &request->join;
-        if (j->version != PEACH_CONTROL_VERSION || j->security > PeachStationWpa2Psk ||
-            !j->ssid_bytes || j->ssid_bytes > 32 || j->bssid_valid > 1 ||
-            j->reserved[0] || j->reserved[1] ||
-            (j->bssid_valid && ((j->bssid[0] & 1) || !memcmp(j->bssid, "\0\0\0\0\0\0", 6))) ||
-            (request->passphrase_bytes && (j->security != PeachStationWpa2Psk ||
-             request->passphrase_bytes < 8 || request->passphrase_bytes > 63))) {
-            return EINVAL;
-        }
-        for (unsigned i = 0; i < request->passphrase_bytes; i++) {
-            if (request->passphrase[i] < 32 || request->passphrase[i] > 126) return EINVAL;
-        }
-    }
-    lck_mtx_lock(&gNetLock);
-    const unsigned finishingLeave = (opt == PeachControlJoin && gNetLeavePending);
-    const unsigned cancellingJoin = (opt == PeachControlLeave && gNetJoinPending);
-    const unsigned duringScan = (opt != PeachControlScan && gNetScanPending);
-    const unsigned replace = (finishingLeave && gNetRequest.action == PeachControlLeave) ||
-                             (cancellingJoin && gNetRequest.action == PeachControlJoin);
-    int err = (gNetSnapshot.state == PeachNetFailed) ? ENXIO :
-        (((gNetSnapshot.state != PeachNetReady && gNetSnapshot.state != PeachNetOnline &&
-           !finishingLeave && !cancellingJoin && !duringScan) ||
-          (gNetRequest.action && !replace) || (gNetScanPending && !duringScan)) ? EBUSY : 0);
-    unsigned cancelled = 0;
-    if (!err) {
-        gNetRequest = *request;
-        if (cancellingJoin) { gNetJoinPending = 0; gNetInfo.result = 2; cancelled = 1; }
-        if (opt == PeachControlLeave) gNetLeavePending = 1;
-        if (opt == PeachControlJoin) { gNetJoinPending = 1; gNetInfo.result = 0; }
-        const unsigned assocScan = (opt == PeachControlScan && gNetSnapshot.state == PeachNetOnline);
-        if (opt == PeachControlScan) gNetScanPending = 1;
-        gNetSnapshot.state = (opt == PeachControlJoin) ? PeachNetAssociating :
-            (opt == PeachControlScan) ? (assocScan ? PeachNetOnline : PeachNetScanning) : PeachNetRecovering;
-        gNetSnapshot.error = 0;
-    }
-    lck_mtx_unlock(&gNetLock);
-    if (cancelled) post80211Event(kEvAssocDone, nullptr, 0);
-    return err;
-}
-
-int peach_net_take_request(PeachNetRequest *out)
-{
-    lck_mtx_lock(&gNetLock);
-    const unsigned action = gNetRequest.action;
-    if (action) {
-        *out = gNetRequest;
-        eraseMem(&gNetRequest, sizeof(gNetRequest));
-    }
-    lck_mtx_unlock(&gNetLock);
-    return action != 0;
-}
-
-void peach_net_status(const PeachWmi *w, unsigned state, int error)
-{
-    lck_mtx_lock(&gNetLock);
-    if (state == PeachNetReady || state == PeachNetOnline) {
-        if (gNetRequest.action == PeachControlJoin) state = PeachNetAssociating;
-        else if (gNetRequest.action == PeachControlLeave) state = PeachNetRecovering;
-    }
-    if (state == PeachNetReady || state == PeachNetAssociating ||
-        state == PeachNetOnline || state == PeachNetFailed ||
-        (state == PeachNetRecovering && error && gNetRequest.action != PeachControlLeave)) {
-        gNetLeavePending = 0;
-    }
-    const unsigned scanDone = (gNetScanPending &&
-        (state == PeachNetReady || state == PeachNetOnline || state == PeachNetAssociating ||
-         state == PeachNetFailed || state == PeachNetRecovering)) ||
-        (gNetSnapshot.state == PeachNetRecovering && w && w->scan_finished && !w->scan_active &&
-         (state == PeachNetReady || state == PeachNetOnline || state == PeachNetAssociating));
-    if (scanDone) gNetScanPending = 0;
-    const unsigned joinDone = gNetJoinPending &&
-        (state == PeachNetOnline || state == PeachNetReady || state == PeachNetFailed ||
-         state == PeachNetRecovering);
-    gNetSnapshot.state = state;
-    gNetSnapshot.error = error;
-    if (state == PeachNetRecovering) gNetSnapshot.count = 0;
-    if (joinDone) {
-        gNetInfo.result = (state == PeachNetOnline && !error) ? 1u : (error == PeachMhiTimeout ? 9u : 2u);
-        gNetJoinPending = 0;
-    }
-    unsigned nowPowered = gNetInfo.powered;
-    if (w) {
-        gNetInfo.powered = (w->ready != 0);
-        nowPowered = gNetInfo.powered;
-        gNetChannelCount = (w->channel_count <= PEACH_WMI_SCAN_CHANNELS) ? w->channel_count : PEACH_WMI_SCAN_CHANNELS;
-        memcpy(gNetChannels, w->channels, gNetChannelCount * sizeof(gNetChannels[0]));
-        gNetInfo.country = w->regulatory[w->radio.phy].alpha2;
-    }
-    if (w && w->scan_finished && !w->scan_active) {
-        const unsigned cnt = (w->scan_done && w->bss_count <= PEACH_WMI_BSS_ENTRIES) ? w->bss_count : 0u;
-        gNetSnapshot.count = cnt;
-        for (unsigned i = 0; i < cnt; i++) {
-            PeachControlBss *d = &gNetSnapshot.bss[i];
-            const PeachWmiBss *b = &w->bss[i];
-            gNetBss[i] = *b;
-            memset(d, 0, sizeof(*d));
-            d->frequency = b->frequency;
-            d->rssi = b->rssi;
-            d->privacy = !!(b->capability & 16u);
-            d->ssid_bytes = b->ssid_bytes;
-            memcpy(d->bssid, b->bssid, 6);
-            memcpy(d->ssid, b->ssid, b->ssid_bytes);
-        }
-    }
-    lck_mtx_unlock(&gNetLock);
-
-    if (nowPowered) postDriverAvailable(true);
-    if (state == PeachNetOnline) {
-        setLinkState(1, 0);
-    } else if (state == PeachNetReady || state == PeachNetHandshake ||
-               state == PeachNetFailed || state == PeachNetRecovering) {
-        setLinkState(0, 0);
-    }
-    if (scanDone) {
-        lck_mtx_lock(&gAppleLock);
-        gResultNext = 0;
-        gResultGen++;
-        lck_mtx_unlock(&gAppleLock);
-        post80211Event(kEvScanDone, nullptr, 0);
-    }
-    if (joinDone) {
-        post80211Event(kEvAssocDone, nullptr, 0);
-    }
-}
-
-void peach_net_selection(const PeachWmiBss *b, unsigned security)
-{
-    lck_mtx_lock(&gNetLock);
-    gNetInfo.current = *b;
-    gNetInfo.security = security;
-    lck_mtx_unlock(&gNetLock);
-}
-
-void peach_net_info(PeachNetInfo *out)
-{
-    lck_mtx_lock(&gNetLock);
-    *out = gNetInfo;
-    out->state = gNetSnapshot.state;
-    out->error = gNetSnapshot.error;
-    lck_mtx_unlock(&gNetLock);
-}
-
-int peach_net_bss(unsigned index, PeachWmiBss *out)
-{
-    lck_mtx_lock(&gNetLock);
-    int err = (gNetSnapshot.state == PeachNetScanning || gNetSnapshot.state == PeachNetRecovering) ? EBUSY :
-              (index >= gNetSnapshot.count ? EIO : 0);
-    if (!err) *out = gNetBss[index];
-    lck_mtx_unlock(&gNetLock);
-    return err;
-}
-
-unsigned peach_net_channels(PeachWmiScanChannel *out, unsigned capacity)
-{
-    lck_mtx_lock(&gNetLock);
-    unsigned count = (gNetChannelCount < capacity) ? gNetChannelCount : capacity;
-    memcpy(out, gNetChannels, count * sizeof(*out));
-    lck_mtx_unlock(&gNetLock);
-    return count;
-}
-
-int peach_net_attach(const unsigned char mac[6])
-{
-    if (!mac) return EINVAL;
     baldur_wifi_net_start();
     BaldurWifiNetObj *ctrl = gCtrl;
-    if (ctrl) {
+    if (ctrl && mac && memcmp(mac, "\0\0\0\0\0\0", 6) != 0) {
         memcpy(ctrl->mac, mac, 6);
     }
-    postDriverAvailable(true);
+    nw_wifi_set_events(&gNwEvents);
+    __atomic_store_n(&gRadioReady, 1u, __ATOMIC_RELEASE);
+    nw_wifi_power(1);
+    (void)nw_wifi_scan(nullptr, 0);
+    baldur_wifi_runtime_wake();
+    postDriverAvailable(true, true);
     postPowerEvent(1u);
-    lck_mtx_lock(&gAppleLock);
-    gResultNext = 0;
-    gResultGen++;
-    lck_mtx_unlock(&gAppleLock);
-    post80211Event(kEvScanDone, nullptr, 0);
-    printf("[BALDUR-WIFI] radio ready on en0 (mac %02x:%02x:%02x:%02x:%02x:%02x)\n",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    return 0;
+    printf("[BALDUR-WIFI] Ath12kWifi radio bound to en0; initial scan queued\n");
 }
 
-void peach_net_link(unsigned up) { setLinkState(up, 0); }
-void peach_net_leave(void) { setLinkState(0, 1); }
-
-int peach_net_transmit(PeachTx *tx)
-{
-    if (!gCtrl || !tx || !tx->authorized) return 0;
-    for (unsigned budget = 0; budget < 16u; budget++) {
-        if (!gTxPending) {
-            lck_mtx_lock(&gNetLock);
-            if (gTxCount) {
-                gTxPending = gTxRing[gTxHead];
-                gTxRing[gTxHead] = nullptr;
-                gTxHead = (gTxHead + 1u) % kTxQueue;
-                gTxCount--;
-            }
-            lck_mtx_unlock(&gNetLock);
-        }
-        if (!gTxPending) return 0;
-        const size_t bytes = mbuf_pkthdr_len(gTxPending);
-        int err = mbuf_copydata(gTxPending, 0, bytes, gTxFrame);
-        if (err) {
-            mbuf_freem(gTxPending);
-            gTxPending = nullptr;
-            continue;
-        }
-        err = peach_tx_send(tx, gTxFrame, bytes, 0);
-        if (err == PeachCeFull) return 0;
-        mbuf_freem(gTxPending);
-        gTxPending = nullptr;
-        if (err) return err;
-    }
-    return 0;
-}
-
-void peach_net_receive(const void *packet, size_t bytes)
-{
-    BaldurWifiNetObj *ctrl = gCtrl;
-    if (!ctrl || !ctrl->iface || !gLiveFamilyVtable || !gLiveIfaceVtable ||
-        !packet || bytes < 14u || bytes > sizeof(gTxFrame)) {
-        return;
-    }
-    typedef mbuf_t (*AllocPktFn)(void *, uint32_t);
-    mbuf_t m = familySlot<AllocPktFn>(kSlotAllocatePacket)(ctrl, static_cast<uint32_t>(bytes));
-    if (!m) return;
-    if (mbuf_copyback(m, 0, bytes, packet, MBUF_DONTWAIT) != 0) {
-        mbuf_freem(m);
-        return;
-    }
-    typedef uint32_t (*InputPktFn)(void *, mbuf_t, uint32_t, IOOptionBits, void *);
-    (void)ifaceSlot<InputPktFn>(kIfaceSlotInputPacket)(
-        ctrl->iface, m, static_cast<uint32_t>(bytes), 0, nullptr);
-}
-
-void peach_net_stop(int error)
-{
-    peach_net_status(nullptr, PeachNetFailed, error);
-    postDriverAvailable(false);
-    lck_mtx_lock(&gNetLock);
-    eraseMem(&gNetRequest, sizeof(gNetRequest));
-    lck_mtx_unlock(&gNetLock);
-}
-
-void peach_net_recovering(int error)
-{
-    lck_mtx_lock(&gNetLock);
-    eraseMem(&gNetRequest, sizeof(gNetRequest));
-    gNetLeavePending = 0;
-    gNetSnapshot.state = PeachNetRecovering;
-    lck_mtx_unlock(&gNetLock);
-    peach_net_status(nullptr, PeachNetRecovering, error);
-}
-
-/* ---- xnu-12377 IOKit MMIO & DMA helpers for BaldurWifiCore.c ---- */
+/* ---- xnu-12377 IOKit MMIO & DMA helpers for BaldurWifiHw.c ---- */
 
 uintptr_t baldur_wifi_map_mmio(uint64_t pa, size_t bytes)
 {
@@ -1935,7 +1947,6 @@ uintptr_t baldur_wifi_map_mmio(uint64_t pa, size_t bytes)
     IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
     mem->release();
     if (!map) return 0;
-    /* Permanently retained for the lifetime of the Wi-Fi driver. */
     return static_cast<uintptr_t>(map->getVirtualAddress() + lead);
 }
 
@@ -1944,7 +1955,7 @@ uintptr_t baldur_wifi_alloc_dma_contig(size_t bytes, int nocache, uint64_t *pa_o
     if (!bytes || !pa_out) return 0;
     const uint64_t allocBytes = (static_cast<uint64_t>(bytes) + 4095ull) & ~4095ull;
     if (allocBytes == 0 || allocBytes >= ((UINT64_C(2) << 30) - 4096ull)) return 0;
-    const uint64_t limit = UINT64_C(1) << 36;
+    const uint64_t limit = UINT64_C(1) << 40;
 
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
@@ -1984,7 +1995,6 @@ uintptr_t baldur_wifi_alloc_dma_contig(size_t bytes, int nocache, uint64_t *pa_o
         }
         outVa = static_cast<uintptr_t>(ncMap->getVirtualAddress());
     }
-    /* Permanently wired & retained until reboot (mirrors KMA_PERMANENT). */
     *pa_out = static_cast<uint64_t>(first);
     return outVa;
 }
@@ -1996,7 +2006,7 @@ uintptr_t baldur_wifi_alloc_dma_pages(size_t bytes, int nocache, uint64_t *pa_pa
     const uint64_t allocBytes = (static_cast<uint64_t>(bytes) + 4095ull) & ~4095ull;
     const unsigned npages = static_cast<unsigned>(allocBytes / 4096ull);
     if (npages == 0 || npages > max_pages) return 0;
-    const uint64_t limit = UINT64_C(1) << 36;
+    const uint64_t limit = UINT64_C(1) << 40;
 
     IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
@@ -2017,17 +2027,23 @@ uintptr_t baldur_wifi_alloc_dma_pages(size_t bytes, int nocache, uint64_t *pa_pa
     }
     bzero(virt, static_cast<size_t>(allocBytes));
 
-    for (unsigned p = 0; p < npages; p++) {
+    unsigned p = 0;
+    while (p < npages) {
         IOByteCount segLen = 0;
         const addr64_t pa = desc->getPhysicalSegment(
             static_cast<IOByteCount>(static_cast<uint64_t>(p) * 4096ull), &segLen, kIOMemoryMapperNone);
-        if (!pa || (pa & 4095ull) || pa >= limit) {
+        if (!pa || (pa & 4095ull) || pa >= limit || segLen < 4096u || (segLen & 4095u)) {
             (void)desc->complete();
             desc->release();
             return 0;
         }
-        flush_dcache64(pa, 4096u, TRUE);
-        pa_pages[p] = static_cast<uint64_t>(pa);
+        unsigned runPages = static_cast<unsigned>(segLen / 4096u);
+        if (runPages > npages - p) runPages = npages - p;
+        flush_dcache64(pa, runPages * 4096u, TRUE);
+        for (unsigned k = 0; k < runPages; ++k) {
+            pa_pages[p + k] = static_cast<uint64_t>(pa) + static_cast<uint64_t>(k) * 4096ull;
+        }
+        p += runPages;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 

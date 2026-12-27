@@ -1,0 +1,78 @@
+ath12k: tell the AWDL diagnostics what became of a unicast frame, and whose scan event it is
+
+The first by when the frame was handed to the hardware, not by when the answer came: outside a stay, in one on another channel, in one on
+en0's. Without boot-arg awdl=1 nobody counts, and the mark in the descriptor is 0.
+The second by the number of the scan, as nw_awdl_roc_event() has it: a late end of an earlier stay does not end the record of this one.
+
+diff --git a/dp.h b/dp.h
+--- a/dp.h
++++ b/dp.h
+@@ -347,6 +347,7 @@ struct ath12k_tx_desc_info {
+ 	u32 desc_id; /* Cookie */
+ 	u8 mac_id;
+ 	u8 pool_id;
++	u8 awdl_when; /* nw_awdl_diag_tx_when(), 0 without boot-arg awdl=1 */
+ };
+ 
+ struct ath12k_tx_desc_params {
+diff --git a/wifi7/dp_tx.c b/wifi7/dp_tx.c
+--- a/wifi7/dp_tx.c
++++ b/wifi7/dp_tx.c
+@@ -323,6 +323,11 @@ skip_htt_meta:
+ 
+ 	tx_desc->skb = skb;
+ 	tx_desc->mac_id = dp_link_vif->pdev_idx;
++	{
++		extern unsigned int nw_awdl_diag_tx_when(void);
++
++		tx_desc->awdl_when = is_mcast ? 0 : nw_awdl_diag_tx_when();
++	}
+ 	ti.desc_id = tx_desc->desc_id;
+ 	ti.data_len = skb->len;
+ 	skb_cb->paddr = ti.paddr;
+@@ -961,6 +966,17 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
+ 					   HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);
+ 		dp->device_stats.tqm_rel_reason[rel_status]++;
+ 
++		if (tx_desc->awdl_when) {
++			extern void nw_awdl_diag_tx_done(unsigned int when, int acked);
++
++			nw_awdl_diag_tx_done(tx_desc->awdl_when,
++					     ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
++					     le32_get_bits(tx_status->info0,
++							   HTT_TX_WBM_COMP_INFO0_STATUS) ==
++					     HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
++					     rel_status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED);
++		}
++
+ 		/* Release descriptor as soon as extracting necessary info
+ 		 * to reduce contention
+ 		 */
+diff --git a/wmi.c b/wmi.c
+--- a/wmi.c
++++ b/wmi.c
+@@ -7476,18 +7476,19 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
+ 		ar = ath12k_mac_get_ar_by_vdev_id(ab, le32_to_cpu(scan_ev.vdev_id));
+ 	}
+ 
++	/* every AWDL stay has a scan_id of its own (ath12k_mac_op_remain_on_channel()) */
++	scan_id = le32_to_cpu(scan_ev.scan_id);
++	numbered = scan_id > ATH12K_SCAN_ID && scan_id <= ATH12K_SCAN_ID + 0xfff;
++
+ 	/* No ar: the end of a stopped scan that ath12k_scan_stop() no longer waits for. It gives a
+ 	 * remain-on-channel scan 150 ms and any other 3 s, so it is one of the former.
+ 	 */
+ 	if (!ar || ar->scan.is_roc) {
+-		extern void nw_awdl_scan_fw_event(u32 type, u32 reason, u32 freq_mhz);
++		extern void nw_awdl_scan_fw_event(u32 type, u32 reason, u32 freq_mhz, u32 scan_id);
+ 		nw_awdl_scan_fw_event(le32_to_cpu(scan_ev.event_type), le32_to_cpu(scan_ev.reason),
+-				  le32_to_cpu(scan_ev.channel_freq));
++				  le32_to_cpu(scan_ev.channel_freq), numbered ? scan_id : 0);
+ 	}
+ 
+-	/* every AWDL stay has a scan_id of its own (ath12k_mac_op_remain_on_channel()) */
+-	scan_id = le32_to_cpu(scan_ev.scan_id);
+-	numbered = scan_id > ATH12K_SCAN_ID && scan_id <= ATH12K_SCAN_ID + 0xfff;
+ 	if (numbered)
+ 		nw_awdl_roc_event(le32_to_cpu(scan_ev.event_type), scan_id,
+ 				  le32_to_cpu(scan_ev.vdev_id));

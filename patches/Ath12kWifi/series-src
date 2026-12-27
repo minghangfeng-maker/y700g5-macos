@@ -1,0 +1,10 @@
+# wuji patches to the Ath12kWifi component's own src/ and include/ (pinned 1846d2d), applied in this order by
+# patches/Ath12kWifi/apply.py to a copy, out/wuji-src (-p1, fuzz 0); the component's checkout is not written.
+src-0001-awdl-diagnostics.patch
+src-0002-awdl-stop-with-interface.patch
+src-0003-awdl-try.patch
+src-0004-park.patch
+src-0005-awdl-follow-and-aim.patch
+src-0006-close-outermost-and-group-row.patch
+src-0007-tx-room.patch
+src-0008-awdl-tlv-why.patch

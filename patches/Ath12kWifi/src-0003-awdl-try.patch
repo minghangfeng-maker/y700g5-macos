@@ -1,0 +1,1075 @@
+nw_awdl_bridge: what is tried against the frames en0 loses while awdl0 is up
+
+kern.unixnu_awdl_try (package/WifiAwdl.cpp, awdl=1 only) sets a bit for each, 0 after a boot. With 0 the hardware is told what it was told
+before. "Own stay": a stay on en0's channel, two a second, during which en0 loses most.
+
+1: with nobody there, nobody looked for and nothing to send, own stays go out a second apart at least and are asked for 36 ms at most. A
+request that went out counts, also when ath12k then gave up on it; one that did not go out does not.
+4: own stays leave en0's receive filter alone. Nothing is written for them, not even the 0 it has. Both ways a stay is found to be there ask
+awdl_want_rx_mode().
+The switch is read once for a stay, before its request, and holds to its end. Writing it stores a number and wakes the worker, no more.
+
+The diagnostics say where the frames for en0 go: for each stay what waits in the monitor destination ring when it is there, when it leaves
+and at the first frame for en0 after it, and between those the packets from REO and to en0, PPDU_DONE, and the MPDUs of the monitor ring,
+each once: taken, given back, dropped. A stay ends with the firmware's first word that it leaves the channel; how long after that it says
+that the scan is over stands apart ("told"). Events are taken by the number of the stay (0014), and a request that went out keeps its record.
+"mon ring": how many entries, with how many buffers, were taken at the end of a PPDU and by the worker, when last, and the most at once.
+Further what became of unicast frames, by when they were handed to the hardware (0014); what the beacons' TIM says of en0; how long something
+waited in the monitor ring and nothing was taken.
+
+The worker empties the monitor destination ring in every round (0013), with a runtime or without one, but only in a start with awdl=1. If it had to
+stop, as the link descriptors had no room to go back to, it looks again after 1 ms, and twice as late after each look for nothing. Without the
+memory for the diagnostics nothing of AWDL starts: the watch over en0 needs them, and nobody would empty the ring.
+
+The rescue of an en0 that hears nothing does not stop at ending the stays and giving en0 its filter: the hardware gets as many new receive buffers
+as their ring has room for. If fewer could be had, it is tried again each second, four times in one silence or one association and eight while the
+stays are held; also when en0 hears again with the few there were, but not during a scan, and what one association was short of is not made up for in
+the next. An association that gets no keys for 1.5 s has them too, but only while the
+stays are held: the hardware may have nothing to receive the keys with. An ordinary join, however slow, does not. Before, a next join that heard
+nothing from its start was given up on ("held, no rescue").
+nw_mainline_assoc() numbers en0's associations. As one begins, what waits in the ring is counted: so many entries are not for it, however many looks
+they take, and all after them are. A switch of the access point's channel begins none.
+
+The signal of a peer's frame that came without one is the last one measured for that peer, for five seconds, looked at in each election. After that it
+is not known, and whose is not known takes no part in the election, unless this radio has never told that of any peer: so far it never has. Our own
+echo counts for nothing.
+
+"mon back": receive buffers taken from the ring and put back, link descriptors returned by anybody, lost, and on their way, looks that had to stop, entries of an
+earlier association. "refill": tries of the rescue, what it put and what there was room for. When a silence is noticed these and the ends of the
+three rings go to the log before anything is done, the ends once more before and after each refill.
+
+diff --git a/include/nw_awdl_bridge.h b/include/nw_awdl_bridge.h
+--- a/include/nw_awdl_bridge.h
++++ b/include/nw_awdl_bridge.h
+@@ -37,8 +37,8 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
+ void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
+                              int is_completed, int is_error);
+ /* Every firmware scan event of a remain-on-channel request as it comes (WMI event type and reason), also one that ath12k no longer
+- * waits for. Before the call above, if there is one for it. */
+-void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz);
++ * waits for. Before the call above, if there is one for it. scan_id: 0 when it is not the number of a stay. */
++void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz, uint32_t scan_id);
+ /* Every firmware scan event again, with the id of the scan and the vdev it is about. */
+ void nw_awdl_roc_event(uint32_t type, uint32_t scan_id, uint32_t vdev_id);
+ /* The last thing before ath12k sends the request for a stay: the scan id it has to carry, 0 when it must not go out. */
+@@ -49,6 +49,20 @@ void nw_wifi_awdl_admin(int up);
+  * nw_awdl_is_action_frame() answers. */
+ int nw_awdl_diag_gate(unsigned src, const uint8_t *frame, size_t len, uint32_t freq_mhz);
+ void nw_awdl_diag_early(unsigned src, int bad_fcs, int bad_shape);
++/* An entry of the monitor destination ring is used up: 1 it was AWDL's own, 2 given back to the normal path, else dropped, 3 as it was of an
++ * earlier association. */
++void nw_awdl_diag_mpdu(int fate, unsigned bufs);
++/* en0 has a new association: what waits in that ring now is not for it. nw_mainline.c, in the thread that empties the ring. */
++void nw_awdl_ring_joined(void);
++/* A look at that ring begins. nw_awdl_ring_old(): the entry it is at was there before en0's association, whose number is
++ * nw_awdl_ring_assoc(), or en0 has none. The look ends: 0 the ring is empty, 1 some is left for the next look, 2 the ring the link descriptors go back to had no room for more; so many entries were taken, with so many
++ * receive buffers, and the hardware got so many new ones for them. */
++void nw_awdl_ring_begin(void);
++int nw_awdl_ring_old(void);
++unsigned nw_awdl_ring_assoc(void);
++void nw_awdl_ring_end(int left, unsigned taken, unsigned bufs, unsigned put);
++/* A link descriptor went back to the hardware, whoever had it; lost: it could not. */
++void nw_awdl_diag_link(int lost);
+ /* WMI mgmt TX completion of a P2P_DEVICE frame: status as reported by firmware, frame = the 802.11 frame sent
+  * (may be NULL, then only the totals are counted). */
+ void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len);
+@@ -88,6 +102,11 @@ int nw_awdl_diag_rxcfg(int set, int value);
+ #define NW_AWDL_ONLY_MON_FREQ_MHZ 5745u
+ #define NW_AWDL_MON_VDEV_RECHECK_MS 5000u
+ #define NW_AWDL_RXCFG_HOLD_MS 60000u
++/* kern.unixnu_awdl_try: what is tried against the frames en0 loses while awdl0 is up, 0 after a boot. set=0 reads, set=1 writes the
++ * sum of some of these, answered as nw_awdl_diag_rxcfg() does; it needs no runtime and outlives them. "Own stay": one on en0's channel. */
++int nw_awdl_diag_try(int set, int value);
++#define NW_AWDL_TRY_RATE 1            /* nobody there, nothing to send: own stays start a second apart at least, for 36 ms at most */
++#define NW_AWDL_TRY_NO_FILTER 4       /* own stays leave en0's receive filter alone: nothing is written, before or after */
+ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
+                          uint32_t freq_mhz, int8_t rssi_dbm);
+ 
+diff --git a/include/nw_awdl_proto.h b/include/nw_awdl_proto.h
+--- a/include/nw_awdl_proto.h
++++ b/include/nw_awdl_proto.h
+@@ -39,6 +39,7 @@ extern "C" {
+ #define NW_AWDL_RESYNC_AHEAD_WINDOW_MS   3000u    /* frames saying we run ahead must agree this long ... */
+ #define NW_AWDL_RESYNC_AHEAD_MIN_FRAMES  8u       /* ... and this many times before the clock moves back */
+ #define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
++#define NW_AWDL_RSSI_KEEP_MS             5000u    /* a peer's last measured signal stands so long for frames that came without one */
+ /* Diagnostic TLV omissions (find which TLV a peer's parser rejects). */
+ #define NW_AWDL_OMIT_CHANSEQ         0x01u
+ #define NW_AWDL_OMIT_ELECTION        0x02u
+@@ -140,11 +141,12 @@ struct nw_awdl_peer {
+   bool in_use;
+   uint8_t mac[6];
+   uint8_t ipv6_ll[16];
+-  int8_t rssi_dbm;
++  int8_t rssi_dbm;             /* 0: not known */
+   uint8_t version;
+   uint8_t devclass;
+   uint32_t last_freq_mhz;
+   uint64_t last_seen_ms;
++  uint64_t rssi_ms;            /* when it was measured */
+   uint64_t last_rx_ts_us;
+   uint32_t last_phy_tx_us;
+   uint32_t last_target_tx_us;
+@@ -213,6 +215,7 @@ struct nw_awdl_proto_stats {
+ 
+ struct nw_awdl_proto {
+   bool enabled;
++  bool measures;         /* this radio tells the signal of AWDL frames at all. While it never has, nobody is left out for not having one */
+   bool sync_enabled;
+   uint32_t oper_mode;
+   uint8_t self_mac[6];
+diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -77,6 +77,11 @@
+ #define NW_AWDL_RECENT_MS             60000u  /* the last stay before it is older: not our doing */
+ #define NW_AWDL_REJOIN_EVERY_MS       600000u /* at most NW_AWDL_REJOINS times in this time; no stays until the next one would be allowed */
+ #define NW_AWDL_REJOINS               2u
++#define NW_AWDL_KEYS_MS               1500u   /* associated, and no keys for so long: the hardware may have no receive buffers for them either */
++#define NW_AWDL_REFILL_EVERY_MS       1000u   /* new ones that could not be had are tried for again */
++#define NW_AWDL_REFILL_TRIES          4u      /* so many times in one silence or one association */
++#define NW_AWDL_REFILL_MOST           8u      /* and while the stays are held, however often a single frame ends a silence */
++#define NW_AWDL_TRY_RATE_MS           1000u
+ 
+ struct nw_awdl_rx_dedup {
+   uint8_t sa[6];
+@@ -112,6 +117,8 @@ struct nw_awdl_runtime {
+   bool hw_roc_active;
+   bool hw_roc_ready;
+   bool hw_roc_cancel_needed;
++  int tried;                      /* kern.unixnu_awdl_try, read once for each stay, before it is asked for */
++  int roc_try;                    /* the bits of it this stay goes by, to its end */
+   uint64_t hw_roc_cookie;
+   uint32_t hw_roc_freq_mhz;
+   uint64_t hw_roc_req_ms;
+@@ -140,6 +147,7 @@ struct nw_awdl_runtime {
+   uint64_t last_offchan_roc_end_ms;
+   uint64_t offchan_gap_until_ms;
+   uint64_t last_ch6_roc_ms;
++  uint64_t last_own_roc_ms;       /* the last request for a stay on en0's channel */
+   uint64_t discovery_boost_until_ms;
+   uint32_t last_home_freq_mhz;
+   uint32_t idle_sweep_freqs[4];
+@@ -221,6 +229,7 @@ static struct {
+   uint32_t there, ended, both, early, noid;   /* of roc_n stays: on their channel; over; first the one and then the other; over without the
+                                         * one, as we had called them back. Each by its own id and counted once. Events of stays without one */
+   uint32_t expired;               /* frames of awdl0 that waited too long for a stay */
++  bool measures;                  /* the signal of an AWDL frame has been told, once at least */
+   uint64_t roc_ms;                /* when the last one went out */
+   uint64_t roc_until_ms;          /* when we stop waiting for it; 0: not waiting */
+   uint64_t stop_ms;               /* a runtime stopped then, and nothing is said about it yet; 0: none */
+@@ -235,9 +244,22 @@ static struct {
+   uint64_t busy_ms;               /* the last look that found a scan or a join under way */
+   uint32_t link, frames, seen, odd, quiet_ms;   /* of this join: looks that found a beacon, up to 20; those with frames only; the silence */
+   bool up, used, silent, held, rejoined, resting;   /* used: stays went out shortly before the silence; held: none go out */
+-  uint32_t power, silences, holds, rejoins;
++  uint32_t assoc; uint64_t assoc_ms;            /* en0's association, also one that has no keys yet, and when it was first seen */
++  bool refilled; uint32_t tries; uint64_t try_ms;     /* in this silence or this association: the hardware has all it can take; how often tried, when last */
++  bool missing;                   /* the last try gave it some, not all, and another one is due, heard again or not */
++  uint32_t hold_tries;            /* since the stays were held last */
++  uint32_t power, silences, holds, rejoins, refills, wanted, put;     /* refills: tries. Together they wanted so many buffers, and had so many */
+   uint64_t rejoin_ms[NW_AWDL_REJOINS];          /* the last ones, a ring */
+ } g_awdl_rescue;
++/* The monitor destination ring from one look to the next (nw_awdl_ring_begin()). The worker's, as all of receive is. */
++static struct {
++  uint32_t assoc, old;            /* en0's association at this look; so many of the entries that wait were there before it began */
++  bool full;                      /* the look stopped, as the link descriptors have no room to go back to */
++  uint32_t stuck;                 /* so many looks in a row could take nothing for that */
++} g_awdl_ring;
++static int g_awdl_started;        /* nw_wifi_awdl_set_events() was called, a start with awdl=1: that ring is emptied from then on, with a runtime
++                                   * and without. -1: but there was no memory for the diagnostics, which awdl_rescue() needs, so no runtime */
++static int g_awdl_try;            /* kern.unixnu_awdl_try */
+ static int g_awdl_bt_coex_notified;
+ static nw_awdl_hw_rx_filter_fn g_awdl_rx_filter_fn;
+ static void *g_awdl_rx_filter_ctx;
+@@ -310,7 +332,7 @@ static void awdl_fill_status_locked(const struct nw_awdl_runtime *rt,
+     if (!p->peers[i].in_use) continue;
+     struct nw_wifi_awdl_peer_info *dst = &out->peers[n++];
+     memcpy(dst->mac, p->peers[i].mac, 6);
+-    dst->rssi_dbm = p->peers[i].rssi_dbm;
++    dst->rssi_dbm = p->peers[i].rssi_dbm ? p->peers[i].rssi_dbm : -50;      /* not known: what package/WifiAwdlCore.h says for such a frame */
+     dst->version = p->peers[i].version;
+     dst->devclass = p->peers[i].devclass;
+     dst->aw_seq = p->peers[i].aw_seq;
+@@ -352,6 +374,7 @@ uint32_t nw_awdl_roc_submit(uint32_t vdev_id, uint32_t dwell_ms) {
+     g_awdl_radio.roc_ms = lx_now_ms();
+     g_awdl_radio.roc_until_ms = g_awdl_radio.roc_ms + dwell_ms + NW_AWDL_ROC_END_MS;
+     g_awdl_radio.cut_off = false;
++    if (g_awdl_diag) g_awdl_diag->id = id;
+   }
+   lx_shared_spin_unlock(&g_awdl_lock);
+   return id;
+@@ -572,7 +595,9 @@ static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *de
+   rt->hw_roc_req_ms = rt->hw_roc_start_ms;
+   rt->hw_roc_req_dwell_ms = dwell;
+   rt->hw_roc_cancel_needed = false;
+-  awdl_diag_begin(desc->freq_mhz, rt->last_home_freq_mhz, dwell);
++  rt->roc_try = desc->freq_mhz == rt->last_home_freq_mhz ? rt->tried & NW_AWDL_TRY_NO_FILTER : 0;
++  awdl_diag_begin(desc->freq_mhz, rt->last_home_freq_mhz, dwell, rt->tried);
++  const uint32_t sent = g_awdl_radio.roc_n;
+   rtnl_lock();
+   wiphy_lock(&rdev->wiphy);
+   wiphy_work_flush(&rdev->wiphy, NULL);
+@@ -590,7 +615,7 @@ static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *de
+     rt->hw_roc_req_dwell_ms = 0u;
+     rt->hw_roc_slot_end_ms = 0u;
+     rt->roc_errs++;
+-    awdl_diag_refused(rc);
++    awdl_diag_refused(rc, g_awdl_radio.roc_n != sent);
+     return rc;
+   }
+ 
+@@ -887,8 +912,8 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len) {
+   return (is_apple_awdl || is_rfc1042) ? 1 : 0;
+ }
+ 
+-void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz) {
+-  awdl_diag_scan(type, reason, freq_mhz);
++void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz, uint32_t scan_id) {
++  awdl_diag_scan(type, reason, freq_mhz, scan_id);
+ }
+ 
+ /* A firmware scan event of a stay, with its scan id: only the end of the last stay itself says that the radio is home. 0: the firmware
+@@ -985,6 +1010,7 @@ int nw_awdl_bridge_ua_stats_get(struct nw_awdl_ua_stats *out) {
+ }
+ 
+ void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
++  if (g_awdl_diag) g_awdl_diag->mon[AWDL_RX_PPDU] += ppdu;
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+   if (!rt) return;
+   if (ppdu) __atomic_fetch_add(&rt->mon_ppdu, ppdu, __ATOMIC_RELAXED);
+@@ -1039,6 +1065,13 @@ int nw_awdl_rxcfg_variant(void) {
+   return rt ? (READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_RING_MASK) : 0;
+ }
+ 
++int nw_awdl_diag_try(int set, int value) {
++  if (!g_awdl_lock_init) return -ENOENT;
++  if (set && (value & ~(NW_AWDL_TRY_RATE | NW_AWDL_TRY_NO_FILTER))) return -EINVAL;
++  if (set) __atomic_store_n(&g_awdl_try, value, __ATOMIC_RELEASE);      /* the caller's thread: no log here, that is the worker's */
++  return __atomic_load_n(&g_awdl_try, __ATOMIC_ACQUIRE);
++}
++
+ int nw_awdl_diag_rxcfg(int set, int value) {
+   if (!g_awdl_lock_init) return -ENOENT;
+   if (set && (value < 0 || value > NW_AWDL_RXCFG_MAX)) return -EINVAL;
+@@ -1262,6 +1295,7 @@ static void awdl_apply_config_if_needed(void) {
+ 
+   uint64_t now_ms = lx_now_ms();
+   if (!rt) {
++    if (g_awdl_started < 0) return;
+     uint8_t mac[6];
+     if (cfg.have_mac && nw_p2p_mac_is_valid_unicast(cfg.mac)) {
+       memcpy(mac, cfg.mac, 6);
+@@ -1397,7 +1431,7 @@ void nw_awdl_bridge_drain_scan_events(void) {
+       /* WCN7850 firmware resets HAL_RXDMA_BUF MO filtering across ROC scan
+        * transitions; invalidate rx_filter_mode so each ready ROC re-applies
+        * HTT_RX_RING_SELECTION_CFG even when peer_count == 0 or on home ch. */
+-      rt->rx_filter_mode = -1;
++      if (!(rt->roc_try & NW_AWDL_TRY_NO_FILTER)) rt->rx_filter_mode = -1;
+     }
+   }
+   if (ev_complete) nw_roc_on_scan_complete(roc, ev_error);
+@@ -1580,10 +1614,39 @@ static bool awdl_tx_slot_ready_locked(const struct nw_awdl_runtime *rt,
+   return nw_awdl_proto_peer_ready_on_chan(&rt->proto, slot->frame, target_freq, now_us);
+ }
+ 
++/* The receive filter for this moment: 0 en0's own, 1 or 2 those of AWDL. */
++static int awdl_want_rx_mode(const struct nw_awdl_runtime *rt, uint8_t peer_count, bool awdl_only, bool monvdev_cont) {
++  if (awdl_only) return peer_count > 0u ? 2 : 1;
++  if (!rt->hw_roc_active || !rt->hw_roc_ready || rt->hw_roc_freq_mhz == 0u || (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return monvdev_cont ? 1 : 0;
++  return peer_count > 0u && rt->hw_roc_freq_mhz != rt->last_home_freq_mhz ? 2 : 1;
++}
++
+ /* Seen on the tablet: after 95 s of stays en0 received nothing any more, no beacon either, while it still sent. It stayed so when the stays
+  * ended, until the system joined again. So, every look (250 ms) in a start with awdl=1, with or without a runtime: a silence of en0 after
+- * stays ends them and gives en0 its receive filter; if it goes on, this join is reported lost, once. A join that has just come up, a
+- * scan, a roam, a join under way and a radio that is off are no silence, nor is the time the worker was not there to listen. */
++ * stays ends them, gives en0 its receive filter and the hardware new receive buffers (awdl_refill()): it may be out of them, and what loses
++ * them is not known for certain. Once no stays go out, a silence in the next join is met with buffers too, and so is an association that gets
++ * no keys. If it goes on, this join is reported lost, once. A join that has just come up, a scan, a roam, a join under way and a radio that
++ * is off are no silence, nor is the time the worker was not there to listen. */
++static void awdl_say_rings(const char *when) {
++  char b[128];
++  nw_wifi_ring_ends(b, sizeof(b));
++  lx_log(4, "awdl: rings %s: %s", when, b);
++}
++/* Tried again while there was room for more than could be had, also if there was none at all: the hardware may have taken some by then. With a few
++ * of them en0 hears again, and nobody else ever adds the rest: the driver only replaces what it uses up. */
++static void awdl_refill(uint64_t now, uint32_t ms) {
++  if (g_awdl_rescue.refilled || g_awdl_rescue.tries >= NW_AWDL_REFILL_TRIES || g_awdl_rescue.hold_tries >= NW_AWDL_REFILL_MOST) return;
++  if (g_awdl_rescue.tries && now - g_awdl_rescue.try_ms < NW_AWDL_REFILL_EVERY_MS) return;
++  int want = 0;
++  awdl_say_rings("before");
++  const int put = nw_wifi_rx_refill(&want);
++  g_awdl_rescue.tries++; g_awdl_rescue.hold_tries++; g_awdl_rescue.refills++; g_awdl_rescue.try_ms = now;
++  g_awdl_rescue.wanted += (uint32_t)want; g_awdl_rescue.put += (uint32_t)put;
++  g_awdl_rescue.refilled = put > 0 && put >= want;
++  g_awdl_rescue.missing = put < want && g_awdl_rescue.tries < NW_AWDL_REFILL_TRIES;
++  lx_log(4, "awdl: %d of %d new receive buffers after %u ms of silence", put, want, ms);
++  awdl_say_rings("after");
++}
+ static void awdl_rescue(void) {
+   struct awdl_diag *d = g_awdl_diag;
+   if (!d) return;
+@@ -1595,10 +1658,17 @@ static void awdl_rescue(void) {
+   const bool beacon = d->beacon_ms != 0u && d->beacon_ms >= before, frames = d->frames != g_awdl_rescue.frames;
+   g_awdl_rescue.tick_ms = now; g_awdl_rescue.frames = d->frames; g_awdl_rescue.up = state != 0;
+   if (state < 0) g_awdl_rescue.busy_ms = now;
++  int waits = 0;
++  const uint32_t assoc = nw_mainline_assoc(&waits);
++  if (assoc != g_awdl_rescue.assoc) {
++    g_awdl_rescue.assoc = assoc; g_awdl_rescue.assoc_ms = now;
++    g_awdl_rescue.refilled = g_awdl_rescue.missing = false; g_awdl_rescue.tries = 0u;
++  }
+   if (state == 0 || link != g_awdl_rescue.link) {
+     g_awdl_rescue.link = link; g_awdl_rescue.back_ms = 0u;
+     g_awdl_rescue.seen = g_awdl_rescue.odd = g_awdl_rescue.quiet_ms = 0u;
+     g_awdl_rescue.silent = false;
++    if (g_awdl_rescue.held && waits && now - g_awdl_rescue.assoc_ms >= NW_AWDL_KEYS_MS) awdl_refill(now, (uint32_t)(now - g_awdl_rescue.assoc_ms));
+     return;
+   }
+   if (beacon || frames) {
+@@ -1609,7 +1679,8 @@ static void awdl_rescue(void) {
+       g_awdl_rescue.seen = 0u;    /* frames and no beacons: here their absence says nothing */
+     }
+     if (g_awdl_rescue.back_ms == 0u || g_awdl_rescue.quiet_ms >= NW_AWDL_QUIET_MS / 2u) g_awdl_rescue.back_ms = now;
+-    g_awdl_rescue.quiet_ms = 0u; g_awdl_rescue.silent = false;
++    g_awdl_rescue.quiet_ms = 0u; g_awdl_rescue.silent = g_awdl_rescue.refilled = false;
++    if (!g_awdl_rescue.missing) g_awdl_rescue.tries = 0u;
+   } else if (state > 0) {
+     g_awdl_rescue.quiet_ms += past;
+   }
+@@ -1628,24 +1699,72 @@ static void awdl_rescue(void) {
+       lx_log(4, "awdl: en0 hears again, but no stays for %u s: rejoined too often", (unsigned)((NW_AWDL_REJOIN_EVERY_MS - (now - last)) / 1000u));
+     }
+   }
+-  if (g_awdl_rescue.seen < 20u || g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;
+-  if (!g_awdl_rescue.silent) { g_awdl_rescue.silent = true; g_awdl_rescue.silences++; }
+-  if (!g_awdl_rescue.held && g_awdl_rescue.used) {
++  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) {
++    if (state > 0 && g_awdl_rescue.missing) awdl_refill(now, g_awdl_rescue.quiet_ms);
++    return;
++  }
++  const bool known = g_awdl_rescue.seen >= 20u;
++  if (known && !g_awdl_rescue.silent) { g_awdl_rescue.silent = true; g_awdl_rescue.silences++; }
++  if (known && !g_awdl_rescue.held && g_awdl_rescue.used) {
+     if (!d->stall_shots) awdl_diag_shoot(d, now, nw_wifi_tx_enqueued(), true);      /* as it is, before anything changes */
+-    awdl_hold(true, g_awdl_radio.filter_owed); g_awdl_rescue.holds++;
++    awdl_say_rings("in the silence");
++    awdl_diag_say_back(d);
++    awdl_hold(true, g_awdl_radio.filter_owed); g_awdl_rescue.holds++; g_awdl_rescue.hold_tries = 0u;
+     lx_log(4, "awdl: en0 hears nothing for %u ms, no beacon either: no more stays", g_awdl_rescue.quiet_ms);
+     nw_awdl_bridge_preempt_roc(NW_ROC_END_CANCELLED);
+     awdl_owe_filter();
+     awdl_restore_filter();
+   }
+-  if (g_awdl_rescue.held && !g_awdl_rescue.rejoined && g_awdl_rescue.quiet_ms >= NW_AWDL_REJOIN_MS && nw_mainline_link_dead(link)) {
++  if (state > 0 && g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);
++  if (known && g_awdl_rescue.held && !g_awdl_rescue.rejoined && g_awdl_rescue.quiet_ms >= NW_AWDL_REJOIN_MS && nw_mainline_link_dead(link)) {
+     g_awdl_rescue.rejoined = true;
+     g_awdl_rescue.rejoin_ms[g_awdl_rescue.rejoins++ % NW_AWDL_REJOINS] = now;
+     lx_log(4, "awdl: en0 still hears nothing after %u ms: join %u given up, the system joins again", g_awdl_rescue.quiet_ms, link);
+   }
+ }
+ 
++/* While the filter is open en0's own frames go to the monitor ring as well, and nothing tells of them (ath12k_wifi7_dp_mon_drain()). So
++ * every round takes what is there, before anything asks what en0 has heard, and after the runtime as well: what is left keeps its buffers.
++ * With a runtime a round comes every NW_AWDL_SLOT_MS at least. */
++static void awdl_drain(void) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!g_awdl_started) return;    /* a start without awdl=1: that filter is never set */
++  g_awdl_ring.full = false;       /* unless the driver says so again */
++  if (d) d->reaping = true;
++  const int n = nw_wifi_mon_drain();
++  if (!d) return;
++  d->reaping = false;
++  if (n > (int)d->reap_most) d->reap_most = (uint32_t)n;
++}
++void nw_awdl_park_drain(void) { awdl_drain(); }
++int nw_wifi_awdl_busy(void) {
++  if (!g_awdl_lock_init) return 0;
++  lx_shared_spin_lock(&g_awdl_lock);
++  const int b = g_awdl_rt != NULL || g_awdl_cfg.enable || g_awdl_radio.roc_id != 0u ||
++                g_awdl_radio.roc_lost || g_awdl_radio.roc_until_ms != 0u || g_awdl_radio.stop_ms != 0u || g_awdl_radio.filter_owed;
++  lx_shared_spin_unlock(&g_awdl_lock); return b;
++}
++/* What waits when en0 has a new association was received for another access point or with other keys; what comes in after that is its own. The
++ * ring keeps its order, so a count is enough (nw_awdl_diag_mpdu()), however many looks it takes. */
++void nw_awdl_ring_joined(void) {
++  uint32_t reo;
++  int wait = 0, owed;
++  if (g_awdl_started) nw_wifi_rx_split(&reo, &wait, &owed);
++  g_awdl_ring.old = wait > 0 ? (uint32_t)wait : 0u;
++}
++void nw_awdl_ring_begin(void) { int waits; g_awdl_ring.assoc = nw_mainline_assoc(&waits); }
++int nw_awdl_ring_old(void) { return g_awdl_ring.assoc == 0u || g_awdl_ring.old != 0u; }
++unsigned nw_awdl_ring_assoc(void) { return g_awdl_ring.assoc; }
++void nw_awdl_ring_end(int left, unsigned taken, unsigned bufs, unsigned put) {
++  struct awdl_diag *d = g_awdl_diag;
++  g_awdl_ring.full = left == 2;
++  g_awdl_ring.stuck = left == 2 && taken == 0u ? g_awdl_ring.stuck + 1u : 0u;
++  if (!d) return;
++  d->no_room += left == 2; d->used += bufs; d->put += put;
++}
++
+ void nw_awdl_bridge_step(void) {
++  awdl_drain();
+   awdl_apply_config_if_needed();
+   awdl_settle_stop();
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+@@ -1684,6 +1803,9 @@ void nw_awdl_bridge_step(void) {
+       awdl_log_tlv_list("rx", rt->action_scratch, flen, &meta);
+     }
+     uint64_t sync_before = rt->proto.sync_rx_seq;
++    if (g_awdl_diag && !is_self) g_awdl_diag->signal[meta.rssi_dbm != 0]++;
++    if (meta.rssi_dbm != 0 && !is_self) g_awdl_radio.measures = true;
++    rt->proto.measures = g_awdl_radio.measures;
+     (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
+     action_rx_cb = g_awdl_events.action_rx;
+     awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
+@@ -1787,6 +1909,7 @@ void nw_awdl_bridge_step(void) {
+   idle_ch2 = rt->proto.idle_chanseq[2];
+   rt->proto.current_slot_freq_mhz = slot_freq;
+   ch6_active = nw_awdl_proto_ch6_active(&rt->proto, now_ms) ? 1 : 0;
++  const bool af_waits = rt->af_tx_count > 0u;      /* also one for any channel, whose af_head_freq is 0 */
+   if (rt->af_tx_count > 0u) {
+     af_head_freq = rt->af_tx_slots[rt->af_tx_head].freq_mhz;
+   }
+@@ -1952,9 +2075,7 @@ void nw_awdl_bridge_step(void) {
+   bool roc_ready = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
+   bool on_awdl_channel = roc_ready && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+   bool monvdev_cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+-  int want_rx_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
+-                   : roc_ready ? ((peer_count > 0u && on_awdl_channel) ? 2 : 1)
+-                   : (monvdev_cont ? 1 : 0);
++  int want_rx_mode = awdl_want_rx_mode(rt, peer_count, awdl_only, monvdev_cont);
+   if (rt->p2p_started) {
+     awdl_hw_set_rx_filter(rt, want_rx_mode);
+   }
+@@ -2092,9 +2213,13 @@ void nw_awdl_bridge_step(void) {
+                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
+         bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
+         bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
++        rt->tried = __atomic_load_n(&g_awdl_try, __ATOMIC_ACQUIRE);
++        bool own_seldom = (rt->tried & NW_AWDL_TRY_RATE) && coex.connected && target_freq == coex.home_freq_mhz &&
++                          peer_count == 0u && !escalated && !discovery_boost && !has_pending_tx && !af_waits;
++        bool own_too_soon = own_seldom && rt->last_own_roc_ms != 0u && req_now_ms - rt->last_own_roc_ms < NW_AWDL_TRY_RATE_MS;
+         if (gap_blocked) {
+           rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
+-        } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
++        } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot && !own_too_soon) {
+           uint32_t req_dwell = target_dwell;
+           if (idle_discovery && !coex.sta_active && !coex.high_throughput &&
+               req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
+@@ -2112,13 +2237,18 @@ void nw_awdl_bridge_step(void) {
+           } else if (req_dwell < NW_AWDL_MIN_ROC_DWELL) {
+             req_dwell = NW_AWDL_MIN_ROC_DWELL;
+           }
++          if (own_seldom && req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;
+           if (req_dwell < NW_ROC_MIN_DWELL_MS) req_dwell = NW_ROC_MIN_DWELL_MS;
+           rt->hw_roc_slot_end_ms = (isolated_slot && !idle_discovery) ? (req_now_ms + (uint64_t)slot_rem_ms) : 0u;
+           rt->offchan_gap_until_ms = 0u;
+           uint64_t cookie = 0;
+-          if (nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex,
+-                             rt->p2p_vdev_id, target_freq, req_dwell,
+-                             req_now_ms, &cookie) == 0) {
++          const uint32_t sent = g_awdl_radio.roc_n;
++          const int rc = nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex,
++                                        rt->p2p_vdev_id, target_freq, req_dwell,
++                                        req_now_ms, &cookie);
++          /* by when it went out, whatever ath12k says of it afterwards */
++          if (g_awdl_radio.roc_n != sent && target_freq == coex.home_freq_mhz) rt->last_own_roc_ms = g_awdl_radio.roc_ms;
++          if (rc == 0) {
+             if (target_freq == NW_AWDL_SOCIAL_CH_6_MHZ) {
+               rt->last_ch6_roc_ms = req_now_ms;
+             }
+@@ -2129,12 +2259,7 @@ void nw_awdl_bridge_step(void) {
+              * transmit with full dwell margin instead of waiting for the next slot. */
+             nw_awdl_bridge_drain_scan_events();
+             if (rt->p2p_started && rt->rx_filter_mode < 0) {
+-              bool roc_ready_now = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
+-              bool roc_offchan = roc_ready_now && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+-              int sync_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
+-                            : roc_ready_now ? ((peer_count > 0u && roc_offchan) ? 2 : 1)
+-                            : (monvdev_cont ? 1 : 0);
+-              awdl_hw_set_rx_filter(rt, sync_mode);
++              awdl_hw_set_rx_filter(rt, awdl_want_rx_mode(rt, peer_count, awdl_only, monvdev_cont));
+             }
+           }
+         }
+@@ -2304,6 +2429,10 @@ void nw_awdl_bridge_step(void) {
+ 
+ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
++  if (g_awdl_ring.full) {         /* the hardware makes room by itself: look again soon, and twice as late after each look for nothing */
++    const unsigned wait = 1u << (g_awdl_ring.stuck < 10u ? g_awdl_ring.stuck : 10u);
++    if (wait < maximum) maximum = wait;
++  }
+   if (!rt) {
+     lx_shared_spin_lock(&g_awdl_lock);
+     bool dirty = g_awdl_cfg.dirty;
+@@ -2377,7 +2506,10 @@ void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) {
+   if (ev) g_awdl_events = *ev;
+   else memset(&g_awdl_events, 0, sizeof(g_awdl_events));
+   lx_shared_spin_unlock(&g_awdl_lock);
+-  if (ev) awdl_diag_on();
++  if (!ev) return;
++  awdl_diag_on();
++  g_awdl_started = g_awdl_diag ? 1 : -1;
++  if (!g_awdl_diag) lx_log(3, "awdl: no memory for the diagnostics, AWDL stays off");
+ }
+ 
+ /* Told to stop: this runtime goes, also when a start follows before the worker looks. What waits to be sent goes at once, and nothing
+@@ -2437,6 +2569,7 @@ static bool awdl_wanted_locked(void) { return g_awdl_cfg.enable && !g_awdl_admin
+ 
+ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
+   if (!eth || len < 14u || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
++  if (g_awdl_started < 0) return -ENETDOWN;
+   awdl_lock_ensure();
+   struct nw_awdl_eth_slot *prealloc = NULL;
+   if (!READ_ONCE(g_awdl_rt)) {
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -26,13 +26,28 @@ enum { AWDL_WHY_OK, AWDL_WHY_NOTACT, AWDL_WHY_SHORT, AWDL_WHY_LONG, AWDL_WHY_PRO
+ enum { AWDL_FW_COMPLETED = 1u << 1, AWDL_FW_BSS_CHAN = 1u << 2, AWDL_FW_FOREIGN = 1u << 3, AWDL_FW_DEQUEUED = 1u << 4,
+        AWDL_FW_START_FAILED = 1u << 6, AWDL_FW_EXIT = 1u << 8 };
+ 
++/* The ways a frame for en0 can go: taken from REO; a PPDU ended, which alone empties the monitor destination ring; taken from that ring;
++ * given back from there to the normal path; dropped there; and handed to en0. REO and en0 count packets (MSDUs). The three between count
++ * entries of the ring (MPDUs, of one packet or more), each once, by what became of it: taken = given back + dropped + AWDL's own. */
++enum { AWDL_RX_REO, AWDL_RX_PPDU, AWDL_RX_TAKEN, AWDL_RX_BACK, AWDL_RX_DROP, AWDL_RX_EN0, AWDL_RX_N };
++struct awdl_diag_rx { uint32_t n[AWDL_RX_N], links; int wait, owed; };       /* wait: what the monitor destination ring holds, 1023 at most; owed: link
++                                                                * descriptors on their way back that the hardware has not taken, 63 at most; links: all that went that way by then */
++/* What our own access point's beacon says of us: frames are kept, none are, it says nothing, it is cut off or our id is not known. */
++enum { AWDL_TIM_SET, AWDL_TIM_CLEAR, AWDL_TIM_NONE, AWDL_TIM_CUT, AWDL_TIM_N };
++
+ /* One request to stay on a channel. Times in ms; AWDL_DIAG_NEVER: it did not happen before the next request. */
+ struct awdl_diag_roc {
+   uint32_t seq, at_ms;                 /* at_ms: the request, on the module's clock */
+-  uint16_t gen, freq, ask, ready, dwell, beacon, data;   /* ready: after the request; beacon, data: after the end */
++  uint16_t gen, freq, ask, ready, dwell, beacon, data;   /* ready: after the request; beacon, data: after it left the channel */
++  uint16_t told;                       /* from there to the firmware's word that it is over */
+   uint8_t home, fw, reason, end;       /* fw: 0 no word from the firmware, 1 it said the end, 2 only after we had given up */
+   uint8_t switches;
+   int8_t on, on_rc, off, off_rc;       /* receive filter mode set during / after it, and the driver's answer; -1: not switched */
++  int8_t tim;                          /* AWDL_TIM_ of the first beacon after it; -1: none came */
++  uint8_t tried;                       /* kern.unixnu_awdl_try at the request */
++  uint16_t join;                       /* which join of en0 */
++  int16_t wait[3];                     /* in the monitor ring when it was there, when it was over, and at the first frame for en0 after it */
++  uint16_t rx[2][AWDL_RX_N];           /* from there to over, and from over to that frame */
+ };
+ 
+ /* The frames of one runtime ("generation"), and of the time without one (index AWDL_DIAG_GENS). */
+@@ -49,6 +64,11 @@ struct awdl_diag_sum {
+   uint32_t off, home, refused, quiet;  /* quiet: the firmware never said the end */
+   struct awdl_diag_span ready, dwell, beacon, data;
+   uint32_t end[8];
++  /* [0] stays on other channels, [1] on en0's own: frames during them, and how many saw no frame for en0 before the next one */
++  uint32_t rx[2][AWDL_RX_N], miss[2];
++  uint32_t up[3][2];                   /* unicast frames of en0 by when they were handed to the hardware (outside stays, others, own): not acked, acked */
++  uint32_t tim[AWDL_TIM_N], tim_ms;    /* beacons; the longest time all of them said that frames are kept */
++  uint32_t idle_ms;                    /* the longest time something waited in the monitor ring and nothing was taken */
+ };
+ 
+ struct awdl_diag {
+@@ -58,7 +78,8 @@ struct awdl_diag {
+   struct awdl_diag_roc roc[AWDL_DIAG_ROCS];
+   uint32_t rocs;                       /* the last one is roc[(rocs - 1) % AWDL_DIAG_ROCS] */
+   bool open, folded;                   /* the last one still runs / is in the sums */
+-  uint64_t req_ms, ready_ms, exit_ms, end_ms;   /* of the last one; 0: not yet */
++  uint64_t req_ms, ready_ms, left_ms;  /* of the last one; 0: not yet. left: the first word that it leaves the channel, or without one its end */
++  uint32_t id;                         /* its scan id, 0 until it goes out */
+   struct awdl_diag_sum win, all;       /* since the last roc line / since the start */
+   uint32_t filter[3], filter_bad;
+   int filter_now, filter_rc;
+@@ -66,6 +87,15 @@ struct awdl_diag {
+   uint32_t frames, line_frames, tx_then, line_tx, beacons;
+   uint64_t data_ms, beacon_ms, tick_ms, line_ms, shot_ms, shot_refill_ms, event_refill_ms;
+   uint32_t turn, shots, stall_shots, events;
++  uint32_t mon[AWDL_RX_N];             /* AWDL_RX_PPDU to _DROP since the start; the driver's calls */
++  struct awdl_diag_rx seen, mark;      /* at the last tick; when the last stay was there, then when it was over */
++  uint64_t taken_ms, tim_since; unsigned aid;
++  struct { uint32_t n, bufs; uint64_t ms; } reap[2];   /* taken from the monitor ring, with so many receive buffers, and when last: at the end of a
++                                        * PPDU; by the worker's own look, awdl_drain() */
++  uint32_t reap_most; bool reaping;    /* the most that look found; it is under way */
++  uint32_t used, put, links, lost, no_room, old;      /* receive buffers taken with those, and new ones the hardware got for them; link descriptors
++                                        * that went back to it, from everywhere, and those that could not; looks that ended as there was no room for more of these; entries of an earlier association */
++  uint32_t signal[2];                  /* AWDL frames that came without a signal, and with one */
+   uint8_t bssid[6];                    /* of en0's access point. Under g_awdl_lock, as connected is in the gate */
+   bool connected, beacons_stop;        /* beacons_stop: the firmware also keeps beacons back while data flows */
+ };
+@@ -94,6 +124,62 @@ static bool awdl_diag_event(struct awdl_diag *d, uint64_t now) {
+   return false;
+ }
+ 
++static void awdl_diag_most(uint32_t *a, uint32_t *b, uint64_t v) { if (v > *a) *a = (uint32_t)v; if (v > *b) *b = (uint32_t)v; }
++
++/* ---- where en0's frames go ---- */
++
++void nw_awdl_diag_mpdu(int fate, unsigned bufs) {
++  if (g_awdl_ring.old) g_awdl_ring.old--;
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (!d) return;
++  d->reap[d->reaping].n++; d->reap[d->reaping].bufs += bufs; d->reap[d->reaping].ms = lx_now_ms();
++  d->mon[AWDL_RX_TAKEN]++;
++  if (fate != 1) d->mon[fate == 2 ? AWDL_RX_BACK : AWDL_RX_DROP]++;
++  d->old += fate == 3;
++}
++void nw_awdl_diag_link(int lost) {
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (d) ++*(lost ? &d->lost : &d->links);
++}
++static void awdl_diag_rx_now(const struct awdl_diag *d, struct awdl_diag_rx *now) {
++  memcpy(now->n, d->mon, sizeof(now->n));
++  now->links = d->links;
++  nw_wifi_rx_split(&now->n[AWDL_RX_REO], &now->wait, &now->owed);
++  now->n[AWDL_RX_EN0] = nw_wifi_stats.frames;
++}
++static void awdl_diag_mark(struct awdl_diag *d, struct awdl_diag_roc *r, unsigned at) {     /* 0 there, 1 left, 2 the first frame after it */
++  struct awdl_diag_rx now;
++  awdl_diag_rx_now(d, &now);
++  r->wait[at] = (int16_t)now.wait;
++  for (unsigned i = 0; at && i < AWDL_RX_N; i++) {
++    const uint32_t n = now.n[i] - d->mark.n[i];
++    r->rx[at - 1u][i] = n > 0xffffu ? 0xffffu : (uint16_t)n;
++  }
++  d->mark = now;
++}
++static int awdl_diag_tim(const uint8_t *f, size_t n, unsigned aid) {
++  for (size_t at = NW_IEEE80211_HDR_LEN + 12u; at + 2u <= n; at += 2u + f[at + 1u]) {
++    const unsigned len = f[at + 1u], byte = aid / 8u;
++    if (at + 2u + len > n) return AWDL_TIM_CUT;
++    if (f[at] != 5u) continue;
++    if (len < 4u || !aid) return AWDL_TIM_CUT;
++    const unsigned first = f[at + 4u] & 0xfeu;       /* the bitmap begins with this byte; what it leaves out is zero */
++    return byte >= first && byte - first < len - 3u && (f[at + 5u + byte - first] >> (aid & 7u) & 1u) ? AWDL_TIM_SET : AWDL_TIM_CLEAR;
++  }
++  return AWDL_TIM_NONE;
++}
++/* The driver asks when it hands a unicast frame of en0's to the hardware, and gives the answer back with what became of it. 0: nobody counts. */
++unsigned nw_awdl_diag_tx_when(void) {
++  const struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (!d) return 0u;
++  return !d->open || !d->ready_ms || d->left_ms ? 1u : d->roc[(d->rocs - 1u) % AWDL_DIAG_ROCS].home ? 3u : 2u;
++}
++void nw_awdl_diag_tx_done(unsigned when, int acked) {
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (!d || when - 1u > 2u) return;
++  d->win.up[when - 1u][acked != 0]++; d->all.up[when - 1u][acked != 0]++;
++}
++
+ /* ---- requests to stay on a channel ---- */
+ 
+ static void awdl_diag_add(struct awdl_diag_span *s, uint16_t v) {
+@@ -114,12 +200,14 @@ static void awdl_diag_fold_locked(struct awdl_diag *d) {   /* the last record wi
+     awdl_diag_add(&to[i]->beacon, r->beacon);
+     awdl_diag_add(&to[i]->data, r->data);
+     to[i]->end[r->end & 7u]++;
++    for (unsigned k = 0; k < AWDL_RX_N; k++) to[i]->rx[r->home][k] += r->rx[0][k];
++    to[i]->miss[r->home] += r->data == AWDL_DIAG_NEVER;
+   }
+ }
+ static struct awdl_diag_roc *awdl_diag_last(struct awdl_diag *d) {
+   return d->rocs ? &d->roc[(d->rocs - 1u) % AWDL_DIAG_ROCS] : NULL;
+ }
+-static void awdl_diag_begin(uint32_t freq_mhz, uint32_t home_mhz, uint32_t ask_ms) {
++static void awdl_diag_begin(uint32_t freq_mhz, uint32_t home_mhz, uint32_t ask_ms, int tried) {
+   struct awdl_diag *d = g_awdl_diag;
+   if (!d) return;
+   lx_shared_spin_lock(&g_awdl_lock);
+@@ -127,48 +215,61 @@ static void awdl_diag_begin(uint32_t freq_mhz, uint32_t home_mhz, uint32_t ask_m
+   struct awdl_diag_roc *r = &d->roc[d->rocs++ % AWDL_DIAG_ROCS];
+   memset(r, 0, sizeof(*r));
+   d->req_ms = lx_now_ms();
+-  d->ready_ms = d->exit_ms = d->end_ms = 0u;
++  d->ready_ms = d->left_ms = 0u; d->id = 0u;
+   d->open = true; d->folded = false;
+   r->seq = d->rocs; r->at_ms = (uint32_t)d->req_ms; r->gen = (uint16_t)d->gens;
+   r->freq = (uint16_t)freq_mhz; r->home = home_mhz != 0u && home_mhz == freq_mhz;
+   r->ask = (uint16_t)ask_ms;
+-  r->ready = r->dwell = r->beacon = r->data = (uint16_t)AWDL_DIAG_NEVER;
+-  r->on = r->off = -1;
++  r->ready = r->dwell = r->beacon = r->data = r->told = (uint16_t)AWDL_DIAG_NEVER;
++  r->on = r->off = r->tim = -1;
++  r->wait[0] = r->wait[1] = r->wait[2] = -1;
++  r->tried = (uint8_t)tried; r->join = (uint16_t)g_awdl_rescue.link;
+   lx_shared_spin_unlock(&g_awdl_lock);
+ }
+-static void awdl_diag_refused(int rc) {      /* the request did not go out: it left no record */
++/* The request failed. One that did not go out leaves no record. One that did (sent) is still the firmware's, though nobody waits: it may get
++ * to it yet, and the record stays open until the firmware tells its end. */
++static void awdl_diag_refused(int rc, bool sent) {
+   struct awdl_diag *d = g_awdl_diag;
+   if (!d || !d->rocs) return;
+   lx_shared_spin_lock(&g_awdl_lock);
++  if (sent) {
++    awdl_diag_last(d)->end = NW_ROC_END_START_TIMEOUT;
++    lx_shared_spin_unlock(&g_awdl_lock);
++    return;
++  }
+   d->rocs--;
+   d->open = false; d->folded = true;
+   d->win.refused++; d->all.refused++; d->refused_rc = rc;
+   lx_shared_spin_unlock(&g_awdl_lock);
+ }
+-static void awdl_diag_back_locked(struct awdl_diag *d, struct awdl_diag_roc *r, uint64_t now) {
+-  if (d->end_ms) return;
+-  uint64_t left = d->exit_ms ? d->exit_ms : now;    /* it left the channel before it said the scan is over */
+-  if (d->ready_ms) r->dwell = awdl_diag_ms(d->ready_ms, left);
+-  d->end_ms = now;
+-}
+-/* Every firmware scan event of a remain-on-channel request, also one that no request waits for any more. */
+-static void awdl_diag_scan(uint32_t type, uint32_t reason, uint32_t freq_mhz) {
++/* It leaves the channel now: the time and the counts are of this one moment. */
++static void awdl_diag_left_locked(struct awdl_diag *d, struct awdl_diag_roc *r, uint64_t now) {
++  if (d->left_ms) return;
++  if (d->ready_ms) r->dwell = awdl_diag_ms(d->ready_ms, now);
++  else awdl_diag_rx_now(d, &d->mark);
++  awdl_diag_mark(d, r, 1u);
++  d->left_ms = now;
++}
++/* Every firmware scan event of a remain-on-channel request, also one that no request waits for any more: that one is not about the last
++ * record, by its scan id. 0: the firmware does not return them, and it is taken for the last one's; if it does, it is somebody else's. */
++static void awdl_diag_scan(uint32_t type, uint32_t reason, uint32_t freq_mhz, uint32_t scan_id) {
+   struct awdl_diag *d = READ_ONCE(g_awdl_diag);
+   if (!d) return;
+   uint64_t now = lx_now_ms();
+   lx_shared_spin_lock(&g_awdl_lock);
+-  struct awdl_diag_roc *r = awdl_diag_last(d);
++  const bool ours = scan_id ? scan_id == d->id : !g_awdl_radio.there && !g_awdl_radio.ended;
++  struct awdl_diag_roc *r = ours ? awdl_diag_last(d) : NULL;
+   if (r && type == AWDL_FW_FOREIGN) {
+-    if (d->open && !d->ready_ms && r->freq == freq_mhz) { d->ready_ms = now; r->ready = awdl_diag_ms(d->req_ms, now); }
++    if (d->open && !d->ready_ms && r->freq == freq_mhz) { d->ready_ms = now; r->ready = awdl_diag_ms(d->req_ms, now); awdl_diag_mark(d, r, 0u); }
+   } else if (r && (type == AWDL_FW_BSS_CHAN || type == AWDL_FW_EXIT)) {
+-    if (d->open && d->ready_ms && !d->exit_ms) d->exit_ms = now;
++    if (d->open && d->ready_ms) awdl_diag_left_locked(d, r, now);
+   } else if (type == AWDL_FW_COMPLETED || type == AWDL_FW_DEQUEUED || type == AWDL_FW_START_FAILED) {
+-    if (r && d->open && r->fw == 0u) {
+-      awdl_diag_back_locked(d, r, now);
+-      r->fw = 1u; r->reason = (uint8_t)reason;
+-    } else {
+-      d->late++;
+-      if (r && !d->open && r->fw == 0u) { r->fw = 2u; r->reason = (uint8_t)reason; }
++    const bool waits = r && d->open && r->end == NW_ROC_END_NONE && r->fw == 0u;
++    if (!waits) d->late++;
++    if (r && r->fw == 0u) {
++      if (d->open) awdl_diag_left_locked(d, r, now);
++      if (!waits) d->open = false;
++      r->fw = waits ? 1u : 2u; r->reason = (uint8_t)reason; r->told = awdl_diag_ms(d->left_ms, now);
+     }
+   }
+   lx_shared_spin_unlock(&g_awdl_lock);
+@@ -180,7 +281,7 @@ static void awdl_diag_ended(unsigned reason) {   /* the engine is done with it:
+   lx_shared_spin_lock(&g_awdl_lock);
+   struct awdl_diag_roc *r = awdl_diag_last(d);
+   if (r && d->open) {
+-    awdl_diag_back_locked(d, r, now);
++    awdl_diag_left_locked(d, r, now);
+     r->end = (uint8_t)reason;
+     d->open = false;
+   }
+@@ -228,9 +329,14 @@ int nw_awdl_diag_gate(unsigned src, const uint8_t *frame, size_t len, uint32_t f
+       uint64_t now = lx_now_ms();
+       lx_shared_spin_lock(&g_awdl_lock);
+       if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {      /* our own access point's, on any channel */
++        const int tim = awdl_diag_tim(frame, len, d->aid);
++        d->win.tim[tim]++; d->all.tim[tim]++;
++        if (tim != AWDL_TIM_SET) d->tim_since = 0u;
++        else if (!d->tim_since) d->tim_since = now;
++        else awdl_diag_most(&d->win.tim_ms, &d->all.tim_ms, now - d->tim_since);
+         d->beacon_ms = now; d->beacons++;
+         struct awdl_diag_roc *r = awdl_diag_last(d);
+-        if (r && !d->folded && d->end_ms && r->beacon == AWDL_DIAG_NEVER) r->beacon = awdl_diag_ms(d->end_ms, now);
++        if (r && !d->folded && d->left_ms && r->beacon == AWDL_DIAG_NEVER) { r->beacon = awdl_diag_ms(d->left_ms, now); r->tim = (int8_t)tim; }
+       }
+       lx_shared_spin_unlock(&g_awdl_lock);
+     }
+@@ -300,6 +406,23 @@ static int awdl_diag_text_one(char *b, size_t n, const struct awdl_diag_roc *r)
+                   r->dwell == AWDL_DIAG_NEVER ? -1 : r->dwell, r->ask, r->end, r->fw, r->reason, r->on, r->on_rc, r->off, r->off_rc,
+                   r->switches, r->beacon == AWDL_DIAG_NEVER ? -1 : r->beacon, r->data == AWDL_DIAG_NEVER ? -1 : r->data);
+ }
++/* in: reo, ppdus, taken, given back, dropped, en0, while it was there; to: the same from when it left to the first frame for en0; told: from
++ * when it left to the firmware's word that it is over, -1 none came */
++static int awdl_diag_text_split(char *b, size_t n, const struct awdl_diag_roc *r) {
++  const uint16_t *i = r->rx[0], *t = r->rx[1];
++  return snprintf(b, n, "w %d/%d/%d in %u/%u/%u/%u/%u/%u to %u/%u/%u/%u/%u/%u tim %d try %u j%u told %d", r->wait[0], r->wait[1], r->wait[2], i[0], i[1],
++                  i[2], i[3], i[4], i[5], t[0], t[1], t[2], t[3], t[4], t[5], r->tim, r->tried, r->join,
++                  r->told == AWDL_DIAG_NEVER ? -1 : r->told);
++}
++static int awdl_diag_text_down(char *b, size_t n, const struct awdl_diag_sum *s, int wait) {
++  const uint32_t *k = s->rx[1];
++  return snprintf(b, n, "dl own r%u p%u t%u b%u x%u e%u none %u/%u wait %d idle %u", k[0], k[1], k[2], k[3], k[4], k[5], s->miss[1], s->home, wait,
++                  s->idle_ms);
++}
++static int awdl_diag_text_up(char *b, size_t n, const struct awdl_diag_sum *s) {
++  return snprintf(b, n, "ul home %u-%u away %u-%u own %u-%u tim %u/%u/%u/%u %u", s->up[0][1], s->up[0][0], s->up[1][1], s->up[1][0], s->up[2][1],
++                  s->up[2][0], s->tim[0], s->tim[1], s->tim[2], s->tim[3], s->tim_ms);
++}
+ static void awdl_diag_say(struct awdl_diag *d, const char *text) { lx_log(6, "awdl: d%u %s", ++d->line, text); }
+ /* A text of any length, broken at spaces. */
+ static void awdl_diag_say_long(struct awdl_diag *d, const char *tag, const char *text) {
+@@ -350,6 +473,16 @@ static void awdl_diag_stop(const struct nw_awdl_rx_ring *ring) {
+   awdl_diag_text_pro(b, sizeof(b), g); awdl_diag_say(d, b);
+ }
+ 
++/* What the monitor ring holds and what became of its descriptors, for the text and, in a silence, for the log. */
++static void awdl_diag_text_back(char *b, size_t n, const struct awdl_diag *d) {
++  snprintf(b, n, "mon back buffers %u of %u links %u lost %u owed %d no room %u old %u", d->put, d->used, d->seen.links, d->lost, d->seen.owed, d->no_room, d->old);
++}
++static void awdl_diag_say_back(const struct awdl_diag *d) {
++  char b[128];
++  awdl_diag_text_back(b, sizeof(b), d);
++  lx_log(4, "awdl: %s", b);
++}
++
+ /* ---- the receive side of en0 ---- */
+ 
+ static void awdl_diag_shot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool silent) {
+@@ -364,6 +497,8 @@ static void awdl_diag_shot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool
+   for (uint32_t i = d->rocs > 3u ? 3u : d->rocs; i > 0u; i--) {
+     awdl_diag_text_one(b, sizeof(b), &d->roc[(d->rocs - i) % AWDL_DIAG_ROCS]);
+     awdl_diag_say(d, b);
++    awdl_diag_text_split(b, sizeof(b), &d->roc[(d->rocs - i) % AWDL_DIAG_ROCS]);
++    awdl_diag_say_long(d, "s4", b);
+   }
+ }
+ static void awdl_diag_shoot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool silent) {
+@@ -388,7 +523,11 @@ static void awdl_diag_line(struct awdl_diag *d, uint64_t now, uint32_t tx) {
+   char b[160], rings[96];
+   const bool on = d->cur != &d->gen[AWDL_DIAG_GENS];
+   const unsigned turn = d->turn++ % 10u;
+-  if (!on || (turn & 1u) == 0u) {       /* every other line, and all of them while no runtime is there */
++  if (on && turn == 0u) {               /* since turn 3, as those of turns 1 to 3 */
++    awdl_diag_text_up(b, sizeof(b), &d->win);
++  } else if (on && turn == 2u) {
++    awdl_diag_text_down(b, sizeof(b), &d->win, d->seen.wait);
++  } else if (!on || (turn & 1u) == 0u) {       /* most other lines, and all of them while no runtime is there */
+     nw_wifi_rx_brief(rings, sizeof(rings));
+     snprintf(b, sizeof(b), "rx +%u tx +%u bcn %u %s", d->frames - d->line_frames, tx - d->line_tx,
+              d->beacon_ms ? (unsigned)(now - d->beacon_ms) : 0u, rings);
+@@ -427,15 +566,20 @@ static void awdl_diag_tick(const struct nw_awdl_rx_ring *ring) {
+     d->tx_then = nw_wifi_tx_enqueued();
+     lx_shared_spin_lock(&g_awdl_lock);
+     struct awdl_diag_roc *r = awdl_diag_last(d);
+-    if (r && !d->folded && d->end_ms && r->data == AWDL_DIAG_NEVER) r->data = awdl_diag_ms(d->end_ms, now);
++    if (r && !d->folded && d->left_ms && r->data == AWDL_DIAG_NEVER) { r->data = awdl_diag_ms(d->left_ms, now); awdl_diag_mark(d, r, 2u); }
+     lx_shared_spin_unlock(&g_awdl_lock);
+   }
++  const uint32_t taken = d->seen.n[AWDL_RX_TAKEN];
++  awdl_diag_rx_now(d, &d->seen);
++  if (d->seen.wait <= 0 || d->seen.n[AWDL_RX_TAKEN] != taken) d->taken_ms = now;
++  else awdl_diag_most(&d->win.idle_ms, &d->all.idle_ms, now - d->taken_ms);
+   if (now - d->tick_ms < AWDL_DIAG_TICK_MS) return;
+   d->tick_ms = now;
+   struct nw_wifi_status link;           /* a copy. nw_mainline_p2p_coex_get() would move the window that says how busy en0 is */
+   nw_wifi_status_get(&link);
+   lx_shared_spin_lock(&g_awdl_lock);
+   d->connected = link.state == NW_STA_UP;
++  d->aid = nw_wifi_aid();
+   memcpy(d->bssid, link.bssid, sizeof(d->bssid));
+   lx_shared_spin_unlock(&g_awdl_lock);
+   if (ring) awdl_diag_ring(ring);
+@@ -455,7 +599,7 @@ static void awdl_diag_on(void) {
+   d->folded = true;
+   d->shots = AWDL_DIAG_SHOTS; d->events = AWDL_DIAG_EVENTS;
+   d->shot_refill_ms = d->event_refill_ms = now;
+-  d->line_ms = d->tick_ms = d->data_ms = now;
++  d->line_ms = d->tick_ms = d->data_ms = d->taken_ms = now;
+   d->frames = d->line_frames = nw_wifi_stats.frames;
+   WRITE_ONCE(g_awdl_diag, d);
+   lx_log(6, "awdl: diag on, " NW_WUJI_SRC);
+@@ -480,10 +624,25 @@ size_t nw_wifi_awdl_diag_text(char *out, size_t cap) {
+                 radio.both, radio.early, radio.roc_id != 0u, radio.noid, radio.expired);
+   AWDL_DIAG_OUT("en0 join %u %s power %u silent %u held %u rejoined %u%s%s\n", g_awdl_rescue.link, g_awdl_rescue.up ? "up" : "down",
+                 g_awdl_rescue.power, g_awdl_rescue.silences, g_awdl_rescue.holds, g_awdl_rescue.rejoins, g_awdl_rescue.held ? ", stays held" : "",
+-                g_awdl_rescue.seen < 20u ? ", no rescue" : "");      /* its access point's beacons are not known: a silence would mean nothing */
++                g_awdl_rescue.seen < 20u && !g_awdl_rescue.held ? ", no rescue" : "");      /* its access point's beacons are not known: a silence would mean nothing */
++  AWDL_DIAG_OUT("try %d\n", __atomic_load_n(&g_awdl_try, __ATOMIC_RELAXED));
+   if (!d->open) awdl_diag_fold_locked(d);           /* in the copy only: the last one counts too */
+   awdl_diag_text_roc(b, sizeof(b), &d->all); AWDL_DIAG_OUT("%s\n", b);
+   awdl_diag_text_ret(b, sizeof(b), &d->all, d); AWDL_DIAG_OUT("%s\n", b);
++  for (unsigned i = 0; i < 3u; i++) {
++    const uint32_t *k = i ? d->all.rx[2u - i] : d->seen.n;
++    AWDL_DIAG_OUT("frames %s reo %u ppdus %u taken %u given back %u dropped %u en0 %u", i ? i == 1u ? "in own stays" : "in other stays" : "in all", k[0],
++                  k[1], k[2], k[3], k[4], k[5]);
++    if (i) AWDL_DIAG_OUT(", none after %u of %u\n", d->all.miss[2u - i], i == 1u ? d->all.home : d->all.off);
++    else AWDL_DIAG_OUT(", waiting %d, longest %u ms\n", d->seen.wait, d->all.idle_ms);
++  }
++  AWDL_DIAG_OUT("mon ring by status %u with %u buffers, last at %llu; by worker %u with %u buffers, last at %llu, most %u\n", d->reap[0].n,
++                d->reap[0].bufs, (unsigned long long)d->reap[0].ms, d->reap[1].n, d->reap[1].bufs, (unsigned long long)d->reap[1].ms, d->reap_most);
++  awdl_diag_text_back(b, sizeof(b), d); AWDL_DIAG_OUT("%s\n", b);
++  AWDL_DIAG_OUT("refill tries %u put %u of %u; signal known %u unknown %u\n", g_awdl_rescue.refills, g_awdl_rescue.put, g_awdl_rescue.wanted, d->signal[1], d->signal[0]);
++  AWDL_DIAG_OUT("sent acked/not: outside %u/%u own stays %u/%u other stays %u/%u; beacons kept %u nothing %u no tim %u cut %u, longest kept %u ms\n",
++                d->all.up[0][1], d->all.up[0][0], d->all.up[2][1], d->all.up[2][0], d->all.up[1][1], d->all.up[1][0], d->all.tim[0], d->all.tim[1],
++                d->all.tim[2], d->all.tim[3], d->all.tim_ms);
+   for (unsigned i = 0; i <= AWDL_DIAG_GENS; i++) {
+     const struct awdl_diag_gen *g = &d->gen[(d->gens + 1u + i) % AWDL_DIAG_GENS];   /* oldest first */
+     if (i == AWDL_DIAG_GENS) g = &d->gen[AWDL_DIAG_GENS];                            /* g0: without a runtime */
+@@ -497,8 +656,8 @@ size_t nw_wifi_awdl_diag_text(char *out, size_t cap) {
+   for (uint32_t i = d->rocs > AWDL_DIAG_ROCS ? AWDL_DIAG_ROCS : d->rocs; i > 0u; i--) {
+     const struct awdl_diag_roc *r = &d->roc[(d->rocs - i) % AWDL_DIAG_ROCS];
+     if (r->seq != d->rocs - i + 1u) continue;      /* its place went to a request that was refused */
+-    awdl_diag_text_one(b, sizeof(b), r);
+-    AWDL_DIAG_OUT("%s\n", b);
++    awdl_diag_text_one(b, sizeof(b), r); AWDL_DIAG_OUT("%s ", b);
++    awdl_diag_text_split(b, sizeof(b), r); AWDL_DIAG_OUT("%s\n", b);
+   }
+   kfree(d);
+   return o < cap ? o : cap - 1u;
+diff --git a/src/nw_awdl_proto.c b/src/nw_awdl_proto.c
+--- a/src/nw_awdl_proto.c
++++ b/src/nw_awdl_proto.c
+@@ -862,7 +862,6 @@ static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
+ 
+ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_ms) {
+   if (!proto) return;
+-  (void)now_ms;
+ 
+   struct nw_awdl_election_state best;
+   memset(&best, 0, sizeof(best));
+@@ -876,9 +875,10 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
+ 
+   const struct nw_awdl_peer *best_peer = NULL;
+   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+-    const struct nw_awdl_peer *p = &proto->peers[i];
++    struct nw_awdl_peer *p = &proto->peers[i];
++    if (now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS) p->rssi_dbm = 0;
+     if (!p->in_use || !p->has_election) continue;
+-    if (p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
++    if (p->rssi_dbm == 0 ? proto->measures : p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
+     if (!nw_p2p_mac_is_valid_unicast(p->election.master_addr)) continue;
+ 
+     struct nw_awdl_election_state cand = p->election;
+@@ -1203,7 +1203,10 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
+    * refresh peer liveness and parse any sync/service TLVs without counting as malformed. */
+ 
+   struct nw_awdl_peer *peer = find_or_alloc_peer(proto, meta->sa, now_ms);
+-  peer->rssi_dbm = meta->rssi_dbm;
++  if (meta->rssi_dbm != 0) {
++    peer->rssi_dbm = meta->rssi_dbm;
++    peer->rssi_ms = now_ms;
++  }
+   peer->last_freq_mhz = meta->freq_mhz;
+   peer->last_seen_ms = now_ms;
+   peer->last_rx_ts_us = meta->rx_ts_us;
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -61,6 +61,7 @@ struct tx_slot {
+ static struct tx_slot *tx_ring;
+ static unsigned tx_head, tx_tail, tx_count, tx_bytes, epoch;
+ static unsigned links;                     /* times en0 has been joined, also by a roam */
++static unsigned assocs;                    /* and times an access point has said yes, which comes before that */
+ static bool stopping;
+ static bool teardown_active;
+ static bool scan_ack_pending;
+@@ -267,7 +268,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+       sync_p2p_coex_locked();
+       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_REJECTED); return;
+     }
+-    status.state = NW_STA_KEYS;
++    status.state = NW_STA_KEYS; assocs++; nw_awdl_ring_joined();
+     const void *address = nw_control_get(view, NW_CONTROL_ATTR_BSSID, &length);
+     if (address && length == ETH_ALEN) memcpy(status.bssid, address, ETH_ALEN);
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_FREQUENCY, &value)) status.freq_mhz = value;
+@@ -787,6 +788,14 @@ int nw_mainline_link(unsigned *link, unsigned *power) {
+   lx_shared_spin_unlock(&boundary_lock);
+   return state;
+ }
++/* The number of en0's association, 0: it has none. *waits: it has no keys yet, and nothing else is under way. */
++unsigned nw_mainline_assoc(int *waits) {
++  lx_shared_spin_lock(&boundary_lock);
++  const unsigned n = stopping || status.state < NW_STA_KEYS ? 0u : assocs;
++  *waits = n && status.state == NW_STA_KEYS && radio.enabled && !radio.pending && !ui.operation && !teardown_active && !p2p_coex.scanning;
++  lx_shared_spin_unlock(&boundary_lock);
++  return n;
++}
+ /* This join looks alive, but nothing is received any more: ends it as NW_CONTROL_DISCONNECTED does, and the system joins again.
+  * 0 when it is another one by now, or something else is under way. */
+ int nw_mainline_link_dead(unsigned link) {
+diff --git a/src/nw_mainline.h b/src/nw_mainline.h
+--- a/src/nw_mainline.h
++++ b/src/nw_mainline.h
+@@ -20,6 +20,7 @@ struct nw_vdev_table *nw_mainline_p2p_vdevs(void);
+ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out);
+ /* For the watch over en0's receive side in nw_awdl_bridge.c; the wireless worker only. */
+ int nw_mainline_link(unsigned *link, unsigned *power);
++unsigned nw_mainline_assoc(int *waits);
+ int nw_mainline_link_dead(unsigned link);
+ struct nw_roc_engine *nw_mainline_p2p_roc(void);
+ #endif
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -9,11 +9,14 @@
+ #include "nw_mainline.h"
+ #include "nw_awdl_bridge.h"
+ #include "nw_wifi.h"
++#include "nw_cfg80211_control.h"
+ #include "nw_board.h"
+ #include "nw_events.h"
+ #include "nw_control_endpoint.h"
+ #include "pci.h"
+ #include "dp_cmn.h"
++#include "dp_rx.h"
++#include "wifi7/dp_mon.h"
+ #include <linux/mhi.h>
+ 
+ int ath12k_wifi7_pci_init(void);
+@@ -175,6 +178,41 @@ uint32_t nw_wifi_tx_enqueued(void) {
+   struct ath12k_dp *dp = ath12k_ab_to_dp(ath12k_ah_to_ar(g_hw->priv, 0)->ab); uint32_t n = 0;
+   for (int i = 0; i < DP_TCL_NUM_RING_MAX; i++) n += dp->device_stats.tx_enqueued[i];
+   return n; }
++/* Where a ring is written and read this moment, in entries, and how many lie between; -1: there is no such ring. Reads alone: the driver's own
++ * copy of the hardware's end stays as it is, whose change tells the reaper to wait for the descriptors. */
++static int ring_ends(struct ath12k_base *ab, struct dp_srng *r, u32 *head, u32 *tail) {
++  *head = *tail = 0; if (!r->vaddr) return -1;
++  const struct hal_srng *s = &ab->hal.srng_list[r->ring_id]; const bool dst = s->ring_dir == HAL_SRNG_DIR_DST;
++  const u32 hp = dst ? READ_ONCE(*s->u.dst_ring.hp_addr) : READ_ONCE(s->u.src_ring.hp), tp = dst ? READ_ONCE(s->u.dst_ring.tp) : READ_ONCE(*s->u.src_ring.tp_addr);
++  *head = hp / s->entry_size; *tail = tp / s->entry_size;
++  return (int)((hp >= tp ? hp - tp : hp + s->ring_size - tp) / s->entry_size); }
++/* Frames taken from the REO rings so far, what waits in the monitor destination ring, and the link descriptors on their way back that the
++ * hardware has not taken yet. */
++void nw_wifi_rx_split(uint32_t *reo, int *waiting, int *owed) {
++  *reo = 0; *waiting = *owed = -1; if (!g_hw) return;
++  struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++  for (int i = 0; i < 4; i++) *reo += dp->device_stats.reo_rx[i][0];
++  u32 h, t; *waiting = ring_ends(ab, &dp->rxdma_err_dst_ring[0], &h, &t); *owed = ring_ends(ab, &dp->wbm_desc_rel_ring, &h, &t); }
++/* Those two and the ring of receive buffers for the hardware, each as head/tail. */
++void nw_wifi_ring_ends(char *b, int n) {
++  b[0] = 0; if (!g_hw) return;
++  struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab); u32 h[3], t[3];
++  ring_ends(ab, &dp->rxdma_err_dst_ring[0], &h[0], &t[0]); ring_ends(ab, &dp->rx_refill_buf_ring.refill_buf_ring, &h[1], &t[1]); ring_ends(ab, &dp->wbm_desc_rel_ring, &h[2], &t[2]);
++  snprintf(b, n, "monitor %u/%u buffers %u/%u links %u/%u", h[0], t[0], h[1], t[1], h[2], t[2]); }
++/* Empties the monitor destination ring; how many entries that was. */
++int nw_wifi_mon_drain(void) { return g_hw ? ath12k_wifi7_dp_mon_drain(ath12k_ah_to_ar(g_hw->priv, 0)) : 0; }
++/* Receive buffers for a hardware that has none left, as many as their ring has room for (*want). They come from the descriptors that are free,
++ * 8192 at the start, so this ends by itself. How many it was. */
++int nw_wifi_rx_refill(int *want) {
++  LIST_HEAD(none); *want = 0; if (!g_hw) return 0;
++  struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++  if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) || (*want = ring_count(ab, &dp->rx_refill_buf_ring.refill_buf_ring, 0)) <= 0) { *want = 0; return 0; }
++  return ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &none, *want); }
++/* en0's association id, 0 while it has none. */
++unsigned nw_wifi_aid(void) {
++  struct net_device *dev = nw_cfg80211_primary();
++  struct ieee80211_vif *vif = dev && dev->ieee80211_ptr ? wdev_to_ieee80211_vif(dev->ieee80211_ptr) : NULL;
++  return vif && vif->cfg.assoc ? vif->cfg.aid : 0; }
+ void nw_wifi_rx_brief(char *b, int n) {
+   b[0] = 0; if (!g_hw) return;
+   struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+diff --git a/src/nw_wifi.h b/src/nw_wifi.h
+--- a/src/nw_wifi.h
++++ b/src/nw_wifi.h
+@@ -7,4 +7,9 @@ void nw_wifi_ring_state(char *b, int n);
+ void nw_wifi_rx_brief(char *b, int n);
+ void nw_wifi_rx_groups(char *b, int n);
+ uint32_t nw_wifi_tx_enqueued(void);
++void nw_wifi_rx_split(uint32_t *reo, int *waiting, int *owed);
++void nw_wifi_ring_ends(char *b, int n);
++int nw_wifi_mon_drain(void);
++int nw_wifi_rx_refill(int *want);
++unsigned nw_wifi_aid(void);
+ #endif

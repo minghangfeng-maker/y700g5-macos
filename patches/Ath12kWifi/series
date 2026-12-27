@@ -1,0 +1,23 @@
+# wuji patches to the Ath12kWifi component (pinned 1846d2d), applied in this order by
+# patches/Ath12kWifi/apply.py to the PREPARED tree out/ath12k-src (-p1, fuzz 0), i.e. after
+# tools/prepare.sh (which ends with the component's own tools/apply-ath12k-patches.py) and
+# before any object is compiled. prepare.sh rebuilds out/ath12k-src from deps/ each run, so
+# apply.py must run after every prepare.sh.
+0001-ath12k-wcn7860-peach.patch
+0002-ath12k-wcn7860-qdss-config.patch
+0003-ath12k-wcn7860-host-cap.patch
+0004-ath12k-awdl-rx-filter-qcc2072-layout.patch
+0005-ath12k-reg-single-pdev-freq-range.patch
+0006-ath12k-dp-rx-purge-incomplete-msdu.patch
+0007-ath12k-reg-complete-on-dropped-event.patch
+0008-ath12k-wcn7860-no-11d-offload-scan.patch
+0009-ath12k-station-power-save-switch.patch
+0010-ath12k-awdl-diagnostics.patch
+0011-ath12k-awdl-scan-ids.patch
+0012-ath12k-awdl-rx-filter-errors.patch
+0013-ath12k-mon-ring-to-its-end.patch
+0014-ath12k-awdl-uplink-by-stay.patch
+0015-ath12k-mhi-suspend-says-how-it-went.patch
+0016-ath12k-dp-bank-profiles-gone.patch
+0017-ath12k-dp-rx-group-peer-and-counts.patch
+0018-ath12k-qcc2072-mpdu-start-order.patch

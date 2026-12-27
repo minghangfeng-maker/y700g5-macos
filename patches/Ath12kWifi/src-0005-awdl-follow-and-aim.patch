@@ -1,0 +1,406 @@
+nw_awdl: follow the Apple devices' schedule, and send only when the other side is there
+
+Who is followed: a peer whose signal is not known stays a candidate. Only one that is known to be too weak is left out. Nearly every frame comes
+by the monitor ring, without a signal, and since src-0003 the first one that had any left everybody else out for good: seen on the tablet, which
+was its own master from then on, with the default schedule of a country it is not in.
+The country: the one the followed device tells goes before the driver's, stands until the radio goes off, and gives way only to another one told
+for 30 s on end. nw_wifi_awdl_country_get() is what goes on air, for package/WifiAwdl.cpp.
+Unicast data: by the peer's own schedule as long as that is not older than 5 s, whether it shares a slot with ours or not; to anybody else on the
+social channels of the country only. In the "ua" line the first number of txd less the third is what went out blind.
+The table of peers: one we had unicast data with in the last 30 s stays, though it is not followed once it has been silent for 5 s. When the
+table is full, the oldest goes that is neither followed nor has data with us.
+China's default schedule leaves slot 3 out: no Mac is on channel 149 then.
+
+diff --git a/include/nw_awdl_bridge.h b/include/nw_awdl_bridge.h
+--- a/include/nw_awdl_bridge.h
++++ b/include/nw_awdl_bridge.h
+@@ -27,6 +27,10 @@ void nw_awdl_bridge_shutdown(void);
+ typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int mode);
+ void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
+ void nw_awdl_bridge_notify_country(const char cc[2]);
++/* The country that goes on air (TLV 0x0C), or would: what the board tells the system has to be the same. "XX": not known. */
++void nw_wifi_awdl_country_get(char cc[2]);
++int nw_wifi_awdl_busy(void);
++void nw_awdl_park_drain(void);
+ 
+ /* Lock-free fast-path predicates called by patched ath12k TX/RX/ROC paths. */
+ int nw_awdl_bridge_is_active(void);
+@@ -120,7 +124,7 @@ struct nw_awdl_ua_stats {
+   uint32_t rxd_self_retry, rxd_self_dup;    /* self-addressed frames with the Retry bit / repeating SA + sequence */
+   uint8_t rxd_self_last_sa[3];              /* first 3 bytes of the last self-addressed frame's SA */
+   uint32_t txd_uc, txd_group;               /* AWDL data frames submitted */
+-  uint32_t txd_uc_peer_on;                  /* unicast submits whose destination's own sequence is on the TX channel */
++  uint32_t txd_uc_peer_on;                  /* unicast submits whose destination's own sequence is on the TX channel; the rest of txd_uc went out blind */
+   uint32_t txc[NW_AWDL_TXC_CLASSES][NW_AWDL_TXC_BUCKETS];
+   uint32_t roc_lat_n, roc_lat_sum_ms;       /* ROC request to firmware-ready, cumulative */
+   uint32_t roc_lat_max_ms;                  /* largest since the last diag line */
+diff --git a/include/nw_awdl_proto.h b/include/nw_awdl_proto.h
+--- a/include/nw_awdl_proto.h
++++ b/include/nw_awdl_proto.h
+@@ -49,7 +49,8 @@ extern "C" {
+ #define NW_AWDL_OMIT_VERSION         0x20u
+ #define NW_AWDL_OMIT_SERVICE_TLVS    0x40u
+ #define NW_AWDL_OMIT_HT_CAPS         0x80u
+-#define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
++#define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout; so long its channel sequence stands as well */
++#define NW_AWDL_DATA_KEEP_MS             30000u   /* one we exchanged unicast data with stays in the table so long, silent or not */
+ #define NW_AWDL_ESCALATION_HOLD_MS       1200u    /* Hold 5 GHz data slots after SYN/TLS/QUIC/burst */
+ #define NW_AWDL_ESCALATION_BURST_WIN_MS  250u     /* Small-frame TX burst window */
+ #define NW_AWDL_ESCALATION_BURST_PKTS    3u       /* Min small data packets in window to escalate */
+@@ -164,6 +165,8 @@ struct nw_awdl_peer {
+   uint16_t social_channel_map;
+   char country_code[2];
+   uint8_t chanseq[NW_AWDL_CHANSEQ_LEN];
++  uint64_t last_chanseq_ms;    /* when it was told */
++  uint64_t last_data_ms;       /* last unicast data to or from it; 0: none */
+   bool has_chanseq;
+   bool has_election;
+   bool has_service_params;
+@@ -215,7 +218,6 @@ struct nw_awdl_proto_stats {
+ 
+ struct nw_awdl_proto {
+   bool enabled;
+-  bool measures;         /* this radio tells the signal of AWDL frames at all. While it never has, nobody is left out for not having one */
+   bool sync_enabled;
+   uint32_t oper_mode;
+   uint8_t self_mac[6];
+@@ -291,11 +293,11 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
+ uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us);
+ /* Unclamped milliseconds remaining in the current 64 TU slot at host time now_us (0..66). */
+ uint32_t nw_awdl_proto_slot_remaining_ms(const struct nw_awdl_proto *proto, uint64_t now_us);
+-/* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown or off. */
++/* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown, too old or off. */
+ uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us);
+-/* True when a frame to da can be sent on freq_mhz at now_us: multicast, unknown peer, or peers without
+- * any shared slot in our schedule are always ready; otherwise requires peer->chanseq to stay on freq_mhz
+- * for at least 6 ms from now_us so unicast TX does not fire across a peer channel-hop boundary. */
++/* True when a frame to da can be sent on freq_mhz at now_us: multicast always; to a peer whose sequence we have heard
++ * within NW_AWDL_PEER_EXPIRY_MS only while that keeps it on freq_mhz, for 8 ms from now_us at least, so unicast TX does
++ * not fire across a peer channel-hop boundary; to anybody else on the social channels of our country. */
+ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                       uint32_t freq_mhz, uint64_t now_us);
+ bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
+diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -61,6 +61,7 @@
+ #define NW_AWDL_DISCOVERY_BOOST_MS    3000u
+ #define NW_AWDL_DIAG_INTERVAL_MS      30000u
+ #define NW_AWDL_UC_HOLD_MAX_MS        700u
++#define NW_AWDL_COUNTRY_SWITCH_MS     30000u
+ #define NW_AWDL_DATA_RX_DEDUP_SLOTS   16u
+ #define NW_AWDL_TX_INFLIGHT_CAP       3u
+ #define NW_AWDL_TX_INFLIGHT_STALE_US  80000ULL
+@@ -229,7 +230,8 @@ static struct {
+   uint32_t there, ended, both, early, noid;   /* of roc_n stays: on their channel; over; first the one and then the other; over without the
+                                         * one, as we had called them back. Each by its own id and counted once. Events of stays without one */
+   uint32_t expired;               /* frames of awdl0 that waited too long for a stay */
+-  bool measures;                  /* the signal of an AWDL frame has been told, once at least */
++  char cc[2], other_cc[2];        /* the country the one we follow told, 0: none; another one it tells now */
++  uint64_t other_cc_ms;           /* since when, on end */
+   uint64_t roc_ms;                /* when the last one went out */
+   uint64_t roc_until_ms;          /* when we stop waiting for it; 0: not waiting */
+   uint64_t stop_ms;               /* a runtime stopped then, and nothing is said about it yet; 0: none */
+@@ -285,6 +287,25 @@ void nw_awdl_bridge_notify_country(const char cc[2]) {
+   lx_shared_spin_unlock(&g_awdl_lock);
+ }
+ 
++/* The country of the Apple device we follow goes before the driver's, which the firmware may have wrong. Once told it stands until the radio
++ * goes off, or until the one we follow has told the same other one for so long. Both under g_awdl_lock. */
++static const char *awdl_country_locked(void) { return g_awdl_radio.cc[0] ? g_awdl_radio.cc : g_awdl_country; }
++static void awdl_learn_country_locked(const struct nw_awdl_proto *p, uint64_t now_ms) {
++  const char *cc = NULL;
++  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; i++)
++    if (p->peers[i].in_use && memcmp(p->peers[i].mac, p->election.sync_addr, 6u) == 0) cc = p->peers[i].country_code;
++  if (!cc || !cc[0] || memcmp(cc, "XX", 2u) == 0 || memcmp(cc, g_awdl_radio.cc, 2u) == 0) { g_awdl_radio.other_cc[0] = 0; return; }
++  if (memcmp(cc, g_awdl_radio.other_cc, 2u) != 0) { memcpy(g_awdl_radio.other_cc, cc, 2u); g_awdl_radio.other_cc_ms = now_ms; }
++  if (g_awdl_radio.cc[0] && now_ms - g_awdl_radio.other_cc_ms < NW_AWDL_COUNTRY_SWITCH_MS) return;
++  memcpy(g_awdl_radio.cc, cc, 2u);
++}
++void nw_wifi_awdl_country_get(char cc[2]) {
++  awdl_lock_ensure();
++  lx_shared_spin_lock(&g_awdl_lock);
++  memcpy(cc, g_awdl_rt ? g_awdl_rt->proto.country_code : awdl_country_locked(), 2u);
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++
+ static void awdl_notify_bt_coex(int active) {
+   void (*cb)(int) = NULL;
+   int norm = active ? 1 : 0;
+@@ -1322,8 +1343,7 @@ static void awdl_apply_config_if_needed(void) {
+     rt->proto.election.master_metric = NW_AWDL_BRIDGE_SELF_METRIC;
+     char cc[2];
+     lx_shared_spin_lock(&g_awdl_lock);
+-    cc[0] = g_awdl_country[0];
+-    cc[1] = g_awdl_country[1];
++    memcpy(cc, awdl_country_locked(), 2u);
+     lx_shared_spin_unlock(&g_awdl_lock);
+     rt->last_country[0] = cc[0];
+     rt->last_country[1] = cc[1];
+@@ -1470,11 +1490,18 @@ static void awdl_quiesce_p2p_device(unsigned reason) {
+ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
+   awdl_quiesce_p2p_device(reason);
+   if (reason == NW_ROC_END_PREEMPT_SLEEP) {      /* the radio goes off next, and any stay with it: over, but nobody saw it home */
+-    const struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
++    lx_shared_spin_lock(&g_awdl_lock);
++    struct nw_awdl_runtime *rt = g_awdl_rt;
+     const bool owes = g_awdl_radio.roc_id || g_awdl_radio.roc_lost || g_awdl_radio.filter_owed || (rt && rt->rx_filter_mode != 0);
+     if (owes && (rt || g_awdl_radio.stop_ms)) g_awdl_radio.cut_off = true;      /* else the stop it belongs to has been reported */
+-    lx_shared_spin_lock(&g_awdl_lock);
+     g_awdl_radio.roc_id = 0u; g_awdl_radio.roc_lost = false; g_awdl_radio.roc_until_ms = 0u;
++    g_awdl_radio.cc[0] = g_awdl_radio.other_cc[0] = 0;       /* it may be another country when it comes back */
++    if (rt) {                 /* nothing that was heard before may tell the old one again */
++      nw_awdl_rx_ring_flush(&rt->mgmt_rx);
++      for (size_t i = 0; i < NW_AWDL_MAX_PEERS; i++) rt->proto.peers[i].country_code[0] = 0;
++      memcpy(rt->last_country, g_awdl_country, 2u);
++      nw_awdl_proto_set_country(&rt->proto, g_awdl_country);
++    }
+     lx_shared_spin_unlock(&g_awdl_lock);
+   }
+ }
+@@ -1785,6 +1812,10 @@ void nw_awdl_bridge_step(void) {
+   /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
+   nw_awdl_bridge_drain_scan_events();
+ 
++  struct nw_sta_coex_state coex;
++  nw_mainline_p2p_coex_get(&coex);
++  if (!coex.radio_enabled) nw_awdl_rx_ring_flush(&rt->mgmt_rx);      /* heard before it went off, or on its way off */
++
+   /* 2. Drain captured AWDL Action frames into protocol engine and board callback. */
+   struct nw_awdl_rx_meta meta;
+   size_t flen = 0;
+@@ -1804,8 +1835,6 @@ void nw_awdl_bridge_step(void) {
+     }
+     uint64_t sync_before = rt->proto.sync_rx_seq;
+     if (g_awdl_diag && !is_self) g_awdl_diag->signal[meta.rssi_dbm != 0]++;
+-    if (meta.rssi_dbm != 0 && !is_self) g_awdl_radio.measures = true;
+-    rt->proto.measures = g_awdl_radio.measures;
+     (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
+     action_rx_cb = g_awdl_events.action_rx;
+     awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
+@@ -1844,8 +1873,6 @@ void nw_awdl_bridge_step(void) {
+     if (rx_cb && elen >= 14u) rx_cb(rt->decap_scratch, elen);
+   }
+ 
+-  struct nw_sta_coex_state coex;
+-  nw_mainline_p2p_coex_get(&coex);
+   uint32_t active_home_freq = (coex.connected && coex.home_freq_mhz != 0u) ? coex.home_freq_mhz : 0u;
+ 
+   /* 4. Sync live regulatory country code, expire stale peers, evaluate current
+@@ -1881,8 +1908,9 @@ void nw_awdl_bridge_step(void) {
+   void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
+   struct nw_wifi_awdl_status snap;
+   lx_shared_spin_lock(&g_awdl_lock);
+-  live_cc[0] = g_awdl_country[0];
+-  live_cc[1] = g_awdl_country[1];
++  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);        /* first: who is gone tells no country */
++  if (coex.radio_enabled) awdl_learn_country_locked(&rt->proto, now_ms);
++  memcpy(live_cc, awdl_country_locked(), 2u);
+   if (live_cc[0] >= 'A' && live_cc[0] <= 'Z' && live_cc[1] >= 'A' && live_cc[1] <= 'Z' &&
+       !(live_cc[0] == 'X' && live_cc[1] == 'X') &&
+       (live_cc[0] != rt->last_country[0] || live_cc[1] != rt->last_country[1])) {
+@@ -1896,7 +1924,6 @@ void nw_awdl_bridge_step(void) {
+     rt->last_home_freq_mhz = active_home_freq;
+     rt->idle_sweep_count = 0u;
+   }
+-  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);
+   peer_count = rt->proto.peer_count;
+   idle_unique_offchans = awdl_idle_unique_offchan_count(rt->proto.idle_chanseq, active_home_freq);
+   escalated = nw_awdl_proto_is_escalated(&rt->proto, now_ms);
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -626,6 +626,8 @@ size_t nw_wifi_awdl_diag_text(char *out, size_t cap) {
+                 g_awdl_rescue.power, g_awdl_rescue.silences, g_awdl_rescue.holds, g_awdl_rescue.rejoins, g_awdl_rescue.held ? ", stays held" : "",
+                 g_awdl_rescue.seen < 20u && !g_awdl_rescue.held ? ", no rescue" : "");      /* its access point's beacons are not known: a silence would mean nothing */
+   AWDL_DIAG_OUT("try %d\n", __atomic_load_n(&g_awdl_try, __ATOMIC_RELAXED));
++  char cc[2]; nw_wifi_awdl_country_get(cc);
++  AWDL_DIAG_OUT("country %c%c, driver %c%c\n", cc[0], cc[1], g_awdl_country[0], g_awdl_country[1]);
+   if (!d->open) awdl_diag_fold_locked(d);           /* in the copy only: the last one counts too */
+   awdl_diag_text_roc(b, sizeof(b), &d->all); AWDL_DIAG_OUT("%s\n", b);
+   awdl_diag_text_ret(b, sizeof(b), &d->all, d); AWDL_DIAG_OUT("%s\n", b);
+diff --git a/src/nw_awdl_proto.c b/src/nw_awdl_proto.c
+--- a/src/nw_awdl_proto.c
++++ b/src/nw_awdl_proto.c
+@@ -132,11 +132,11 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
+   /* Match Apple AWDL slot alignment (verified against macOS 27.3 IO80211AWDLPeer
+    * updateNumOfOverlapSlots & live CN/US captures):
+    *   slot 8 = 2.4 GHz ch 6 across all regions;
+-   *   slots 0, 2, 10 (idle) / 0..3, 9..11 (active) = 5 GHz social channels.
++   *   slots 0, 2, 10 (idle) / 0..3, 9..11 (active) = 5 GHz social channels. Not slot 3 in China: no Mac is on ch 149 then.
+    * This guarantees non-zero overlap slots with Apple peers in Low Power and
+    * Discovery schedules even before the first peer frame triggers Master sync. */
+   if (is_country_cn(proto->country_code)) {
+-    /* China (CN): ch 6 (slot 8) + ch 149 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
++    /* China (CN): ch 6 (slot 8) + ch 149 (slots 0, 2, 10 idle; 0..2, 9..11 active). */
+     proto->idle_chanseq[0] = 149u;
+     proto->idle_chanseq[2] = 149u;
+     proto->idle_chanseq[8] = 6u;
+@@ -145,7 +145,6 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
+     proto->active_chanseq[0] = 149u;
+     proto->active_chanseq[1] = 149u;
+     proto->active_chanseq[2] = 149u;
+-    proto->active_chanseq[3] = 149u;
+     proto->active_chanseq[8] = 6u;
+     proto->active_chanseq[9] = 149u;
+     proto->active_chanseq[10] = 149u;
+@@ -532,14 +531,19 @@ uint32_t nw_awdl_proto_slot_remaining_ms(const struct nw_awdl_proto *proto, uint
+   return (uint32_t)((NW_AWDL_SLOT_US - off_us + 500u) / 1000u);
+ }
+ 
+-uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us) {
+-  if (!proto || !mac) return 0u;
++/* The peer, if it has told us within the last seconds when it is on which channel. */
++static const struct nw_awdl_peer *timed_peer(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us) {
+   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+     const struct nw_awdl_peer *p = &proto->peers[i];
+-    if (!p->in_use || !p->has_chanseq || memcmp(p->mac, mac, 6u) != 0) continue;
+-    return p->chanseq[nw_awdl_proto_slot_at(proto, now_us)];
++    if (p->in_use && p->has_chanseq && memcmp(p->mac, mac, 6u) == 0 &&
++        now_us / 1000u < p->last_chanseq_ms + NW_AWDL_PEER_EXPIRY_MS) return p;
+   }
+-  return 0u;
++  return NULL;
++}
++
++uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us) {
++  const struct nw_awdl_peer *peer = proto && mac ? timed_peer(proto, mac, now_us) : NULL;
++  return peer ? peer->chanseq[nw_awdl_proto_slot_at(proto, now_us)] : 0u;
+ }
+ 
+ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
+@@ -547,26 +551,10 @@ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const u
+   if (!proto || !da || (da[0] & 0x01u) != 0u) return true;
+   uint8_t ch = nw_awdl_freq_to_chan(freq_mhz);
+   if (ch == 0u) return false;
+-  const struct nw_awdl_peer *peer = NULL;
+-  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+-    if (proto->peers[i].in_use && memcmp(proto->peers[i].mac, da, 6u) == 0) {
+-      peer = &proto->peers[i];
+-      break;
+-    }
+-  }
+-  if (!peer || !peer->has_chanseq) return true;
+-  bool has_common = false;
+-  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+-    uint8_t pch = peer->chanseq[i];
+-    if (pch != 0u && (pch == proto->active_chanseq[i] || pch == proto->idle_chanseq[i])) {
+-      has_common = true;
+-      break;
+-    }
+-  }
+-  if (!has_common) return true;
+-  uint8_t s_now = nw_awdl_proto_slot_at(proto, now_us);
+-  uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 8000ULL);
+-  return peer->chanseq[s_now] == ch && peer->chanseq[s_end] == ch;
++  const struct nw_awdl_peer *peer = timed_peer(proto, da, now_us);
++  if (!peer) return is_country_social_channel(proto, ch);
++  return peer->chanseq[nw_awdl_proto_slot_at(proto, now_us)] == ch &&
++         peer->chanseq[nw_awdl_proto_slot_at(proto, now_us + 8000ULL)] == ch;
+ }
+ 
+ /* Which of our slots (current one +-2) the sender's own sequence puts on the channel this frame arrived on. */
+@@ -604,6 +592,10 @@ static struct nw_awdl_peer *find_peer(struct nw_awdl_proto *proto, const uint8_t
+   return NULL;
+ }
+ 
++static bool peer_has_data(const struct nw_awdl_peer *p, uint64_t now_ms) {
++  return p->last_data_ms != 0u && now_ms < p->last_data_ms + NW_AWDL_DATA_KEEP_MS;
++}
++
+ static bool note_eth_escalation(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len,
+                                 uint64_t now_ms, bool allow_small_burst) {
+   if (!proto || !proto->enabled || !eth || len < 14u + 40u) {
+@@ -617,6 +609,9 @@ static bool note_eth_escalation(struct nw_awdl_proto *proto, const uint8_t *eth,
+   if ((ip6[0] >> 4) != 6u) {
+     return false;
+   }
++  struct nw_awdl_peer *peer = find_peer(proto, eth);
++  if (!peer) peer = find_peer(proto, eth + 6u);
++  if (peer && (eth[0] & 0x01u) == 0u) peer->last_data_ms = now_ms;
+   uint16_t ip6_plen = get_be16(ip6 + 4u);
+   uint8_t next_hdr = ip6[6];
+   size_t l4_off = 14u + 40u;
+@@ -684,8 +679,6 @@ static bool note_eth_escalation(struct nw_awdl_proto *proto, const uint8_t *eth,
+     if (until > proto->escalate_until_ms) {
+       proto->escalate_until_ms = until;
+     }
+-    struct nw_awdl_peer *peer = find_peer(proto, eth);
+-    if (!peer) peer = find_peer(proto, eth + 6u);
+     if (peer) {
+       peer->escalate_until_ms = until;
+     }
+@@ -714,11 +707,14 @@ static struct nw_awdl_peer *find_or_alloc_peer(struct nw_awdl_proto *proto, cons
+     }
+   }
+   if (!victim) {
+-    /* Evict oldest peer if full. */
+-    victim = &proto->peers[0];
+-    for (size_t i = 1; i < NW_AWDL_MAX_PEERS; ++i) {
+-      if (proto->peers[i].last_seen_ms < victim->last_seen_ms) {
+-        victim = &proto->peers[i];
++    /* Full: the oldest goes that we neither follow nor have data with, else the oldest we do not follow. */
++    unsigned least = 0u;
++    for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
++      struct nw_awdl_peer *p = &proto->peers[i];
++      const unsigned worth = (memcmp(p->mac, proto->election.sync_addr, 6u) == 0 ? 2u : 0u) + (peer_has_data(p, now_ms) ? 1u : 0u);
++      if (!victim || worth < least || (worth == least && p->last_seen_ms < victim->last_seen_ms)) {
++        victim = p;
++        least = worth;
+       }
+     }
+     if (proto->peer_count > 0u) proto->peer_count--;
+@@ -743,7 +739,6 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
+   if (enc == NW_AWDL_CHANSEQ_ENC_SIMPLE && l >= (size_t)(6u + cnt)) {
+     memset(peer->chanseq, 0, sizeof(peer->chanseq));
+     memcpy(peer->chanseq, v + 6u, cnt);
+-    peer->has_chanseq = true;
+   } else if ((enc == NW_AWDL_CHANSEQ_ENC_LEGACY || enc == NW_AWDL_CHANSEQ_ENC_OPCLASS) &&
+              l >= (size_t)(6u + cnt * 2u)) {
+     /* 2-byte entries: {chan, opclass} (enc=3) or {chan, flags} (enc=1) */
+@@ -751,8 +746,11 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
+     for (uint8_t i = 0; i < cnt; ++i) {
+       peer->chanseq[i] = v[6u + (size_t)i * 2u];
+     }
+-    peer->has_chanseq = true;
++  } else {
++    return;
+   }
++  peer->has_chanseq = true;
++  peer->last_chanseq_ms = peer->last_seen_ms;
+ }
+ 
+ static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
+@@ -878,7 +876,9 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
+     struct nw_awdl_peer *p = &proto->peers[i];
+     if (now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS) p->rssi_dbm = 0;
+     if (!p->in_use || !p->has_election) continue;
+-    if (p->rssi_dbm == 0 ? proto->measures : p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
++    if (now_ms >= p->last_seen_ms + NW_AWDL_PEER_EXPIRY_MS) continue;       /* kept for its data only */
++    /* Most frames come without a signal: that says nothing against the peer. */
++    if (p->rssi_dbm != 0 && p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
+     if (!nw_p2p_mac_is_valid_unicast(p->election.master_addr)) continue;
+ 
+     struct nw_awdl_election_state cand = p->election;
+@@ -1240,17 +1240,20 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
+ uint32_t nw_awdl_proto_expire_peers(struct nw_awdl_proto *proto, uint64_t now_ms) {
+   if (!proto) return 0u;
+   uint32_t expired = 0u;
++  bool silent = false;
+   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+     if (!proto->peers[i].in_use) continue;
+     if (now_ms >= proto->peers[i].last_seen_ms &&
+         (now_ms - proto->peers[i].last_seen_ms) >= NW_AWDL_PEER_EXPIRY_MS) {
++      silent = true;
++      if (peer_has_data(&proto->peers[i], now_ms)) continue;
+       memset(&proto->peers[i], 0, sizeof(proto->peers[i]));
+       if (proto->peer_count > 0u) proto->peer_count--;
+       proto->stats.peers_expired++;
+       expired++;
+     }
+   }
+-  if (expired > 0u) {
++  if (silent) {
+     nw_awdl_proto_recompute_election(proto, now_ms);
+   }
+   return expired;

@@ -1,0 +1,27 @@
+ath12k: a TX bank is given back also when the table is gone
+
+ath12k_dp_deinit_bank_profiles() frees the table when the firmware stops or fails to start. A vdev that is torn down after that gave its bank back
+through a null pointer; one that never got a bank wrote behind the table. After the free the table counts as empty, so a new vdev is told that there
+is no bank, as when all are in use. (Ath12kWifi 24e29df)
+
+--- a/dp.c
++++ b/dp.c
+@@ -388,7 +388,9 @@
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
+ {
+ 	spin_lock_bh(&dp->tx_bank_lock);
+-	dp->bank_profiles[bank_id].num_users--;
++	/* the table goes with the firmware's stop, before the last vdev may */
++	if (dp->bank_profiles && bank_id < dp->num_bank_profiles && dp->bank_profiles[bank_id].num_users)
++		dp->bank_profiles[bank_id].num_users--;
+ 	spin_unlock_bh(&dp->tx_bank_lock);
+ }
+ 
+@@ -398,6 +400,7 @@
+ 
+ 	kfree(dp->bank_profiles);
+ 	dp->bank_profiles = NULL;
++	dp->num_bank_profiles = 0;
+ }
+ 
+ static int ath12k_dp_init_bank_profiles(struct ath12k_base *ab)

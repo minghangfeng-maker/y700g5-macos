@@ -1,0 +1,675 @@
+awdl: a record of what AWDL does with the radio
+
+For the log (one timed line in 10 s, event lines and captures on a budget) and for kern.unixnu_awdl_diag: each request to stay on
+a channel (asked, there after, stayed, how it ended, first beacon and first frame after it), each switch of the receive filter with
+the driver's answer, action frames gate by gate and per runtime, and the state of the receive side when en0 hears nothing. Set up by
+nw_wifi_awdl_set_events(), which the board calls with boot-arg awdl=1 only. Nothing about how AWDL behaves changes.
+
+diff --git a/include/nw_awdl_bridge.h b/include/nw_awdl_bridge.h
+--- a/include/nw_awdl_bridge.h
++++ b/include/nw_awdl_bridge.h
+@@ -36,6 +36,13 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
+  * Both return immediately with zero locking when AWDL is disabled. */
+ void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
+                              int is_completed, int is_error);
++/* Every firmware scan event of a remain-on-channel request as it comes (WMI event type and reason), also one that ath12k no longer
++ * waits for. Before the call above, if there is one for it. */
++void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz);
++/* For the record in src/nw_awdl_diag.h: every frame at the entry points numbered there. The gate answers what
++ * nw_awdl_is_action_frame() answers. */
++int nw_awdl_diag_gate(unsigned src, const uint8_t *frame, size_t len, uint32_t freq_mhz);
++void nw_awdl_diag_early(unsigned src, int bad_fcs, int bad_shape);
+ /* WMI mgmt TX completion of a P2P_DEVICE frame: status as reported by firmware, frame = the 802.11 frame sent
+  * (may be NULL, then only the totals are counted). */
+ void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len);
+diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -23,6 +23,8 @@
+ #include "nw_p2p_awdl.h"
+ #include "nw_awdl_proto.h"
+ #include "nw_awdl_bridge.h"
++#include "nw_wifi.h"
++#include "nw_wuji_src.h"
+ 
+ #define NW_AWDL_DATA_RING_SLOTS       64u
+ #define NW_AWDL_TX_RING_SLOTS         128u
+@@ -206,6 +208,8 @@ static void awdl_lock_ensure(void) {
+   }
+ }
+ 
++#include "nw_awdl_diag.h"
++
+ void nw_awdl_bridge_notify_country(const char cc[2]) {
+   if (!cc) return;
+   if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return;
+@@ -292,6 +296,7 @@ static void awdl_hw_set_rx_filter(struct nw_awdl_runtime *rt, int mode) {
+   void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
+   if (fn) {
+     int rc = fn(ctx, mode);
++    awdl_diag_filter(mode, rc);
+     if (rc != 0) {
+       lx_log(4, "awdl: hw rx filter(%d) failed: %d", mode, rc);
+       return;
+@@ -458,6 +463,7 @@ static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *de
+   rt->hw_roc_req_ms = rt->hw_roc_start_ms;
+   rt->hw_roc_req_dwell_ms = dwell;
+   rt->hw_roc_cancel_needed = false;
++  awdl_diag_begin(desc->freq_mhz, rt->last_home_freq_mhz, dwell);
+   rtnl_lock();
+   wiphy_lock(&rdev->wiphy);
+   wiphy_work_flush(&rdev->wiphy, NULL);
+@@ -475,6 +481,7 @@ static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *de
+     rt->hw_roc_req_dwell_ms = 0u;
+     rt->hw_roc_slot_end_ms = 0u;
+     rt->roc_errs++;
++    awdl_diag_refused(rc);
+     return rc;
+   }
+ 
+@@ -566,9 +573,9 @@ static int awdl_hw_stop_roc_cb(void *ctx, uint8_t vdev_id, uint32_t scan_id) {
+ static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
+                                  uint32_t home_freq_mhz, enum nw_roc_end_reason reason) {
+   (void)cookie;
+-  (void)reason;
+   struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
+   if (!rt) return;
++  awdl_diag_ended(reason);
+   if (home_freq_mhz != 0u && freq_mhz != 0u && freq_mhz != home_freq_mhz) {
+     rt->last_offchan_roc_end_ms = lx_now_ms();
+   }
+@@ -768,6 +775,10 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len) {
+   return (is_apple_awdl || is_rfc1042) ? 1 : 0;
+ }
+ 
++void nw_awdl_scan_fw_event(uint32_t type, uint32_t reason, uint32_t freq_mhz) {
++  awdl_diag_scan(type, reason, freq_mhz);
++}
++
+ void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
+                              int is_completed, int is_error) {
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+@@ -1028,6 +1039,7 @@ static void awdl_destroy_runtime(struct nw_awdl_runtime *rt) {
+   lx_shared_spin_lock(&g_awdl_lock);
+   WRITE_ONCE(g_awdl_rt, NULL);
+   lx_shared_spin_unlock(&g_awdl_lock);
++  awdl_diag_stop(&rt->mgmt_rx);
+   awdl_notify_bt_coex(0);
+   kfree(rt);
+ }
+@@ -1123,6 +1135,7 @@ static void awdl_apply_config_if_needed(void) {
+     }
+     WRITE_ONCE(g_awdl_rt, rt);
+     lx_shared_spin_unlock(&g_awdl_lock);
++    awdl_diag_start();
+     nw_awdl_rx_hook_bind(&rt->mgmt_rx);
+     lx_log(6, "awdl: runtime enabled mode=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+            cfg.oper_mode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+@@ -1365,6 +1378,7 @@ static bool awdl_tx_slot_ready_locked(const struct nw_awdl_runtime *rt,
+ void nw_awdl_bridge_step(void) {
+   awdl_apply_config_if_needed();
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
++  awdl_diag_tick(rt ? &rt->mgmt_rx : NULL);
+   if (!rt) return;
+ 
+   uint64_t now_ms = lx_now_ms();
+@@ -1397,8 +1411,11 @@ void nw_awdl_bridge_step(void) {
+       rt->rx_tlv_log_ms = now_ms;
+       awdl_log_tlv_list("rx", rt->action_scratch, flen, &meta);
+     }
++    uint64_t sync_before = rt->proto.sync_rx_seq;
+     (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
+     action_rx_cb = g_awdl_events.action_rx;
++    awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
++                            !is_self && action_rx_cb && flen >= NW_AWDL_MIN_ACTION_FRAME_LEN);
+     lx_shared_spin_unlock(&g_awdl_lock);
+     if (!is_self && action_rx_cb && flen >= NW_AWDL_MIN_ACTION_FRAME_LEN) {
+       struct nw_wifi_awdl_action_meta ameta;
+@@ -2082,6 +2099,7 @@ void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) {
+   if (ev) g_awdl_events = *ev;
+   else memset(&g_awdl_events, 0, sizeof(g_awdl_events));
+   lx_shared_spin_unlock(&g_awdl_lock);
++  if (ev) awdl_diag_on();
+ }
+ 
+ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_override) {
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+new file mode 100644
+--- /dev/null
++++ b/src/nw_awdl_diag.h
+@@ -0,0 +1,490 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* What the AWDL side does with the radio, for the log and for kern.unixnu_awdl_diag. Included by nw_awdl_bridge.c alone.
++ *
++ * Counts, times and classes only: never an address, a name or a frame's contents. Nothing here runs before
++ * nw_wifi_awdl_set_events(), which the board calls with boot-arg awdl=1 only; until then g_awdl_diag is NULL.
++ * The wireless worker writes everything. ROC records are written and copied out under g_awdl_lock; the plain counters are not. */
++#ifndef NW_AWDL_DIAG_H
++#define NW_AWDL_DIAG_H
++
++#define AWDL_DIAG_ROCS      128u
++#define AWDL_DIAG_GENS      4u
++#define AWDL_DIAG_NEVER     0xffffu
++#define AWDL_DIAG_TICK_MS   250u
++#define AWDL_DIAG_LINE_MS   10000u     /* at most one timed line in this time */
++#define AWDL_DIAG_SHOTS     8u         /* captures of a stopped receive side, one more every AWDL_DIAG_SHOT_MS */
++#define AWDL_DIAG_SHOT_MS   300000u
++#define AWDL_DIAG_EVENTS    40u        /* event lines, one more every AWDL_DIAG_EVENT_MS */
++#define AWDL_DIAG_EVENT_MS  5000u
++
++/* Where the driver hands over a received frame: the first argument of nw_awdl_diag_gate() in patches/Ath12kWifi/0010. */
++enum { AWDL_SRC_WMI, AWDL_SRC_MSDU, AWDL_SRC_REO, AWDL_SRC_DMA, AWDL_SRC_MON, AWDL_SRC_MONR, AWDL_SRC_N };
++/* What became of it there. OK is what nw_awdl_classify_rx_frame() takes as AWDL. */
++enum { AWDL_WHY_OK, AWDL_WHY_NOTACT, AWDL_WHY_SHORT, AWDL_WHY_LONG, AWDL_WHY_PROT, AWDL_WHY_OTHER, AWDL_WHY_VERS, AWDL_WHY_ADDR,
++       AWDL_WHY_TLV, AWDL_WHY_FCS, AWDL_WHY_DECAP, AWDL_WHY_N };
++/* WMI scan events, as the firmware numbers them */
++enum { AWDL_FW_COMPLETED = 1u << 1, AWDL_FW_BSS_CHAN = 1u << 2, AWDL_FW_FOREIGN = 1u << 3, AWDL_FW_DEQUEUED = 1u << 4,
++       AWDL_FW_START_FAILED = 1u << 6, AWDL_FW_EXIT = 1u << 8 };
++
++/* One request to stay on a channel. Times in ms; AWDL_DIAG_NEVER: it did not happen before the next request. */
++struct awdl_diag_roc {
++  uint32_t seq, at_ms;                 /* at_ms: the request, on the module's clock */
++  uint16_t gen, freq, ask, ready, dwell, beacon, data;   /* ready: after the request; beacon, data: after the end */
++  uint8_t home, fw, reason, end;       /* fw: 0 no word from the firmware, 1 it said the end, 2 only after we had given up */
++  uint8_t switches;
++  int8_t on, on_rc, off, off_rc;       /* receive filter mode set during / after it, and the driver's answer; -1: not switched */
++};
++
++/* The frames of one runtime ("generation"), and of the time without one (index AWDL_DIAG_GENS). */
++struct awdl_diag_gen {
++  uint32_t gen, start_ms, ran_ms;
++  uint32_t in[AWDL_SRC_N][AWDL_WHY_N];
++  struct nw_awdl_rx_stats ring;
++  uint32_t left;                       /* still in the ring when the runtime ended */
++  uint32_t popped, off, bad, self, psf, mif, aux, sync, board;
++};
++
++struct awdl_diag_span { uint32_t n, sum, max, none; };
++struct awdl_diag_sum {
++  uint32_t off, home, refused, quiet;  /* quiet: the firmware never said the end */
++  struct awdl_diag_span ready, dwell, beacon, data;
++  uint32_t end[8];
++};
++
++struct awdl_diag {
++  uint32_t line, gens, late, unsaid;
++  int refused_rc;
++  struct awdl_diag_gen gen[AWDL_DIAG_GENS + 1u], *cur;
++  struct awdl_diag_roc roc[AWDL_DIAG_ROCS];
++  uint32_t rocs;                       /* the last one is roc[(rocs - 1) % AWDL_DIAG_ROCS] */
++  bool open, folded;                   /* the last one still runs / is in the sums */
++  uint64_t req_ms, ready_ms, exit_ms, end_ms;   /* of the last one; 0: not yet */
++  struct awdl_diag_sum win, all;       /* since the last roc line / since the start */
++  uint32_t filter[3], filter_bad;
++  int filter_now, filter_rc;
++  /* the receive side of en0 */
++  uint32_t frames, line_frames, tx_then, line_tx, beacons;
++  uint64_t data_ms, beacon_ms, tick_ms, line_ms, shot_ms, shot_refill_ms, event_refill_ms;
++  uint32_t home_freq, turn, shots, stall_shots, events;
++  bool connected, beacons_stop;        /* beacons_stop: the firmware also keeps beacons back while data flows */
++};
++static struct awdl_diag *g_awdl_diag;
++
++static uint16_t awdl_diag_ms(uint64_t from, uint64_t to) {
++  uint64_t d = to > from ? to - from : 0u;
++  return d >= AWDL_DIAG_NEVER ? (uint16_t)(AWDL_DIAG_NEVER - 1u) : (uint16_t)d;
++}
++
++/* Budget of event lines: a burst, then one now and then. Those held back are counted in kern.unixnu_awdl_diag. */
++static bool awdl_diag_may(uint32_t *left, uint32_t most, uint64_t *refill_ms, uint32_t every_ms, uint64_t now) {
++  if (*refill_ms == 0u) *refill_ms = now;
++  uint64_t more = (now - *refill_ms) / every_ms;
++  if (more) {
++    *left = more >= most - *left ? most : *left + (uint32_t)more;
++    *refill_ms += more * every_ms;
++  }
++  if (*left == 0u) return false;
++  --*left;
++  return true;
++}
++static bool awdl_diag_event(struct awdl_diag *d, uint64_t now) {
++  if (awdl_diag_may(&d->events, AWDL_DIAG_EVENTS, &d->event_refill_ms, AWDL_DIAG_EVENT_MS, now)) return true;
++  d->unsaid++;
++  return false;
++}
++
++/* ---- requests to stay on a channel ---- */
++
++static void awdl_diag_add(struct awdl_diag_span *s, uint16_t v) {
++  if (v == AWDL_DIAG_NEVER) { s->none++; return; }
++  s->n++; s->sum += v;
++  if (v > s->max) s->max = v;
++}
++static void awdl_diag_fold_locked(struct awdl_diag *d) {   /* the last record will not change any more */
++  if (d->folded || d->rocs == 0u) return;
++  d->folded = true;
++  const struct awdl_diag_roc *r = &d->roc[(d->rocs - 1u) % AWDL_DIAG_ROCS];
++  struct awdl_diag_sum *to[2] = { &d->win, &d->all };
++  for (unsigned i = 0; i < 2u; i++) {
++    if (r->home) to[i]->home++; else to[i]->off++;
++    if (r->fw != 1u) to[i]->quiet++;
++    awdl_diag_add(&to[i]->ready, r->ready);
++    awdl_diag_add(&to[i]->dwell, r->dwell);
++    awdl_diag_add(&to[i]->beacon, r->beacon);
++    awdl_diag_add(&to[i]->data, r->data);
++    to[i]->end[r->end & 7u]++;
++  }
++}
++static struct awdl_diag_roc *awdl_diag_last(struct awdl_diag *d) {
++  return d->rocs ? &d->roc[(d->rocs - 1u) % AWDL_DIAG_ROCS] : NULL;
++}
++static void awdl_diag_begin(uint32_t freq_mhz, uint32_t home_mhz, uint32_t ask_ms) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  lx_shared_spin_lock(&g_awdl_lock);
++  awdl_diag_fold_locked(d);
++  struct awdl_diag_roc *r = &d->roc[d->rocs++ % AWDL_DIAG_ROCS];
++  memset(r, 0, sizeof(*r));
++  d->req_ms = lx_now_ms();
++  d->ready_ms = d->exit_ms = d->end_ms = 0u;
++  d->open = true; d->folded = false;
++  r->seq = d->rocs; r->at_ms = (uint32_t)d->req_ms; r->gen = (uint16_t)d->gens;
++  r->freq = (uint16_t)freq_mhz; r->home = home_mhz != 0u && home_mhz == freq_mhz;
++  r->ask = (uint16_t)ask_ms;
++  r->ready = r->dwell = r->beacon = r->data = (uint16_t)AWDL_DIAG_NEVER;
++  r->on = r->off = -1;
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++static void awdl_diag_refused(int rc) {      /* the request did not go out: it left no record */
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d || !d->rocs) return;
++  lx_shared_spin_lock(&g_awdl_lock);
++  d->rocs--;
++  d->open = false; d->folded = true;
++  d->win.refused++; d->all.refused++; d->refused_rc = rc;
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++static void awdl_diag_back_locked(struct awdl_diag *d, struct awdl_diag_roc *r, uint64_t now) {
++  if (d->end_ms) return;
++  uint64_t left = d->exit_ms ? d->exit_ms : now;    /* it left the channel before it said the scan is over */
++  if (d->ready_ms) r->dwell = awdl_diag_ms(d->ready_ms, left);
++  d->end_ms = now;
++}
++/* Every firmware scan event of a remain-on-channel request, also one that no request waits for any more. */
++static void awdl_diag_scan(uint32_t type, uint32_t reason, uint32_t freq_mhz) {
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  lx_shared_spin_lock(&g_awdl_lock);
++  struct awdl_diag_roc *r = awdl_diag_last(d);
++  if (r && type == AWDL_FW_FOREIGN) {
++    if (d->open && !d->ready_ms && r->freq == freq_mhz) { d->ready_ms = now; r->ready = awdl_diag_ms(d->req_ms, now); }
++  } else if (r && (type == AWDL_FW_BSS_CHAN || type == AWDL_FW_EXIT)) {
++    if (d->open && d->ready_ms && !d->exit_ms) d->exit_ms = now;
++  } else if (type == AWDL_FW_COMPLETED || type == AWDL_FW_DEQUEUED || type == AWDL_FW_START_FAILED) {
++    if (r && d->open && r->fw == 0u) {
++      awdl_diag_back_locked(d, r, now);
++      r->fw = 1u; r->reason = (uint8_t)reason;
++    } else {
++      d->late++;
++      if (r && !d->open && r->fw == 0u) { r->fw = 2u; r->reason = (uint8_t)reason; }
++    }
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++static void awdl_diag_ended(unsigned reason) {   /* the engine is done with it: by the firmware's word, or without it */
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  lx_shared_spin_lock(&g_awdl_lock);
++  struct awdl_diag_roc *r = awdl_diag_last(d);
++  if (r && d->open) {
++    awdl_diag_back_locked(d, r, now);
++    r->end = (uint8_t)reason;
++    d->open = false;
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++static void awdl_diag_filter(int mode, int rc) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  lx_shared_spin_lock(&g_awdl_lock);
++  if (mode >= 0 && mode < 3) d->filter[mode]++;
++  if (rc) { d->filter_bad++; d->filter_rc = rc; } else d->filter_now = mode;
++  struct awdl_diag_roc *r = awdl_diag_last(d);
++  if (r && !d->folded) {
++    r->switches++;
++    if (d->open) { r->on = (int8_t)mode; r->on_rc = (int8_t)rc; } else { r->off = (int8_t)mode; r->off_rc = (int8_t)rc; }
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++
++/* ---- received action frames, gate by gate ---- */
++
++static unsigned awdl_diag_why(const uint8_t *f, size_t n) {
++  if (!f || n < NW_IEEE80211_HDR_LEN) return AWDL_WHY_SHORT;
++  if ((f[0] & 0xfcu) != 0xd0u && (f[0] & 0xfcu) != 0xe0u) return AWDL_WHY_NOTACT;
++  if ((n > 24u && f[24] != NW_WLAN_CATEGORY_VENDOR_SPEC) || (n > 28u && f[28] != NW_AWDL_ACTION_TYPE) ||
++      (n > 27u && (f[25] != NW_AWDL_OUI_0 || f[26] != NW_AWDL_OUI_1 || f[27] != NW_AWDL_OUI_2)))
++    return AWDL_WHY_OTHER;
++  if (n < NW_AWDL_MIN_ACTION_FRAME_LEN) return AWDL_WHY_SHORT;
++  if (n > NW_AWDL_MAX_FRAME_LEN) return AWDL_WHY_LONG;
++  if (f[1] & 0x40u) return AWDL_WHY_PROT;
++  if (f[29] == 0u) return AWDL_WHY_VERS;
++  if (!nw_p2p_mac_is_valid_unicast(f + 10u) || (f[4] | f[5] | f[6] | f[7] | f[8] | f[9]) == 0u) return AWDL_WHY_ADDR;
++  if (n > NW_AWDL_MIN_ACTION_FRAME_LEN &&
++      nw_awdl_validate_tlvs(f + NW_AWDL_MIN_ACTION_FRAME_LEN, n - NW_AWDL_MIN_ACTION_FRAME_LEN, NULL))
++    return AWDL_WHY_TLV;
++  return AWDL_WHY_OK;
++}
++/* Stands where the driver asked nw_awdl_is_action_frame(), and answers as it does. */
++int nw_awdl_diag_gate(unsigned src, const uint8_t *frame, size_t len, uint32_t freq_mhz) {
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (d && src < AWDL_SRC_N) {
++    d->cur->in[src][awdl_diag_why(frame, len)]++;
++    if (src == AWDL_SRC_WMI && len >= NW_IEEE80211_HDR_LEN && (frame[0] & 0xfcu) == 0x80u &&
++        d->home_freq != 0u && freq_mhz == d->home_freq) {
++      uint64_t now = lx_now_ms();
++      d->beacon_ms = now; d->beacons++;
++      lx_shared_spin_lock(&g_awdl_lock);
++      struct awdl_diag_roc *r = awdl_diag_last(d);
++      if (r && !d->folded && d->end_ms && r->beacon == AWDL_DIAG_NEVER) r->beacon = awdl_diag_ms(d->end_ms, now);
++      lx_shared_spin_unlock(&g_awdl_lock);
++    }
++  }
++  return nw_awdl_is_action_frame(frame, len);
++}
++/* Frames of the two receive error paths that are dropped before anybody looks at their type. */
++void nw_awdl_diag_early(unsigned src, int bad_fcs, int bad_shape) {
++  struct awdl_diag *d = READ_ONCE(g_awdl_diag);
++  if (d && src < AWDL_SRC_N && (bad_fcs || bad_shape)) d->cur->in[src][bad_fcs ? AWDL_WHY_FCS : AWDL_WHY_DECAP]++;
++}
++static void awdl_diag_ingest_locked(const struct nw_awdl_proto *p, const struct nw_awdl_rx_meta *m, size_t len, bool self,
++                                    uint64_t sync_before, bool board) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  struct awdl_diag_gen *g = d->cur;
++  g->popped++;
++  if (!p->enabled) g->off++;
++  else if ((size_t)m->tlv_offset + m->tlv_len > len) g->bad++;
++  else if (self) g->self++;
++  else if (m->awdl_subtype == NW_AWDL_SUBTYPE_PSF) g->psf++;
++  else if (m->awdl_subtype == NW_AWDL_SUBTYPE_MIF) g->mif++;
++  else g->aux++;
++  if (p->sync_rx_seq != sync_before) g->sync++;
++  if (board) g->board++;
++}
++
++/* ---- lines ---- */
++
++/* Every line below fits the board log (100 characters) and starts with its own number: the log drops a line it had a moment ago. */
++static int awdl_diag_text_in(char *b, size_t n, const struct awdl_diag_gen *g) {
++  uint32_t all[AWDL_SRC_N] = { 0 };
++  for (unsigned s = 0; s < AWDL_SRC_N; s++) for (unsigned w = 0; w < AWDL_WHY_N; w++) all[s] += g->in[s][w];
++  return snprintf(b, n, "in g%u %u/%u %u/%u %u/%u %u/%u %u/%u %u/%u", g->gen,
++                  g->in[0][0], all[0], g->in[1][0], all[1], g->in[2][0], all[2], g->in[3][0], all[3], g->in[4][0], all[4],
++                  g->in[5][0], all[5]);
++}
++static int awdl_diag_text_why(char *b, size_t n, const struct awdl_diag_gen *g) {
++  uint32_t why[AWDL_WHY_N] = { 0 };
++  for (unsigned s = 0; s < AWDL_SRC_N; s++) for (unsigned w = 0; w < AWDL_WHY_N; w++) why[w] += g->in[s][w];
++  return snprintf(b, n, "why g%u na %u sh %u lg %u pr %u ot %u ve %u ad %u tl %u fc %u de %u", g->gen, why[AWDL_WHY_NOTACT],
++                  why[AWDL_WHY_SHORT], why[AWDL_WHY_LONG], why[AWDL_WHY_PROT], why[AWDL_WHY_OTHER], why[AWDL_WHY_VERS],
++                  why[AWDL_WHY_ADDR], why[AWDL_WHY_TLV], why[AWDL_WHY_FCS], why[AWDL_WHY_DECAP]);
++}
++static int awdl_diag_text_act(char *b, size_t n, const struct awdl_diag_gen *g) {
++  return snprintf(b, n, "act g%u kinds %u/%u/%u dup %u full %u queued %u left %u", g->gen, g->ring.rx_psf, g->ring.rx_mif,
++                  g->ring.rx_action, g->ring.rx_dedup_dropped, g->ring.rx_dropped_full, g->ring.rx_enqueued, g->left);
++}
++static int awdl_diag_text_pro(char *b, size_t n, const struct awdl_diag_gen *g) {
++  return snprintf(b, n, "pro g%u taken %u off %u bad %u own %u ok %u/%u/%u sync %u board %u", g->gen, g->popped, g->off, g->bad, g->self,
++                  g->psf, g->mif, g->aux, g->sync, g->board);
++}
++static uint32_t awdl_diag_avg(const struct awdl_diag_span *s) { return s->n ? s->sum / s->n : 0u; }
++static int awdl_diag_text_roc(char *b, size_t n, const struct awdl_diag_sum *s) {
++  return snprintf(b, n, "roc off %u home %u no %u rdy %u/%u -%u dw %u/%u q %u end %u/%u/%u/%u/%u/%u/%u/%u", s->off, s->home, s->refused,
++                  awdl_diag_avg(&s->ready), s->ready.max, s->ready.none, awdl_diag_avg(&s->dwell), s->dwell.max, s->quiet,
++                  s->end[0], s->end[1], s->end[2], s->end[3], s->end[4], s->end[5], s->end[6], s->end[7]);
++}
++static int awdl_diag_text_ret(char *b, size_t n, const struct awdl_diag_sum *s, const struct awdl_diag *d) {
++  return snprintf(b, n, "ret bcn %u/%u -%u dat %u/%u -%u flt %d %u/%u/%u bad %u rc %d late %u", awdl_diag_avg(&s->beacon), s->beacon.max,
++                  s->beacon.none, awdl_diag_avg(&s->data), s->data.max, s->data.none, d->filter_now, d->filter[0], d->filter[1],
++                  d->filter[2], d->filter_bad, d->filter_rc, d->late);
++}
++static int awdl_diag_text_one(char *b, size_t n, const struct awdl_diag_roc *r) {
++  return snprintf(b, n, "#%u g%u ch%u%s at %u rdy %d dw %d/%u end %u fw %u/%u flt %d:%d %d:%d x%u bcn %d dat %d", r->seq, r->gen,
++                  (unsigned)nw_awdl_freq_to_chan(r->freq), r->home ? "h" : "", r->at_ms, r->ready == AWDL_DIAG_NEVER ? -1 : r->ready,
++                  r->dwell == AWDL_DIAG_NEVER ? -1 : r->dwell, r->ask, r->end, r->fw, r->reason, r->on, r->on_rc, r->off, r->off_rc,
++                  r->switches, r->beacon == AWDL_DIAG_NEVER ? -1 : r->beacon, r->data == AWDL_DIAG_NEVER ? -1 : r->data);
++}
++static void awdl_diag_say(struct awdl_diag *d, const char *text) { lx_log(6, "awdl: d%u %s", ++d->line, text); }
++/* A text of any length, broken at spaces. */
++static void awdl_diag_say_long(struct awdl_diag *d, const char *tag, const char *text) {
++  while (*text) {
++    size_t n = strlen(text);
++    if (n > 76u) { n = 76u; while (n > 1u && text[n] != ' ') n--; }
++    lx_log(6, "awdl: d%u %s %.*s", ++d->line, tag, (int)n, text);
++    text += n;
++    while (*text == ' ') text++;
++  }
++}
++
++/* ---- runtimes ---- */
++
++static void awdl_diag_start(void) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  lx_shared_spin_lock(&g_awdl_lock);
++  struct awdl_diag_gen *g = &d->gen[++d->gens % AWDL_DIAG_GENS];
++  memset(g, 0, sizeof(*g));
++  g->gen = d->gens; g->start_ms = (uint32_t)now;
++  d->cur = g;
++  lx_shared_spin_unlock(&g_awdl_lock);
++  if (awdl_diag_event(d, now)) lx_log(6, "awdl: d%u g%u starts", ++d->line, d->gens);
++}
++static void awdl_diag_ring(const struct nw_awdl_rx_ring *ring) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d || d->cur == &d->gen[AWDL_DIAG_GENS]) return;
++  d->cur->ring = ring->stats; d->cur->left = nw_awdl_rx_ring_count(ring);
++}
++static void awdl_diag_stop(const struct nw_awdl_rx_ring *ring) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  struct awdl_diag_gen *g = d->cur;
++  char b[128];
++  awdl_diag_ring(ring);
++  g->ran_ms = (uint32_t)now - g->start_ms;
++  lx_shared_spin_lock(&g_awdl_lock);
++  d->cur = &d->gen[AWDL_DIAG_GENS];
++  lx_shared_spin_unlock(&g_awdl_lock);
++  if (!awdl_diag_event(d, now)) return;
++  lx_log(6, "awdl: d%u g%u ends after %u ms, left the channel %u times in all", ++d->line, g->gen, g->ran_ms, d->all.off + !d->folded);
++  awdl_diag_text_in(b, sizeof(b), g); awdl_diag_say(d, b);
++  awdl_diag_text_why(b, sizeof(b), g); awdl_diag_say(d, b);
++  awdl_diag_text_act(b, sizeof(b), g); awdl_diag_say(d, b);
++  awdl_diag_text_pro(b, sizeof(b), g); awdl_diag_say(d, b);
++}
++
++/* ---- the receive side of en0 ---- */
++
++static void awdl_diag_shot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool silent) {
++  char b[320];
++  lx_log(6, "awdl: d%u stall %s: no frame %u ms, no beacon %u ms, sent %u, roc %s", ++d->line, silent ? "silent" : "unanswered",
++         (unsigned)(now - d->data_ms), d->beacon_ms ? (unsigned)(now - d->beacon_ms) : 0u, tx - d->tx_then, d->open ? "open" : "none");
++  nw_wifi_rx_state(b, sizeof(b)); awdl_diag_say_long(d, "s1", b);
++  nw_wifi_ring_state(b, sizeof(b)); awdl_diag_say_long(d, "s2", b);
++  nw_wifi_rx_groups(b, sizeof(b)); awdl_diag_say_long(d, "s3", b);
++  awdl_diag_text_ret(b, sizeof(b), &d->win, d); awdl_diag_say(d, b);
++  for (uint32_t i = d->rocs > 3u ? 3u : d->rocs; i > 0u; i--) {
++    awdl_diag_text_one(b, sizeof(b), &d->roc[(d->rocs - i) % AWDL_DIAG_ROCS]);
++    awdl_diag_say(d, b);
++  }
++}
++static void awdl_diag_watch(struct awdl_diag *d, uint64_t now, uint32_t tx) {
++  if (!d->connected) {
++    d->data_ms = now; d->beacon_ms = 0u; d->beacons = 0u; d->tx_then = tx; d->stall_shots = 0u;
++    return;
++  }
++  uint64_t quiet = now - d->data_ms;
++  bool silent = !d->beacons_stop && d->beacons >= 20u && quiet >= 3000u && now - d->beacon_ms >= 3000u;
++  if (!silent && (quiet < 5000u || tx - d->tx_then < 10u)) return;
++  if (d->stall_shots && (d->stall_shots > 1u || now - d->shot_ms < 20000u)) return;
++  if (!awdl_diag_may(&d->shots, AWDL_DIAG_SHOTS, &d->shot_refill_ms, AWDL_DIAG_SHOT_MS, now)) return;
++  d->stall_shots++;
++  d->shot_ms = now;
++  awdl_diag_shot(d, now, tx, silent);
++}
++static void awdl_diag_line(struct awdl_diag *d, uint64_t now, uint32_t tx) {
++  char b[160], rings[96];
++  const bool on = d->cur != &d->gen[AWDL_DIAG_GENS];
++  const unsigned turn = d->turn++ % 10u;
++  if (!on || (turn & 1u) == 0u) {       /* every other line, and all of them while no runtime is there */
++    nw_wifi_rx_brief(rings, sizeof(rings));
++    snprintf(b, sizeof(b), "rx +%u tx +%u bcn %u %s", d->frames - d->line_frames, tx - d->line_tx,
++             d->beacon_ms ? (unsigned)(now - d->beacon_ms) : 0u, rings);
++    d->line_frames = d->frames; d->line_tx = tx;
++  } else if (turn == 1u) {
++    awdl_diag_text_roc(b, sizeof(b), &d->win);
++  } else if (turn == 3u) {
++    awdl_diag_text_ret(b, sizeof(b), &d->win, d);
++    lx_shared_spin_lock(&g_awdl_lock);
++    memset(&d->win, 0, sizeof(d->win));
++    lx_shared_spin_unlock(&g_awdl_lock);
++  } else if (turn == 5u) {
++    awdl_diag_text_in(b, sizeof(b), d->cur);
++  } else if (turn == 7u) {
++    awdl_diag_text_act(b, sizeof(b), d->cur);
++  } else {
++    awdl_diag_text_pro(b, sizeof(b), d->cur);
++  }
++  awdl_diag_say(d, b);
++}
++
++/* Each round of the worker, with or without a runtime. */
++static void awdl_diag_tick(const struct nw_awdl_rx_ring *ring) {
++  struct awdl_diag *d = g_awdl_diag;
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  uint32_t frames = nw_wifi_stats.frames;
++  if (frames != d->frames) {
++    d->frames = frames;
++    if (d->stall_shots) {
++      lx_log(6, "awdl: d%u stall over after %u ms", ++d->line, (unsigned)(now - d->data_ms));
++      if (now - d->beacon_ms >= 3000u) d->beacons_stop = true;
++      d->stall_shots = 0u;
++    }
++    d->data_ms = now;
++    d->tx_then = nw_wifi_tx_enqueued();
++    lx_shared_spin_lock(&g_awdl_lock);
++    struct awdl_diag_roc *r = awdl_diag_last(d);
++    if (r && !d->folded && d->end_ms && r->data == AWDL_DIAG_NEVER) r->data = awdl_diag_ms(d->end_ms, now);
++    lx_shared_spin_unlock(&g_awdl_lock);
++  }
++  if (now - d->tick_ms < AWDL_DIAG_TICK_MS) return;
++  d->tick_ms = now;
++  struct nw_wifi_status link;           /* a copy. nw_mainline_p2p_coex_get() would move the window that says how busy en0 is */
++  nw_wifi_status_get(&link);
++  d->connected = link.state == NW_STA_UP;
++  d->home_freq = d->connected ? link.freq_mhz : 0u;
++  if (ring) awdl_diag_ring(ring);
++  uint32_t tx = nw_wifi_tx_enqueued();
++  awdl_diag_watch(d, now, tx);
++  if (now - d->line_ms >= AWDL_DIAG_LINE_MS) { d->line_ms = now; awdl_diag_line(d, now, tx); }
++}
++
++/* ---- set up and read ---- */
++
++static void awdl_diag_on(void) {
++  if (g_awdl_diag) return;
++  struct awdl_diag *d = kzalloc(sizeof(*d), GFP_KERNEL);
++  if (!d) return;
++  uint64_t now = lx_now_ms();
++  d->cur = &d->gen[AWDL_DIAG_GENS];
++  d->folded = true;
++  d->shots = AWDL_DIAG_SHOTS; d->events = AWDL_DIAG_EVENTS;
++  d->shot_refill_ms = d->event_refill_ms = now;
++  d->line_ms = d->tick_ms = d->data_ms = now;
++  d->frames = d->line_frames = nw_wifi_stats.frames;
++  WRITE_ONCE(g_awdl_diag, d);
++  lx_log(6, "awdl: diag on, " NW_WUJI_SRC);
++}
++#define AWDL_DIAG_OUT(...) do { if (o < cap) { int w_ = snprintf(out + o, cap - o, __VA_ARGS__); if (w_ > 0) o += (size_t)w_; } } while (0)
++/* The whole record as text; how many bytes it takes, or 0 without boot-arg awdl=1. */
++size_t nw_wifi_awdl_diag_text(char *out, size_t cap) {
++  size_t o = 0u;
++  char b[160];
++  if (!READ_ONCE(g_awdl_diag) || !out || cap == 0u) return 0u;
++  struct awdl_diag *d = kmalloc(sizeof(*d), GFP_KERNEL);
++  if (!d) return 0u;
++  lx_shared_spin_lock(&g_awdl_lock);
++  memcpy(d, g_awdl_diag, sizeof(*d));
++  unsigned at = (unsigned)(g_awdl_diag->cur - g_awdl_diag->gen);
++  lx_shared_spin_unlock(&g_awdl_lock);
++  AWDL_DIAG_OUT(NW_WUJI_SRC "\nnow %llu runtime %s gen %u unsaid %u refused rc %d\n", (unsigned long long)lx_now_ms(),
++                at < AWDL_DIAG_GENS ? "on" : "off", d->gens, d->unsaid, d->refused_rc);
++  if (!d->open) awdl_diag_fold_locked(d);           /* in the copy only: the last one counts too */
++  awdl_diag_text_roc(b, sizeof(b), &d->all); AWDL_DIAG_OUT("%s\n", b);
++  awdl_diag_text_ret(b, sizeof(b), &d->all, d); AWDL_DIAG_OUT("%s\n", b);
++  for (unsigned i = 0; i <= AWDL_DIAG_GENS; i++) {
++    const struct awdl_diag_gen *g = &d->gen[(d->gens + 1u + i) % AWDL_DIAG_GENS];   /* oldest first */
++    if (i == AWDL_DIAG_GENS) g = &d->gen[AWDL_DIAG_GENS];                            /* g0: without a runtime */
++    else if (!g->gen) continue;
++    AWDL_DIAG_OUT("g%u from %u ran %u%s\n", g->gen, g->start_ms, g->ran_ms, g->gen && g == &d->gen[at] ? " (now)" : "");
++    awdl_diag_text_in(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
++    awdl_diag_text_why(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
++    awdl_diag_text_act(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
++    awdl_diag_text_pro(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
++  }
++  for (uint32_t i = d->rocs > AWDL_DIAG_ROCS ? AWDL_DIAG_ROCS : d->rocs; i > 0u; i--) {
++    const struct awdl_diag_roc *r = &d->roc[(d->rocs - i) % AWDL_DIAG_ROCS];
++    if (r->seq != d->rocs - i + 1u) continue;      /* its place went to a request that was refused */
++    awdl_diag_text_one(b, sizeof(b), r);
++    AWDL_DIAG_OUT("%s\n", b);
++  }
++  kfree(d);
++  return o < cap ? o : cap - 1u;
++}
++
++#endif /* NW_AWDL_DIAG_H */
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -169,6 +169,28 @@ void nw_wifi_rx_state(char *b, int n) {
+   for (int i = 0; i < 4 && o < n; i++) { if (!dp->reo_dst_ring[i].vaddr) continue; struct hal_srng *s = &ab->hal.srng_list[dp->reo_dst_ring[i].ring_id];
+     spin_lock_bh(&s->lock); int w = ath12k_hal_srng_dst_num_free(ab, s, true); spin_unlock_bh(&s->lock); o += snprintf(b + o, n - o, " %d", w); }
+   if (o < n) snprintf(b + o, n - o, "; queued %u, dropped %u", nw_rx_backlog(), nw_rx_dropped()); }
++/* For the AWDL diagnostics (nw_awdl_diag.h): frames handed to the firmware, the receive side in a few words, and the interrupt groups. */
++uint32_t nw_wifi_tx_enqueued(void) {
++  if (!g_hw) return 0;
++  struct ath12k_dp *dp = ath12k_ab_to_dp(ath12k_ah_to_ar(g_hw->priv, 0)->ab); uint32_t n = 0;
++  for (int i = 0; i < DP_TCL_NUM_RING_MAX; i++) n += dp->device_stats.tx_enqueued[i];
++  return n; }
++void nw_wifi_rx_brief(char *b, int n) {
++  b[0] = 0; if (!g_hw) return;
++  struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++  u32 reo = 0, waiting = 0; u64 last = 0;
++  for (int i = 0; i < 4; i++) { int w = ring_count(ab, &dp->reo_dst_ring[i], 1); reo += dp->device_stats.reo_rx[i][0]; if (w > 0) waiting += w; }
++  for (int i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) if (ab->ext_irq_grp[i].num_irq && ab->ext_irq_grp[i].timestamp > last) last = ab->ext_irq_grp[i].timestamp;
++  snprintf(b, n, "reo %u err %u free %d wait %u irq %u", reo, dp->device_stats.err_ring_pkts,
++           ring_count(ab, &dp->rx_refill_buf_ring.refill_buf_ring, 0), waiting, last ? jiffies_to_msecs(jiffies - last) : 0); }
++/* Each group: ms since its interrupt, then e if its NAPI is enabled, s scheduled, p polling. */
++void nw_wifi_rx_groups(char *b, int n) {
++  b[0] = 0; if (!g_hw) return;
++  struct ath12k_base *ab = ath12k_ah_to_ar(g_hw->priv, 0)->ab; int o = snprintf(b, n, "irq");
++  for (int i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX && o < n; i++) {
++    struct ath12k_ext_irq_grp *g = &ab->ext_irq_grp[i]; if (!g->num_irq) continue;
++    o += snprintf(b + o, n - o, " %d=%u%s%s%s", i, g->timestamp ? jiffies_to_msecs(jiffies - g->timestamp) : 0,
++                  g->napi_enabled && g->napi.enabled ? "e" : "", g->napi.scheduled ? "s" : "", g->napi.polling ? "p" : ""); } }
+ /* The firmware's own statistics (HTT extended stats; 2 is the radio's receive side): asked for on demand, every block of the answer is
+  * logged with its non-zero words. */
+ void nw_wifi_htt_stats(int type) {
+diff --git a/src/nw_wifi.h b/src/nw_wifi.h
+--- a/src/nw_wifi.h
++++ b/src/nw_wifi.h
+@@ -2,4 +2,9 @@
+ #define NW_WIFI_H
+ #include "lx_os.h"
+ #include "nw_abi.h"
++void nw_wifi_rx_state(char *b, int n);
++void nw_wifi_ring_state(char *b, int n);
++void nw_wifi_rx_brief(char *b, int n);
++void nw_wifi_rx_groups(char *b, int n);
++uint32_t nw_wifi_tx_enqueued(void);
+ #endif

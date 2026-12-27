@@ -1,0 +1,50 @@
+wuji: ath12k AWDL RX filter uses the chip's own RX TLV layout
+
+ath12k-awdl-live-bridge.patch registers the AWDL RX filter for every chip with
+rx_mac_buf_ring && !rxdma1_enable, which includes WCN7860, but its ring configuration
+hard-codes hal_rx_desc_wcn7850 offsets and restores mode 0 with the WCN7850 stock config.
+WCN7860 uses the QCC2072 RX descriptor (rxdma_ring_sel_config_qcc2072). Mode 0 now calls
+hw_ops->rxdma_ring_sel_config, and modes 1/2 take the qcc2072 header/mpdu_start/msdu_end
+offsets when that is the chip's ring config. WCN7850 behaviour is unchanged.
+
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -2250,7 +2250,8 @@
+ 							      RX_MON_STATUS_BUF_SIZE,
+ 							      &mon_filter);
+ 		}
+-		return ath12k_dp_rxdma_ring_sel_config_wcn7850(ab);
++		/* the chip's own stock configuration (qcc2072 TLV layout on WCN7860) */
++		return ab->hw_params->hw_ops->rxdma_ring_sel_config(ab);
+ 	}
+ 
+ 	variant = nw_awdl_rxcfg_variant();
+@@ -2281,11 +2282,23 @@
+ 	}
+ 	tlv_filter.offset_valid = true;
+ 	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
+-	tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);
+-	tlv_filter.rx_mpdu_start_offset =
+-		ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
+-	tlv_filter.rx_msdu_end_offset =
+-		ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
++	if (ab->hw_params->hw_ops->rxdma_ring_sel_config ==
++	    ath12k_dp_rxdma_ring_sel_config_qcc2072) {
++		/* QCC2072-family RX descriptor (WCN7860): its own TLV offsets */
++		tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_qcc2072,
++						       pkt_hdr_tlv);
++		tlv_filter.rx_mpdu_start_offset =
++			ath12k_hal_rx_desc_get_mpdu_start_offset_qcc2072();
++		tlv_filter.rx_msdu_end_offset =
++			ath12k_hal_rx_desc_get_msdu_end_offset_qcc2072();
++	} else {
++		tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850,
++						       pkt_hdr_tlv);
++		tlv_filter.rx_mpdu_start_offset =
++			ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
++		tlv_filter.rx_msdu_end_offset =
++			ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
++	}
+ 	/* Diagnostic variants (kern.unixnu_awdl_rxcfg):
+ 	 *   1: monitor-destination TLV set on the RXDMA buffer ring, offsets kept for the REO path
+ 	 *   2: upstream monitor-mode ring configuration (ath12k_dp_tx_htt_rx_monitor_mode_ring_config)

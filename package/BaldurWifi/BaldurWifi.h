@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Internal contract shared across package/BaldurWifi/ (BaldurWifiCore.c,
-// BaldurWifiFirmware.c, BaldurWifiNet.cpp).
+// Internal contract shared across package/BaldurWifi/ (BaldurWifiHw.c,
+// BaldurWifiFirmware.c, BaldurAth12kRuntime.cpp, BaldurWifiNet.cpp).
 #pragma once
 
 #include <stddef.h>
@@ -17,6 +17,9 @@ void native_baldur_wifi_start(void);
 void baldur_wifi_diag(uint32_t *outPhase, const char **outStep, int *outErr,
                       uint32_t *outBss, uint32_t *outState);
 
+// Shared WCN7860 PMIC rail vote (also called by BaldurBtPower.cpp under shared RPMh lock).
+int baldur_wcn_vote_rails(void);
+
 // Deterministic locally-administered unicast MAC (or /chosen/mac-address-wifi0 / baldur-wifi-mac=).
 void baldur_wifi_get_mac(unsigned char out[6]);
 
@@ -32,6 +35,15 @@ uintptr_t baldur_wifi_alloc_dma_pages(size_t bytes, int nocache, uint64_t *pa_pa
 
 // Start macOS 27.3 runtime-adopted en0 Wi-Fi interface early so clocksyncd/WindowServer never stall.
 void baldur_wifi_net_start(void);
+
+// Called by BaldurAth12kRuntime once Ath12kWifi reaches stage >= 4 (radio ready).
+void baldur_wifi_net_radio_ready(const uint8_t mac[6]);
+
+// Called by BaldurWifiNet after queueing TX or station commands to wake the Ath12kWifi worker immediately.
+void baldur_wifi_runtime_wake(void);
+
+// Logging bridge into BaldurAth12kRuntime (rate-limited console log).
+void baldur_wifi_logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 #ifdef __cplusplus
 }

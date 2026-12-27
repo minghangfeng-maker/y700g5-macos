@@ -1,0 +1,32 @@
+ath12k: fix frequency range for single-pdev devices (c5ad042123b8)
+
+Shenghan Gao, lore 20260715065218.41232-1-gsh20040816@gmail.com (FROMLIST), as imported by
+piano/linux-sm8750 c5ad042123b8: index cap.band[] with NL80211_BAND_* and keep the 5 GHz
+range on single-pdev chips that also do 6 GHz. Without it WCN7850/WCN7860 lose 5 GHz from
+ar->freq_range after a regulatory update (piano: no 5 GHz scan on WCN7860).
+Not in Ath12kWifi 1846d2d (open PR #16 touches the same area). Applies unchanged.
+
+--- a/reg.c
++++ b/reg.c
+@@ -300,7 +300,7 @@
+ 
+ 	if (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
+ 		if (ab->hw_params->single_pdev_only) {
+-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_2GHZ_CAP].phy_id;
++			phy_id = ar->pdev->cap.band[NL80211_BAND_2GHZ].phy_id;
+ 			reg_cap = &ab->hal_reg_cap[phy_id];
+ 		}
+ 
+@@ -310,9 +310,10 @@
+ 		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+ 	}
+ 
+-	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {
++	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP &&
++	    (!ar->supports_6ghz || ab->hw_params->single_pdev_only)) {
+ 		if (ab->hw_params->single_pdev_only) {
+-			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;
++			phy_id = ar->pdev->cap.band[NL80211_BAND_5GHZ].phy_id;
+ 			reg_cap = &ab->hal_reg_cap[phy_id];
+ 		}
+ 

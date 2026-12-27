@@ -1,0 +1,27 @@
+ath12k: purge reaped RX buffers when no MSDU completed (rest of a8900fcf1785)
+
+Joonhoe Kim, lore 20261016124620.76-1-26rote@gmail.com. Ath12kWifi's prepare.sh already
+carries the replenish half (the early "goto exit" is removed so reaped buffers always go
+back to the refill ring), but then hands continuation buffers without their last part to
+the MSDU path, which warns "No valid Rx buffer to access MSDU_END tlv" for each and drops
+it. Upstream purges them instead; this patch adds that purge on top of prepare.sh's
+version (the upstream hunk no longer applies to the prepared file).
+
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -830,6 +830,15 @@
+ 					    num_buffs_reaped[device_id]);
+ 	}
+ 
++	/* a8900fcf1785: with no complete MSDU the reaped buffers are only parts
++	 * of one (continuations without their last buffer): free them here
++	 * instead of handing each to the MSDU path, which warns and drops it.
++	 */
++	if (!total_msdu_reaped) {
++		__skb_queue_purge(&msdu_list);
++		return 0;
++	}
++
+ 	ath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,
+ 						    ring_id);
+ 

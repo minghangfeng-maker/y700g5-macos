@@ -1,0 +1,154 @@
+ath12k: tell the AWDL record what the firmware and the receive paths do
+
+Counting only (src/nw_awdl_diag.h of patches/Ath12kWifi/src-0001): every scan event of a remain-on-channel request, and every frame
+at the six places that hand action frames to the AWDL code. nw_awdl_diag_gate() answers what nw_awdl_is_action_frame() answered there.
+
+diff --git a/dp_rx.c b/dp_rx.c
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -1399,13 +1399,13 @@ void ath12k_dp_rx_deliver_msdu(struct ath12k_pdev_dp *dp_pdev, struct napi_struc
+ 
+ 	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
+ 	    decap == DP_RX_DECAP_TYPE_RAW) {
+-		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
+ 		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm,
+ 						u64 rx_ts_us);
+ 		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm);
+-		if (nw_awdl_is_action_frame(msdu->data, msdu->len) &&
++		if (nw_awdl_diag_gate(1, msdu->data, msdu->len, status->freq) &&
+ 		    nw_awdl_mgmt_rx_hook(msdu->data, msdu->len, status->freq,
+ 					 (s8)status->signal,
+ 					 ktime_get_ns() / 1000ULL)) {
+diff --git a/wifi7/dp_mon.c b/wifi7/dp_mon.c
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2527,7 +2527,8 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 		struct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);
+ 		extern int nw_awdl_bridge_is_active(void);
+ 		extern void nw_awdl_mon_stat_hook(u32 ppdu, u32 mpdu);
+-		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
++		extern void nw_awdl_diag_early(unsigned int src, int bad_fcs, int bad_shape);
+ 		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm,
+ 						u64 rx_ts_us);
+@@ -2622,7 +2623,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 							    plen > FCS_LEN)
+ 								plen -= FCS_LEN;
+ 							extern void nw_awdl_mon_dbg(u32 idx, u32 val);
+-							if (nw_awdl_is_action_frame(head->data + hdr_off, plen)) {
++							if (nw_awdl_diag_gate(4, head->data + hdr_off, plen, freq)) {
+ 								nw_awdl_mon_dbg(12, 1);
+ 								nw_awdl_mgmt_rx_hook(head->data + hdr_off, plen,
+ 										     freq, rssi,
+@@ -2656,7 +2657,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 								if (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW &&
+ 								    rlen > FCS_LEN)
+ 									rlen -= FCS_LEN;
+-								if (nw_awdl_is_action_frame(reasm, rlen))
++								if (nw_awdl_diag_gate(5, reasm, rlen, freq))
+ 									nw_awdl_mgmt_rx_hook(reasm, rlen, freq, rssi,
+ 											     ktime_get_ns() / 1000ULL);
+ 								else if (nw_awdl_is_data_frame(reasm, rlen))
+@@ -2670,6 +2671,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 				} else {
+ 					extern void nw_awdl_mon_dbg(u32 idx, u32 val);
+ 					nw_awdl_mon_dbg(15, 1);
++					nw_awdl_diag_early(4, !!(rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS), 1);
+ 					not_awdl = !fcs_bad;
+ 				}
+ 			}
+diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -1436,7 +1436,8 @@ static int ath12k_dp_h_msdu_buffer_type(struct ath12k_dp *dp,
+ 			 DMA_FROM_DEVICE);
+ 	{
+ 		extern int nw_awdl_bridge_is_active(void);
+-		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
++		extern void nw_awdl_diag_early(unsigned int src, int bad_fcs, int bad_shape);
+ 		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm,
+ 						u64 rx_ts_us);
+@@ -1448,6 +1449,9 @@ static int ath12k_dp_h_msdu_buffer_type(struct ath12k_dp *dp,
+ 			struct ieee80211_rx_status rxs = {};
+ 			struct hal_rx_desc_data rx_info = { .rx_status = &rxs };
+ 			ath12k_dp_extract_rx_desc_data(dp->hal, &rx_info, rx_desc, rx_desc);
++			nw_awdl_diag_early(2, !!(rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS),
++					   rx_info.decap_type != DP_RX_DECAP_TYPE_NATIVE_WIFI &&
++					   rx_info.decap_type != DP_RX_DECAP_TYPE_RAW);
+ 			if (!(rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
+ 			    (rx_info.decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
+ 			     rx_info.decap_type == DP_RX_DECAP_TYPE_RAW)) {
+@@ -1459,7 +1463,7 @@ static int ath12k_dp_h_msdu_buffer_type(struct ath12k_dp *dp,
+ 					if (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW &&
+ 					    flen > FCS_LEN)
+ 						flen -= FCS_LEN;
+-					if (nw_awdl_is_action_frame(msdu->data + off, flen))
++					if (nw_awdl_diag_gate(2, msdu->data + off, flen, freq))
+ 						nw_awdl_mgmt_rx_hook(msdu->data + off, flen,
+ 								     freq, -50,
+ 								     ktime_get_ns() / 1000ULL);
+@@ -1797,13 +1801,19 @@ static bool ath12k_wifi7_dp_rx_h_rxdma_err(struct ath12k_pdev_dp *dp_pdev,
+ 		 * while keeping drop=true so en0/mac80211 never sees stray traffic. */
+ 		{
+ 			extern int nw_awdl_bridge_is_active(void);
+-			extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++			extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
++			extern void nw_awdl_diag_early(unsigned int src, int bad_fcs, int bad_shape);
+ 			extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
+ 							u32 freq_mhz, s8 rssi_dbm,
+ 							u64 rx_ts_us);
+ 			extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
+ 			extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
+ 							u32 freq_mhz, s8 rssi_dbm);
++			if (nw_awdl_bridge_is_active())
++				nw_awdl_diag_early(3, !!(rx_info->err_bitmap & HAL_RX_MPDU_ERR_FCS),
++						   rxcb->is_continuation ||
++						   (rx_info->decap_type != DP_RX_DECAP_TYPE_NATIVE_WIFI &&
++						    rx_info->decap_type != DP_RX_DECAP_TYPE_RAW));
+ 			if (nw_awdl_bridge_is_active() &&
+ 			    !(rx_info->err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
+ 			    !rxcb->is_continuation &&
+@@ -1816,7 +1826,8 @@ static bool ath12k_wifi7_dp_rx_h_rxdma_err(struct ath12k_pdev_dp *dp_pdev,
+ 					if (rx_info->decap_type == DP_RX_DECAP_TYPE_RAW &&
+ 					    flen > FCS_LEN)
+ 						flen -= FCS_LEN;
+-					if (nw_awdl_is_action_frame(msdu->data + off, flen)) {
++					if (nw_awdl_diag_gate(3, msdu->data + off, flen,
++							      rx_info->rx_status->freq)) {
+ 						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
+ 						nw_awdl_mgmt_rx_hook(msdu->data + off, flen,
+ 								     rx_info->rx_status->freq,
+diff --git a/wmi.c b/wmi.c
+--- a/wmi.c
++++ b/wmi.c
+@@ -7335,6 +7335,8 @@ static void ath12k_mgmt_rx_event(struct ath12k_base *ab, struct sk_buff *skb)
+ 		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm,
+ 						u64 rx_ts_us);
++		extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
++		(void)nw_awdl_diag_gate(0, skb->data, skb->len, status->freq);
+ 		if (nw_awdl_mgmt_rx_hook(skb->data, skb->len, status->freq,
+ 					 (s8)status->signal,
+ 					 ktime_get_ns() / 1000ULL)) {
+@@ -7471,6 +7473,15 @@ static void ath12k_scan_event(struct ath12k_base *ab, struct sk_buff *skb)
+ 		ar = ath12k_mac_get_ar_by_vdev_id(ab, le32_to_cpu(scan_ev.vdev_id));
+ 	}
+ 
++	/* No ar: the end of a stopped scan that ath12k_scan_stop() no longer waits for. It gives a
++	 * remain-on-channel scan 150 ms and any other 3 s, so it is one of the former.
++	 */
++	if (!ar || ar->scan.is_roc) {
++		extern void nw_awdl_scan_fw_event(u32 type, u32 reason, u32 freq_mhz);
++		nw_awdl_scan_fw_event(le32_to_cpu(scan_ev.event_type), le32_to_cpu(scan_ev.reason),
++				  le32_to_cpu(scan_ev.channel_freq));
++	}
++
+ 	if (!ar) {
+ 		ath12k_warn(ab, "Received scan event for unknown vdev");
+ 		rcu_read_unlock();

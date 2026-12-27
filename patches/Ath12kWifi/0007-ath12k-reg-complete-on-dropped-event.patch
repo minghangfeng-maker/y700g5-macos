@@ -1,0 +1,40 @@
+ath12k: complete the regulatory wait when the event is dropped
+
+Backport of what mainline ath12k_reg_chan_list_event does now. When the firmware answers SET_CURRENT_COUNTRY with
+a failure, validation returns DROP and the event left through "out" with pdev_idx still 255, so
+regd_update_completed was never completed: every later ath12k_regd_update (one per interface open)
+waited its full 3 s ("Timeout while waiting for regulatory update").
+
+diff --git a/wmi.c b/wmi.c
+index e73713e..7bcaeda 100644
+--- a/wmi.c
++++ b/wmi.c
+@@ -6879,6 +6879,11 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
+ 		goto mem_free;
+ 	}
+ 
++	/* Known before validation: an event that is dropped (the firmware refused
++	 * the country and kept its own) still ends the wait for it.
++	 */
++	pdev_idx = reg_info->phy_id;
++
+ 	ret = ath12k_reg_validate_reg_info(ab, reg_info);
+ 	if (ret == ATH12K_REG_STATUS_FALLBACK) {
+ 		ath12k_warn(ab, "failed to validate reg info %d\n", ret);
+@@ -6895,7 +6900,6 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
+ 	}
+ 
+ 	/* free old reg_info if it exist */
+-	pdev_idx = reg_info->phy_id;
+ 	if (ab->reg_info[pdev_idx]) {
+ 		ath12k_reg_reset_reg_info(ab->reg_info[pdev_idx]);
+ 		kfree(ab->reg_info[pdev_idx]);
+@@ -6934,7 +6938,7 @@ fallback:
+ 
+ out:
+ 	/* In some error cases, even a valid pdev_idx might not be available */
+-	if (pdev_idx != 255)
++	if (pdev_idx < ab->num_radios)
+ 		ar = ab->pdevs[pdev_idx].ar;
+ 
+ 	/* During the boot-time update, 'ar' might not be allocated,

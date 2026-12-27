@@ -1,0 +1,168 @@
+nw_control: a session is closed with nothing else running; nw_wifi: the group frames in the "wifi: rx" row
+
+The supplicant's end closes the interface, ath12k_mac_stop() cancels the driver's work, and one of these could be the very work item inside
+whose wait (a scan's end, the firmware's regulatory answer) the control session was being served: a cancel that waits for itself, "bug at
+lx_rt.c:249", and no Wi-Fi until the next boot (USB log 213). nw_wifi_step() does the close now, outside all work.
+
+diff --git a/include/nw_control_endpoint.h b/include/nw_control_endpoint.h
+--- a/include/nw_control_endpoint.h
++++ b/include/nw_control_endpoint.h
+@@ -27,6 +27,7 @@
+ int nw_wifi_control_transport_set(const struct nw_control_transport *transport);
+ int nw_wifi_control_bind(const struct nw_control_dispatch *dispatch);
+ void nw_wifi_control_shutdown(void);
++void nw_wifi_control_outer(void);
+ /* Native socket callbacks may run on any thread. receive copies once from its
+  * owning mbuf through reader; activation waits for the first valid request. */
+ int nw_wifi_control_attach(uint64_t *session);
+diff --git a/src/nw_control.c b/src/nw_control.c
+--- a/src/nw_control.c
++++ b/src/nw_control.c
+@@ -18,6 +18,8 @@
+ static struct work_struct control_work;
+ static uint64_t next_session, writable_epoch;
+ static bool bound, tx_ready = true;
++static struct control_item *closing;   /* a close that control_run() has left to nw_wifi_control_outer() */
++uint32_t nw_control_held;   /* closes that came while a work item waited */
+ #define RX_LIMIT (256u * 1024u)
+ #define TX_LIMIT (512u * 1024u)
+ #define ITEM_LIMIT 128u
+@@ -107,20 +109,26 @@
+ }
+ static void control_run(struct work_struct *work) {
+   (void)work; uint64_t start = lx_now_ns();
+-  for (unsigned budget = 0; budget < 16; budget++) {
++  for (unsigned budget = 0; budget < 16 && !closing; budget++) {
+     lx_shared_spin_lock(&control_lock); struct control_item *item = pop(&rx_head, &rx_tail);
+     if (item) { stats.rx_items--; stats.rx_bytes -= item->capacity; }
+     lx_shared_spin_unlock(&control_lock); if (!item) break;
+     if (item->kind == ITEM_OPEN) {
+       if (active(item->session) && dispatch.opened) dispatch.opened(dispatch.context, item->session);
+     } else if (item->kind == ITEM_CLOSE) {
+-      if (dispatch.closed) dispatch.closed(dispatch.context, item->session);
+-      lx_free(item->owner);
++      closing = item; nw_control_held += nw_wifi_where[2] > 1;
+     } else { run_request(item); release_message(item); }
+     if (lx_now_ns() - start >= 2000000ULL) break;
+   }
+   flush_send(); nw_wifi_control_poll();
+ }
++/* A close shuts the interface, which cancels work: never from inside a work item that waits, whose own cancel would have to wait for itself.
++ * nw_wifi_step() asks here with nothing running. Until it is done nobody else is served. */
++void nw_wifi_control_outer(void) {
++  struct control_item *item = closing; if (!item) return;
++  if (dispatch.closed) dispatch.closed(dispatch.context, item->session);
++  closing = NULL; lx_free(item->owner);
++}
+ int nw_wifi_control_transport_set(const struct nw_control_transport *ops) {
+   if (!ops || !ops->send || !ops->wake) return NW_CONTROL_INVALID;
+   lx_shared_spin_lock(&control_lock);
+@@ -184,16 +192,16 @@
+   lx_shared_spin_lock(&control_lock); stats.events++; lx_shared_spin_unlock(&control_lock); return enqueue_send(item);
+ }
+ int nw_wifi_control_pending(void) {
+-  lx_shared_spin_lock(&control_lock); int pending = rx_head != NULL || (tx_head && (tx_ready || !client || tx_head->session != client->session));
++  lx_shared_spin_lock(&control_lock); int pending = closing || rx_head != NULL || (tx_head && (tx_ready || !client || tx_head->session != client->session));
+   lx_shared_spin_unlock(&control_lock); return pending;
+ }
+-void nw_wifi_control_poll(void) { if (nw_wifi_control_pending()) queue_work(system_wq, &control_work); }
++void nw_wifi_control_poll(void) { if (!closing && nw_wifi_control_pending()) queue_work(system_wq, &control_work); }
+ void nw_wifi_control_stats_get(struct nw_control_stats *out) {
+   lx_shared_spin_lock(&control_lock); *out = stats; out->active_session = client ? client->session : 0; lx_shared_spin_unlock(&control_lock);
+ }
+ void nw_wifi_control_shutdown(void) {
+   lx_shared_spin_lock(&control_lock); bound = false; if (client) detach_locked(client->session); lx_shared_spin_unlock(&control_lock);
+   cancel_work_sync(&control_work);
+-  while (nw_wifi_control_pending()) { control_run(&control_work); cancel_work_sync(&control_work); }
++  while (nw_wifi_control_pending()) { control_run(&control_work); cancel_work_sync(&control_work); nw_wifi_control_outer(); }
+   memset(&dispatch, 0, sizeof(dispatch));
+ }
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -486,7 +486,7 @@
+ /* ---- the receive side of en0 ---- */
+ 
+ static void awdl_diag_shot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool silent) {
+-  char b[320];
++  char b[448];
+   lx_log(6, "awdl: d%u stall %s: no frame %u ms, no beacon %u ms, sent %u, roc %s%s", ++d->line, silent ? "silent" : "unanswered",
+          (unsigned)(now - d->data_ms), d->beacon_ms ? (unsigned)(now - d->beacon_ms) : 0u, tx - d->tx_then, d->open ? "open" : "none",
+          g_awdl_rescue.busy_ms > d->data_ms ? ", scan" : "");      /* one ran since the last frame */
+diff --git a/src/nw_fils.c b/src/nw_fils.c
+--- a/src/nw_fils.c
++++ b/src/nw_fils.c
+@@ -28,3 +28,27 @@
+   return result ? -EINVAL : 0;
+ }
+ #include "mac80211-fils-protocol.inc"
++/* What became of the group frames, for the periodic "wifi: rx" row: the driver's counts (wifi7/dp_rx.c), what mac80211 dropped of the access
++ * point's frames (not the unicast ones of its fast path), and of each group key the replays and the last PN taken without QoS. Of a key
++ * of any other kind only that kind: what lies there is not a counter but the key's own state. */
++extern u32 nw_rx_group[13]; struct net_device *nw_cfg80211_primary(void);
++int nw_rx_group_text(char *b, int n) {
++  struct net_device *dev = nw_cfg80211_primary(); if (!dev || n <= 0) return 0;
++  struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
++  rcu_read_lock();
++  struct sta_info *sta = sta_info_get(sdata, sdata->vif.cfg.ap_addr);
++  const u32 *g = nw_rx_group;
++  int o = snprintf(b, n, " group %u %u %u via %u %u %u ids %x %x how %x %x uni %u %x pn %llx drop %u", g[0], g[1], g[2], g[3], g[4], g[5], g[6] >> 16, g[6] & 0xffff,
++                   g[9], g[10], g[11], g[12], (u64)g[8] << 32 | g[7], sta ? (u32)sta->deflink.rx_stats.dropped : 0);
++  for (int i = 1; i < 4 && o < n; i++) {
++    struct ieee80211_key *k = rcu_dereference(sdata->deflink.gtk[i]); if (!k) continue;
++    BUILD_BUG_ON(offsetof(struct ieee80211_key, u.gcmp.replays) != offsetof(struct ieee80211_key, u.ccmp.replays) ||
++                 offsetof(struct ieee80211_key, u.gcmp.rx_pn) != offsetof(struct ieee80211_key, u.ccmp.rx_pn));
++    switch (k->conf.cipher) {
++    case WLAN_CIPHER_SUITE_CCMP: case WLAN_CIPHER_SUITE_CCMP_256: case WLAN_CIPHER_SUITE_GCMP: case WLAN_CIPHER_SUITE_GCMP_256:
++      o += snprintf(b + o, n - o, " k%d %u %llx", i, k->u.ccmp.replays, get_unaligned_be64(k->u.ccmp.rx_pn[0]) >> 16); break;
++    default: o += snprintf(b + o, n - o, " k%d c%x", i, k->conf.cipher);
++    }
++  }
++  rcu_read_unlock(); return o < n ? o : n;
++}
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -162,6 +162,7 @@
+            dp->device_stats.rx_wbm_rel_source[0][0], dp->device_stats.rx_wbm_rel_source[1][0], dp->device_stats.rx_wbm_rel_source[2][0], dp->device_stats.rx_wbm_rel_source[3][0]); }
+ /* The receive side as the host sees it: frames taken from each destination ring, error counts, free entries of the refill ring, entries waiting in
+  * each destination ring, and the frames queued for the station code. */
++int nw_rx_group_text(char *b, int n);   /* nw_fils.c */
+ void nw_wifi_rx_state(char *b, int n) {
+   b[0] = 0; if (!g_hw) return;
+   struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+@@ -170,6 +171,7 @@
+   if (o < n) o += snprintf(b + o, n - o, " err %u push", st->err_ring_pkts); for (int i = 0; i < 4 && o < n; i++) o += snprintf(b + o, n - o, " %u", st->hal_reo_error[i]);
+   for (int i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX && o < n; i++) if (st->rxdma_error[i]) o += snprintf(b + o, n - o, " dma%d=%u", i, st->rxdma_error[i]);
+   for (int i = 0; i < HAL_REO_DEST_RING_ERROR_CODE_MAX && o < n; i++) if (st->reo_error[i]) o += snprintf(b + o, n - o, " reo%d=%u", i, st->reo_error[i]);
++  if (o < n) o += nw_rx_group_text(b + o, n - o);
+   { int f = ring_count(ab, &dp->rx_refill_buf_ring.refill_buf_ring, 0); if (o < n) o += snprintf(b + o, n - o, "; refill free %d; waiting", f); }
+   for (int i = 0; i < 4 && o < n; i++) { if (!dp->reo_dst_ring[i].vaddr) continue; struct hal_srng *s = &ab->hal.srng_list[dp->reo_dst_ring[i].ring_id];
+     spin_lock_bh(&s->lock); int w = ath12k_hal_srng_dst_num_free(ab, s, true); spin_unlock_bh(&s->lock); o += snprintf(b + o, n - o, " %d", w); }
+@@ -440,7 +442,7 @@
+   }
+ }
+ /* Every 30 s while joined, when frames arrived since the last time: the driver's receive counters (frames per destination ring, error
+- * pushes by code, where reo0 counts frames that came without a reorder queue; then the free refill entries, the entries waiting and
++ * pushes by code, where reo0 counts frames that came without a reorder queue; the group frames; then the free refill entries, the entries waiting and
+  * the frames dropped at the boundary). With the board's diagnostics on and at least 20000 frames in that time the firmware's receive
+  * statistics are asked for as well, at most once in two minutes; their answer is logged when it comes. */
+ static void receive_report(void) {
+@@ -450,7 +452,7 @@
+   struct nw_wifi_status state; nw_wifi_status_get(&state);
+   unsigned frames = nw_wifi_stats.frames, moved = frames - reported; reported = frames;
+   if (state.state != NW_STA_UP || !moved) return;
+-  char text[240]; nw_wifi_rx_state(text, sizeof text);
++  char text[448]; nw_wifi_rx_state(text, sizeof text);
+   char *rings = strchr(text, ';'); if (rings) *rings++ = 0;
+   log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
+   if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
+@@ -458,7 +460,7 @@
+ /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
+  * lx_pump's own result is no guide, every handler is offered a look on each call. */
+ int nw_wifi_step(void) {
+-  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
++  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_wifi_control_outer(); nw_mainline_run(); wmi_stuck();
+   static u64 next_signal;
+   if (g_hw && lx_now_ms() >= next_signal) {
+     next_signal = lx_now_ms() + 1000;

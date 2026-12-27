@@ -1,0 +1,67 @@
+nw_awdl_diag: break down AWDL_WHY_TLV rejections by failure class and subtype
+
+Boot 222 rejected 421/426 Apple AWDL Action frames at nw_awdl_validate_tlvs()
+(why tl=308 in g1, tl=113 in g2), while all other checks stayed at 0. Existing
+logs cannot tell whether those frames failed on <3B trailing padding (p0/p1),
+an unstripped 4B FCS trailer (f4), a 4B over-strip of the last TLV (m4), or
+non-TLV/truncated payloads (o0/ov), nor which subtype (PSF/MIF/aux) they were.
+Record counts per class and subtype in awdl_diag_gen (no addresses or frame
+bytes) and print them in kern.unixnu_awdl_diag and at runtime stop when non-zero.
+
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -54,6 +54,7 @@
+ struct awdl_diag_gen {
+   uint32_t gen, start_ms, ran_ms;
+   uint32_t in[AWDL_SRC_N][AWDL_WHY_N];
++  uint32_t tlv[9];                     /* TLV fail: p0/p1 (<3B 0/nz), f4 (+4B), m4 (-4B), o0/ov; st psf/mif/aux */
+   struct nw_awdl_rx_stats ring;
+   uint32_t left;                       /* still in the ring when the runtime ended */
+   uint32_t popped, off, bad, self, psf, mif, aux, sync, board;
+@@ -319,12 +320,20 @@
+     return AWDL_WHY_TLV;
+   return AWDL_WHY_OK;
+ }
++static void awdl_diag_tlv(struct awdl_diag_gen *g, const uint8_t *f, size_t n) {
++  const uint8_t *p = f + NW_AWDL_MIN_ACTION_FRAME_LEN; size_t o = 0u, l = n - NW_AWDL_MIN_ACTION_FRAME_LEN, c = 0u;
++  for (size_t tl, r; l - o >= NW_AWDL_TLV_HDR_LEN; o += NW_AWDL_TLV_HDR_LEN + tl, c++)
++    if ((tl = (size_t)p[o + 1u] | ((size_t)p[o + 2u] << 8)) > (r = l - o - NW_AWDL_TLV_HDR_LEN)) { g->tlv[tl - r == 4u ? 3u : r == 1u && c ? 2u : c ? 5u : 4u]++; goto st; }
++  g->tlv[(p[o] | (l - o > 1u ? p[o + 1u] : 0u)) ? 1u : 0u]++; st: g->tlv[f[30] == NW_AWDL_SUBTYPE_PSF ? 6u : f[30] == NW_AWDL_SUBTYPE_MIF ? 7u : 8u]++; }
+ /* Stands where the driver asked nw_awdl_is_action_frame(), and answers as it does. */
+ int nw_awdl_diag_gate(unsigned src, const uint8_t *frame, size_t len, uint32_t freq_mhz) {
+   (void)freq_mhz;
+   struct awdl_diag *d = READ_ONCE(g_awdl_diag);
+   if (d && src < AWDL_SRC_N) {
+-    d->cur->in[src][awdl_diag_why(frame, len)]++;
++    struct awdl_diag_gen *g = d->cur;
++    const unsigned why = awdl_diag_why(frame, len);
++    g->in[src][why]++;
++    if (why == AWDL_WHY_TLV) awdl_diag_tlv(g, frame, len);
+     if (src == AWDL_SRC_WMI && len >= NW_IEEE80211_HDR_LEN && (frame[0] & 0xfcu) == 0x80u) {
+       uint64_t now = lx_now_ms();
+       lx_shared_spin_lock(&g_awdl_lock);
+@@ -381,6 +390,7 @@
+                   why[AWDL_WHY_SHORT], why[AWDL_WHY_LONG], why[AWDL_WHY_PROT], why[AWDL_WHY_OTHER], why[AWDL_WHY_VERS],
+                   why[AWDL_WHY_ADDR], why[AWDL_WHY_TLV], why[AWDL_WHY_FCS], why[AWDL_WHY_DECAP]);
+ }
++static int awdl_diag_text_tlv(char *b, size_t n, const struct awdl_diag_gen *g) { return snprintf(b, n, "tlv g%u p%u/%u f%u m%u o%u/%u st %u/%u/%u", g->gen, g->tlv[0], g->tlv[1], g->tlv[2], g->tlv[3], g->tlv[4], g->tlv[5], g->tlv[6], g->tlv[7], g->tlv[8]); }
+ static int awdl_diag_text_act(char *b, size_t n, const struct awdl_diag_gen *g) {
+   return snprintf(b, n, "act g%u kinds %u/%u/%u dup %u full %u queued %u left %u", g->gen, g->ring.rx_psf, g->ring.rx_mif,
+                   g->ring.rx_action, g->ring.rx_dedup_dropped, g->ring.rx_dropped_full, g->ring.rx_enqueued, g->left);
+@@ -469,6 +479,7 @@
+   lx_log(6, "awdl: d%u g%u ends after %u ms, left the channel %u times in all", ++d->line, g->gen, g->ran_ms, d->all.off + !d->folded);
+   awdl_diag_text_in(b, sizeof(b), g); awdl_diag_say(d, b);
+   awdl_diag_text_why(b, sizeof(b), g); awdl_diag_say(d, b);
++  if (g->tlv[6] | g->tlv[7] | g->tlv[8]) { awdl_diag_text_tlv(b, sizeof(b), g); awdl_diag_say(d, b); }
+   awdl_diag_text_act(b, sizeof(b), g); awdl_diag_say(d, b);
+   awdl_diag_text_pro(b, sizeof(b), g); awdl_diag_say(d, b);
+ }
+@@ -652,6 +663,7 @@
+     AWDL_DIAG_OUT("g%u from %u ran %u%s\n", g->gen, g->start_ms, g->ran_ms, g->gen && g == &d->gen[at] ? " (now)" : "");
+     awdl_diag_text_in(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
+     awdl_diag_text_why(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
++    awdl_diag_text_tlv(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
+     awdl_diag_text_act(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
+     awdl_diag_text_pro(b, sizeof(b), g); AWDL_DIAG_OUT("%s\n", b);
+   }
