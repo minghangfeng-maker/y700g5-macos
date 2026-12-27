@@ -1503,9 +1503,17 @@ wifi_mission_start(PeachMhiDma calibration)
 	wifi_phase = 14;
 	wifi_step = "management RX refill";
 	WIFI_TRY(peach_wmi_start_management(&wifi_wmi, &wifi_htt));
-	wifi_step = "Peach UMAC/LMAC SRNG setup";
-	WIFI_TRY(wifi_setup_srng());
-	if (peach_station_init(&wifi_station, &wifi_wmi, &wifi_htt, &wifi_rx, &wifi_tx)) return EIO;
+	uint32_t no_srng = 0u;
+	(void)PE_parse_boot_argn("baldur-wifi-nosrng", &no_srng, sizeof(no_srng));
+	if (!no_srng) {
+		wifi_step = "Peach UMAC/LMAC SRNG setup";
+		WIFI_TRY(wifi_setup_srng());
+	} else {
+		printf("[BALDUR-WIFI] baldur-wifi-nosrng=1: skipping wifi_setup_srng()\n");
+	}
+	wifi_step = "post-SRNG WMI credit probe";
+	WIFI_TRY(peach_wmi_probe_credits(&wifi_wmi, no_srng ? 0x1400u : 0x1401u));
+	if (!no_srng && peach_station_init(&wifi_station, &wifi_wmi, &wifi_htt, &wifi_rx, &wifi_tx)) return EIO;
 	wifi_phase = 15;
 	wifi_step = "regulatory rules and passive scan";
 	err = peach_wmi_passive_scan(&wifi_wmi);
@@ -1518,7 +1526,7 @@ wifi_mission_start(PeachMhiDma calibration)
 	if (err == PeachWmiScanFailed) {
 		printf("[BALDUR-WIFI] initial scan ended (event %#x reason %u); retry available\n",
 		    wifi_wmi.scan_event, wifi_wmi.scan_reason);
-		return 0;
+		return no_srng ? ECANCELED : 0;
 	}
 	printf("[BALDUR-WIFI] passive scan complete: %u BSS found\n", wifi_wmi.bss_count);
 	for (unsigned i = 0; i < wifi_wmi.bss_count && i < 8u; i++) {
@@ -1527,6 +1535,10 @@ wifi_mission_start(PeachMhiDma calibration)
 		    i, b->bssid[0], b->bssid[1], b->bssid[2], b->bssid[3], b->bssid[4], b->bssid[5],
 		    b->frequency, b->rssi,
 		    (int)(b->ssid_bytes > 32u ? 32u : b->ssid_bytes), (const char *)b->ssid);
+	}
+	if (no_srng) {
+		printf("[BALDUR-WIFI] baldur-wifi-nosrng=1 diagnostic complete; stopping before data path\n");
+		return ECANCELED;
 	}
 	return 0;
 }

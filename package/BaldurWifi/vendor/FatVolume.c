@@ -30,11 +30,14 @@ static int mount_volume(FatVolume *v, uint64_t size, FatRead read, void *context
     const uint64_t data_sector = reserved + (uint64_t)fats * fat_sectors + root_sectors;
     if (total <= data_sector || (!prefix && (uint64_t)total * bps > size)) return FatNotFat;
     const uint64_t clusters = (total - data_sector) / spc;
-    if (clusters < 4085) return FatNotFat;  /* FAT12 */
+    if (!clusters || clusters > 0x0ffffff0) return FatNotFat;
+    v->fat12 = clusters < 4085;
     v->fat32 = clusters >= 65525;
     if (v->fat32 ? root != 0 : root == 0) return FatNotFat;
     /* the table must hold an entry for every cluster */
-    if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
+    const uint64_t fat_bytes = (uint64_t)fat_sectors * bps;
+    const uint64_t fat_entries = v->fat32 ? (fat_bytes / 4) : (v->fat12 ? (fat_bytes * 2 / 3) : (fat_bytes / 2));
+    if (fat_entries < clusters + 2) return FatNotFat;
     /* Some read-only firmware partitions contain the populated prefix of a
      * larger FAT image. Keep its declared FAT type/table geometry, but never
      * make the absent tail addressable. Metadata must fit before subtraction. */
@@ -69,9 +72,33 @@ int fat_mount_prefix(FatVolume *v, uint64_t size, FatRead read, void *context)
 static int valid(const FatVolume *v, uint32_t cluster) {return cluster >= 2 && cluster - 2 < v->clusters;}
 static uint64_t cluster_offset(const FatVolume *v, uint32_t cluster) {return v->data_offset + (uint64_t)(cluster - 2) * v->cluster_bytes;}
 
+static int fat_byte(FatVolume *v, uint64_t at, uint8_t *out)
+{
+    const uint64_t sector = at / v->sector_bytes;
+    if (sector != v->cached_sector) {
+        v->cached_sector = UINT64_MAX;
+        const int rc = vread(v, sector * v->sector_bytes, v->sector, v->sector_bytes);
+        if (rc) return rc;
+        v->cached_sector = sector;
+    }
+    *out = v->sector[at % v->sector_bytes];
+    return FatOk;
+}
+
 /* The table entry of cluster (valid), through the one-sector cache. */
 static int next_cluster(FatVolume *v, uint32_t cluster, uint32_t *next)
 {
+    if (v->fat12) {
+        const uint64_t at = v->fat_offset + (uint64_t)cluster + ((uint64_t)cluster >> 1);
+        uint8_t b0 = 0, b1 = 0;
+        int rc = fat_byte(v, at, &b0);
+        if (rc) return rc;
+        rc = fat_byte(v, at + 1, &b1);
+        if (rc) return rc;
+        const uint16_t raw = (uint16_t)b0 | ((uint16_t)b1 << 8);
+        *next = (cluster & 1u) ? (uint32_t)(raw >> 4) : (uint32_t)(raw & 0x0fffu);
+        return FatOk;
+    }
     const uint64_t at = v->fat_offset + (uint64_t)cluster * (v->fat32 ? 4 : 2);
     const uint64_t sector = at / v->sector_bytes;
     if (sector != v->cached_sector) {

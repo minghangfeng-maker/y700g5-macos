@@ -103,8 +103,16 @@ bt_try_mount(const char *label, uint32_t lun, uint64_t first, uint64_t blocks)
 		frc = fat_mount_prefix(v, bytes, bt_ufs_read_cb, p);
 	}
 	if (frc != FatOk) {
-		printf("[BALDUR-BT] fw: %s (LUN %u first=%llu blocks=%llu) FAT mount failed (%d)\n",
-		    label, lun, (unsigned long long)first, (unsigned long long)blocks, frc);
+		static unsigned fail_logs = 0;
+		if (fail_logs++ < 3u) {
+			uint8_t h[512];
+			memset(h, 0, sizeof(h));
+			(void)bt_ufs_read_cb(p, 0, h, sizeof(h));
+			printf("[BALDUR-BT] fw: %s (LUN %u first=%llu blocks=%llu) FAT mount failed (%d) sig=%02x%02x hdr=%02x%02x%02x%02x %02x%02x%02x%02x bps=%u spc=%u\n",
+			    label, lun, (unsigned long long)first, (unsigned long long)blocks, frc,
+			    h[510], h[511], h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+			    (unsigned)(h[11] | ((unsigned)h[12] << 8)), (unsigned)h[13]);
+		}
 		kfree_data(v, sizeof(*v));
 		kfree_data(p, sizeof(*p));
 		return ENOENT;
@@ -113,8 +121,9 @@ bt_try_mount(const char *label, uint32_t lun, uint64_t first, uint64_t blocks)
 	g_bt_part = p;
 	g_bt_vol = v;
 	strlcpy(g_bt_label, label, sizeof(g_bt_label));
-	printf("[BALDUR-BT] fw: mounted %s (LUN %u, %llu blocks, fat%u, cluster=%u B)\n",
-	    g_bt_label, lun, (unsigned long long)blocks, v->fat32 ? 32u : 16u, v->cluster_bytes);
+	printf("[BALDUR-BT] fw: mounted %s (LUN %u, %llu blocks, fat%u, cluster=%u B, clusters=%u)\n",
+	    g_bt_label, lun, (unsigned long long)blocks,
+	    v->fat32 ? 32u : (v->fat12 ? 12u : 16u), v->cluster_bytes, v->clusters);
 	return 0;
 }
 

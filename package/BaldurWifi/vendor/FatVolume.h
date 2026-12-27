@@ -30,6 +30,7 @@ typedef struct {
     void *context;
     uint64_t size;                                    /* partition bytes */
     uint8_t fat32;
+    uint8_t fat12;
     uint32_t sector_bytes, cluster_bytes, clusters;   /* clusters: data clusters, numbered 2 .. clusters + 1 */
     uint64_t fat_offset, root_offset, data_offset;    /* bytes from the partition start; root_offset is FAT16 only */
     uint32_t root_entries, root_cluster;              /* root_entries: FAT16 fixed root; root_cluster: FAT32 */
