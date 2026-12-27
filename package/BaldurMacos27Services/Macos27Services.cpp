@@ -38,6 +38,8 @@ extern "C" void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
 extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                                       uint32_t *outWrites, uint32_t *outErrs);
 extern "C" void wuji_battery_start(void);
+extern "C" void baldur_pmic_sysctls_init(void);
+extern "C" void wuji_extdisp_windowserver_exit(void);
 extern "C" void wuji_audio_publish(void);
 extern "C" void wuji_audio_start(void);
 extern "C" volatile int32_t wuji_soccp_stats[16];
@@ -386,6 +388,7 @@ extern "C" void native_baldur_services_start(void)
     baldur_backlight_probe();
     baldur_buttons_probe();
     wuji_battery_start();
+    baldur_pmic_sysctls_init();
     wuji_audio_publish();
     wuji_audio_start();
 
@@ -420,6 +423,9 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
     }
     if (status != 0 || isGui || strcmp(name, "launchd") == 0) {
         printf("BALDUR EXIT: pid=%d proc=%s status=0x%x\n", pid, name, (unsigned)status);
+    }
+    if (strcmp(name, "WindowServer") == 0) {
+        wuji_extdisp_windowserver_exit();
     }
     if (isGui) {
         const char *uerr = baldur_usb_cdc_error();

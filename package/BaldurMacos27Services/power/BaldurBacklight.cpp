@@ -194,6 +194,13 @@ bool awWriteReg(uint8_t reg, uint8_t val) {
     return ok;
 }
 
+bool awWrite2(uint8_t reg, uint8_t v0, uint8_t v1) {
+    i2cStart();
+    const bool ok = i2cOut((uint8_t)(kAwAddr << 1)) && i2cOut(reg) && i2cOut(v0) && i2cOut(v1);
+    i2cStop();
+    return ok;
+}
+
 bool awReadReg(uint8_t reg, uint8_t *val) {
     i2cStart();
     bool ok = i2cOut((uint8_t)(kAwAddr << 1)) && i2cOut(reg);
@@ -215,7 +222,7 @@ bool awReadState(uint8_t *cfg0, uint8_t *cfg4, uint8_t *cfg5, uint8_t *strEn, ui
     return ok;
 }
 
-bool applyHardwareLevel(uint32_t requested, bool force) {
+bool applyHardwareLevel(uint32_t requested, bool force, bool allowCutStr = false) {
     if (!gTlmmVa || !gBusLock) return false;
     if (requested > kMaxLevel) requested = kMaxLevel;
 
@@ -227,8 +234,10 @@ bool applyHardwareLevel(uint32_t requested, bool force) {
 
     const uint8_t msb = (uint8_t)(gCfg4Upper | ((requested >> 8) & 0x0fu));
     const uint8_t lsb = (uint8_t)(requested & 0xffu);
-    const bool wantOn = (requested > 0u);
-    bool ok = awWriteReg(kRegBrtMsb, msb) && awWriteReg(kRegBrtLsb, lsb);
+    const bool wantOn = (requested > 0u) || !allowCutStr;
+    /* Single atomic 2-byte I2C burst write (0x04 MSB + 0x05 LSB) prevents
+     * AW99706A transient 0/2x flashes when crossing 256-step boundaries. */
+    bool ok = awWrite2(kRegBrtMsb, msb, lsb);
     if (ok && wantOn != gStrIsOn) {
         ok = awWriteReg(kRegStrEn, wantOn ? gStrEnOn : 0x00u);
         if (ok) gStrIsOn = wantOn;
@@ -238,7 +247,7 @@ bool applyHardwareLevel(uint32_t requested, bool force) {
         bool rbOk = awReadReg(kRegBrtMsb, &rbMsb) && awReadReg(kRegBrtLsb, &rbLsb);
         uint32_t rbLvl = (((uint32_t)rbMsb & 0x0fu) << 8) | rbLsb;
         if (!rbOk || rbLvl != requested) {
-            ok = awWriteReg(kRegBrtMsb, msb) && awWriteReg(kRegBrtLsb, lsb);
+            ok = awWrite2(kRegBrtMsb, msb, lsb);
             if (ok && wantOn) {
                 ok = awWriteReg(kRegStrEn, gStrEnOn);
                 if (ok) gStrIsOn = true;
@@ -425,22 +434,25 @@ public:
         if (!dict) return kIOReturnBadArgument;
         uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
-            int32_t fixed = (int32_t)nits->unsigned32BitValue();
-            if (fixed <= 0) {
-                goal = 0;
-            } else {
-                uint64_t scale = (uint64_t)kMaxNits << 16;
-                uint64_t sc = ((uint64_t)fixed * kMaxLevel + scale / 2ULL) / scale;
-                goal = sc < 1 ? 1u : (sc > kMaxLevel ? kMaxLevel : (uint32_t)sc);
-            }
-        } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
+        /* Prefer explicit "brightness" over "brightness-nits" so dummy
+         * brightness-nits=0 metadata updates from CoreBrightness on the lock
+         * screen never blank or strobe the AW99706A backlight. */
+        if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
             int32_t v = (int32_t)brt->unsigned32BitValue();
             goal = v < 0 ? 0u : ((uint32_t)v > kMaxLevel ? kMaxLevel : (uint32_t)v);
             if (OSNumber *fp = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"))) {
                 ms = (uint32_t)(((uint64_t)fp->unsigned32BitValue() * 1000ULL) >> 16);
                 if (ms > 5000u) ms = 5000u;
             }
+        } else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+            int32_t fixed = (int32_t)nits->unsigned32BitValue();
+            if (fixed <= 0) {
+                /* Ignore uncalibrated zero brightness-nits metadata probes. */
+                return kIOReturnSuccess;
+            }
+            uint64_t scale = (uint64_t)kMaxNits << 16;
+            uint64_t sc = ((uint64_t)fixed * kMaxLevel + scale / 2ULL) / scale;
+            goal = sc < 1 ? 1u : (sc > kMaxLevel ? kMaxLevel : (uint32_t)sc);
         } else {
             return kIOReturnSuccess;
         }
@@ -475,9 +487,9 @@ extern "C" void baldur_backlight_sleep(bool dark) {
     if (dark) {
         const uint32_t cur = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         if (cur > 0u) savedLevel = cur;
-        (void)applyHardwareLevel(0u, true);
+        (void)applyHardwareLevel(0u, true, true);
     } else {
-        (void)applyHardwareLevel(savedLevel ? savedLevel : kDefaultLevel, true);
+        (void)applyHardwareLevel(savedLevel ? savedLevel : kDefaultLevel, true, false);
     }
 }
 

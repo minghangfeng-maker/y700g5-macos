@@ -141,10 +141,11 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     bt_dir = svc_dir / "bt"
     power_dir = svc_dir / "power"
     pmic_dir = svc_dir / "pmic"
+    dp_dir = svc_dir / "dp"
     audio_dir = svc_dir / "audio"
     wifi_vendor = device / "package/BaldurWifi/vendor"
     touch_dir = device / "package/BaldurTouch"
-    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, audio_dir, wifi_vendor, touch_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, dp_dir, audio_dir, wifi_vendor, touch_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
@@ -173,6 +174,9 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (pmic_dir / "WujiSoccp.cpp", [], False),
         (pmic_dir / "WujiPmicGlink.cpp", [], False),
         (pmic_dir / "WujiBattery.cpp", [], False),
+        (dp_dir / "BaldurFsa4480.c", [], True),
+        (dp_dir / "WujiMdpClock.c", [], True),
+        (dp_dir / "WujiDp.cpp", [], False),
         (audio_dir / "Sm8850Platform/Sm8850Gcc.c", [], True),
         (audio_dir / "Sm8850Platform/Sm8850Rpmh.c", [], True),
         (audio_dir / "GeniI2c.c", [], True),
@@ -184,6 +188,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (audio_dir / "WujiAudioPas.c", [], True),
         (audio_dir / "BaldurMicHw.cpp", [], False),
         (audio_dir / "BaldurMic.c", [], True),
+        (audio_dir / "WujiDpAudio.c", [], True),
         (audio_dir / "BaldurAudioGlue.cpp", [], False),
         (audio_dir / "ShengAudioService.cpp", [], False),
         (audio_dir / "WujiAudio.cpp", [], False),

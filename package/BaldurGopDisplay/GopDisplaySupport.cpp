@@ -25,6 +25,7 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSet.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
@@ -286,8 +287,12 @@ constexpr uint16_t kMetaClassBaseDiversity = 0xcda1; /* "_ZTV15OSMetaClassBase" 
  *     WindowServer falls back to its own 1/60 s heartbeat.
  *   swap_info_notify_dispatch(self, SwapInfoBlob *) forwards swap statistics. */
 constexpr uintptr_t kLegacySwapNotifyDispatchFixture = 0xfffffe000ac2e678ull;
+constexpr uintptr_t kLegacyRelbufinfoNotifyFixture = 0xfffffe000ac2e780ull;
 constexpr uintptr_t kLegacyRefreshPropertiesFixture = 0xfffffe000ac329d0ull;
 constexpr uintptr_t kLegacySwapInfoDispatchFixture = 0xfffffe000ac2e844ull;
+constexpr uintptr_t kLegacyHotPlugNotifyFixture = 0xfffffe000ac2e954ull;
+constexpr uintptr_t kIosurfaceCreateFixture = 0xfffffe000aef4218ull;
+constexpr uintptr_t kIosurfaceAllocateFixture = 0xfffffe000aede790ull;
 constexpr unsigned kLegacyNotifyObjectOffset = 0x2108;
 
 bool gIoavProbed;
@@ -1218,21 +1223,76 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
 
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
 {
-    /* The family's hotPlug_notify is non-virtual and has no adopted vtable slot;
-     * this backend publishes the state directly instead. What the panel
-     * connection carries is one word - the gated setter
-     * (__ZN25IOMobileFramebufferLegacy23set_hotPlug_state_gatedEj, 26C5035r)
-     * stores state at instance +0x2380 and get_digital_out_state_gated() reads
-     * it back for the user client - so writing it here keeps the connected
-     * answer WindowServer reads at boot. Only the workloop notification push
-     * that hotPlug_notify's runAction performs is still missing. */
     gHotplugSends = gHotplugSends + 1;
+    typedef void (*Fn)(void *, uint64_t);
+    Fn notify = legacyFamilyFunction<Fn>(kLegacyHotPlugNotifyFixture);
+    if (display && notify) {
+        notify(display, state);
+        printf("BALDUR GopDisplay: hotplug state %llu notified via family\n",
+               (unsigned long long)state);
+        return;
+    }
     if (display) {
         uint32_t value = (uint32_t)state;
         memcpy((unsigned char *)display + kLegacyHotPlugState, &value, sizeof(value));
     }
     printf("BALDUR GopDisplay: hotplug state %llu published to the family\n",
            (unsigned long long)state);
+}
+
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root, uint32_t width, uint32_t height)
+{
+    if (!root || !width || !height || width > 16384u || height > 16384u) {
+        return nullptr;
+    }
+    typedef OSObject *(*CreateFn)(OSObject *, void *, OSDictionary *);
+    typedef IOReturn (*AllocFn)(OSObject *);
+    CreateFn createFn = legacyFamilyFunction<CreateFn>(kIosurfaceCreateFixture);
+    AllocFn allocFn = legacyFamilyFunction<AllocFn>(kIosurfaceAllocateFixture);
+    if (!createFn || !allocFn) {
+        printf("BALDUR GopDisplay: default surface factories unavailable\n");
+        return nullptr;
+    }
+    const uint64_t stride = ((uint64_t)width * 4ull + 127ull) & ~127ull;
+    const uint64_t bytes = (stride * height + 4095ull) & ~4095ull;
+    OSDictionary *properties = OSDictionary::withCapacity(6);
+    if (!properties) {
+        return nullptr;
+    }
+    const char *keys[6] = {
+        "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow",
+        "IOSurfaceBytesPerElement", "IOSurfacePixelFormat", "IOSurfaceAllocSize"
+    };
+    const uint64_t values[6] = {width, height, stride, 4ull, 0x42475241ull, bytes};
+    bool valid = true;
+    for (unsigned i = 0; i < 6 && valid; ++i) {
+        OSNumber *number = OSNumber::withNumber(values[i], 64);
+        valid = number && properties->setObject(keys[i], number);
+        if (number) {
+            number->release();
+        }
+    }
+    OSObject *surface = valid ? createFn(root, nullptr, properties) : nullptr;
+    properties->release();
+    if (!surface) {
+        printf("BALDUR GopDisplay: default surface create failed\n");
+        return nullptr;
+    }
+    IOReturn status = allocFn(surface);
+    IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+    valid = (status == kIOReturnSuccess) && memory && memory->getLength() >= bytes &&
+            native_legacy_surface_width(surface) == width &&
+            native_legacy_surface_height(surface) == height &&
+            native_legacy_surface_stride(surface) == stride &&
+            native_legacy_surface_format(surface) == 0x42475241u &&
+            native_legacy_surface_planes(surface) == 0u;
+    if (!valid) {
+        printf("BALDUR GopDisplay: default surface invalid status=0x%x %ux%u\n",
+               status, width, height);
+        surface->release();
+        return nullptr;
+    }
+    return surface;
 }
 
 extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uint32_t timingStandard)
@@ -1347,11 +1407,17 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
 extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint32_t swapID,
                                                              uint64_t time1, uint64_t time2)
 {
-    (void)display;
-    (void)swapID;
-    (void)time1;
-    (void)time2;
-    return kIOReturnSuccess;
+    typedef IOReturn (*Fn)(void *, uint32_t, uint64_t, uint64_t);
+    Fn dispatch = legacyFamilyFunction<Fn>(kLegacyRelbufinfoNotifyFixture);
+    if (!display || !dispatch) {
+        return kIOReturnSuccess;
+    }
+    uintptr_t notification = 0;
+    memcpy(&notification, (const unsigned char *)display + kLegacyNotifyObjectOffset, sizeof(notification));
+    if (!notification) {
+        return kIOReturnSuccess;
+    }
+    return dispatch(display, swapID, time1, time2);
 }
 
 extern "C" __attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)

@@ -132,7 +132,7 @@ def demangled_label(symbol, class_name='NativeLegacyDisplay'):
     return rest[len(digits):len(digits) + length]
 
 
-def generate_traits(path, abi, owned_slots, ioservice_slots):
+def generate_traits(path, abi, owned_slots, ext_owned_slots, ioservice_slots):
     offsets = (('SURFACE_DESCRIPTOR', 0x30, 8), ('SURFACE_WIDTH', 0x58, 8),
                ('SURFACE_HEIGHT', 0x60, 8), ('SURFACE_STRIDE', 0x68, 8),
                ('SURFACE_FORMAT', 0x80, 4), ('SURFACE_PLANES', 0x98, 4))
@@ -153,7 +153,9 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         lines.append(f'#define BALDUR_GOP_SLOT_{name.upper()} {slot}u')
     lines += [
         f'#define BALDUR_GOP_OWNED_COUNT {len(owned_slots)}u',
+        f'#define BALDUR_EXT_OWNED_COUNT {len(ext_owned_slots)}u',
         'extern "C" const unsigned baldur_gop_owned_slots[BALDUR_GOP_OWNED_COUNT];',
+        'extern "C" const unsigned baldur_ext_owned_slots[BALDUR_EXT_OWNED_COUNT];',
         'extern "C" const unsigned short baldur_gop_slot_diversity[BALDUR_GOP_SLOT_COUNT];',
         '',
     ]
@@ -166,6 +168,9 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         f'extern "C" const unsigned baldur_gop_owned_slots[{len(owned_slots)}] = {{',
         '    ' + ', '.join(str(slot) for slot in owned_slots),
         '};',
+        f'extern "C" const unsigned baldur_ext_owned_slots[{len(ext_owned_slots)}] = {{',
+        '    ' + ', '.join(str(slot) for slot in ext_owned_slots),
+        '};',
         f'extern "C" const unsigned short baldur_gop_slot_diversity[{len(abi["slots"])}] = {{',
     ]
     values = [int(diversity, 16) for _, diversity in abi['slots']]
@@ -173,6 +178,121 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         source.append('    ' + ', '.join(f'0x{value:04x}' for value in values[start:start + 16]) + ',')
     source += ['};', '']
     (path.parent / 'GopDisplayTraits.cpp').write_text('\n'.join(source))
+
+
+EXT_EXTRA_METHODS = {
+    'getBlock': (333, 'IOReturn getBlock(void *,uint32_t,uint32_t,const uint64_t *,uint32_t,void *,uint32_t)', 'getBlock_136803'),
+    'protectionBits': (367, 'uint64_t protectionBits()', 'opaque367_159458'),
+    'finfoSupportIOSharedQueue': (461, 'bool finfoSupportIOSharedQueue()', 'opaque461_202156'),
+}
+EXT_UNOWNED_METHODS = {'completeCurrentSwap', 'create_default_fb_surface', 'applyStateRequest'}
+EXT_IOSERVICE_SLOTS = ('probe', 'start', 'stop', 'free', 'setPowerState', 'newUserClient', 'registerService')
+
+
+def generate_ext_abi_header(path, abi):
+    """Pure-virtual IOMobileFramebufferLegacy ABI header for BaldurExtDisplay (WujiExtDisplay)."""
+    display, request, notify = abi['display'], abi['request'], abi['notify']
+    first, count = abi['base_slots'], len(abi['slots'])
+    methods = dict(abi['methods'])
+    prototypes = dict(abi['prototypes'])
+    names = {k: v[0] for k, v in abi['names'].items()}
+    for mname, (slot, proto, pac_name) in EXT_EXTRA_METHODS.items():
+        methods[mname] = slot
+        prototypes[mname] = proto
+        names[mname] = pac_name
+        names.pop(f'opaque{slot}', None)
+    by_slot = {slot: name for name, slot in methods.items()}
+    # Slot 296 is declared as opaque296 (overridden by extDisplayArea), not a guard leaf.
+    ext_leaf_slots = [slot for slot in range(first, count) if slot not in by_slot and slot != 296]
+    renames = sorted((methods[base] if base in methods else int(base[len('opaque'):]), base, pac)
+                     for base, pac in names.items())
+    header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure-virtual 26C5035r IOMobileFramebufferLegacy ABI for BaldurExtDisplay.cpp.
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
+static constexpr unsigned kLegacyVsyncClients={display['vsync_clients']};
+static constexpr unsigned kRequestRect0={request['rect0']},kRequestRect1={request['rect1']},kRequestMasks={request['masks']},kRequestOptions={request['options']},kRequestDims={request['dims']},kRequestSurfaces={request['surfaces']};
+static constexpr unsigned kLegacyCurrentSwap={display['current']};
+static constexpr unsigned kRequestDropReasons={request.get('drop_reasons', 0)},kRequestSwapInfoA={request.get('swap_info_a', 0)},kRequestSwapInfoB={request.get('swap_info_b', 0)},kRequestSwapID=1140;
+static constexpr unsigned kLegacySwapInfoTime={display.get('swap_info_time', 0)},kLegacySwapInfoHeld={display.get('swap_info_held', 0)},kLegacyLastSwapID=8632,kLegacyWidth={display['width']},kLegacyHeight={display['height']};
+static constexpr unsigned kNotifyAsyncReference={notify.get('async_reference', 0)},kNotifyMask={notify.get('mask', 0)},kNotifyLastTime={notify.get('last_time', 0)};
+static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
+#define NATIVE_LEGACY_MACOS 1
+#define BALDUR_EXT_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in ext_leaf_slots)}
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
+extern "C" void native_baldur_ext_adopt(void *);
+extern "C" IOService *native_legacy_parent_probe(void *,IOService *,SInt32 *);
+extern "C" IOReturn native_legacy_parent_display_area(void *,float *);
+extern "C" void native_legacy_parent_free(void *);
+extern "C" bool native_legacy_parent_start(void *,IOService *);
+extern "C" void native_legacy_parent_stop(void *,IOService *);
+extern "C" IOReturn native_legacy_parent_set_power_state(void *,unsigned long,IOService *);
+extern "C" IOReturn native_legacy_parent_new_user_client(void *,task_t,void *,UInt32,IOUserClient **);
+extern "C" bool native_legacy_parent_refresh_attributes(void *,uint64_t *,bool);
+extern "C" void native_legacy_parent_complete_current_swap(void *);
+extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
+extern "C" void native_legacy_parent_create_default_surface(void *);
+'''
+    for _, base, pac in renames:
+        header += f'#define {base} {pac}\n'
+    header += f'''class IOMobileFramebufferLegacy : public IOService {{
+protected:
+ IOMobileFramebufferLegacy(const OSMetaClass *meta) : IOService(meta) {{}}
+ ~IOMobileFramebufferLegacy() override = default;
+public:
+ unsigned char originalPrivate[{int(abi['instance_size'], 16)}-sizeof(IOService)];
+ bool installDefaultSurface(uint32_t width,uint32_t height) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  OSObject *root=nullptr,*surface=nullptr;
+  memcpy(&surface,self+kLegacyDefaultSurface,sizeof(surface));
+  if(surface)return true;
+  memcpy(&root,self+{display['surface_root']},sizeof(root));
+  if(!root)return false;
+  surface=native_legacy_default_surface_create(root,width,height);
+  if(!surface)return false;
+  memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
+  return true;
+ }}
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {{
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{display['head']},sizeof(request));return request;
+ }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  const OriginalLegacySwapRequest *next=nullptr;
+  if(request)memcpy(&next,reinterpret_cast<const unsigned char *>(request)+{request['next']},sizeof(next));
+  return next;
+ }}
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+{display['current']},8);memcpy(&head,self+{display['head']},8);memcpy(&tail,self+{display['tail']},8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+{request['next']},8);memcpy(&previous,bytes+{request['prev']},8);
+  if(previous!=self+{display['head']})return false;
+  if(next) {{
+   const void *link=self+{display['head']};
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{request['prev']},&link,8);
+  }} else if(tail!=bytes+{request['next']})return false;
+  memcpy(self+{display['current']},&request,8);
+  if(next) {{memcpy(self+{display['head']},&next,8);}}
+  else {{const void *empty=nullptr,*emptyTail=self+{display['head']};memcpy(self+{display['head']},&empty,8);memcpy(self+{display['tail']},&emptyTail,8);}}
+  return true;
+ }}
+'''
+    for slot in range(first, count):
+        if slot in by_slot:
+            prototype = prototypes[by_slot[slot]].replace('=0', '').strip()
+            header += f' virtual {prototype}=0;\n'
+        elif slot == 296:
+            header += ' virtual void opaque296()=0;\n'
+        else:
+            header += f' virtual __attribute__((noreturn)) void opaque{slot}()=0;\n'
+    header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={int(abi["instance_size"], 16)},"Actual original instance extent");\n'
+    path.write_text(header)
 
 
 def generate_abi_header(path, abi):
@@ -1257,14 +1377,21 @@ def main():
     archive.unlink(missing_ok=True)
 
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
+    generate_ext_abi_header(output / 'OriginalExtFramebufferABI.h', abi)
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
+    ext_display = device / 'package/BaldurGopDisplay/BaldurExtDisplay.cpp'
 
     includes = [output, gop_dir, device / 'package/BaldurGopDisplay',
                 device / 'package/BaldurA840/vendor',
+                device / 'package/BaldurMacos27Services/dp',
+                device / 'package/BaldurMacos27Services/pmic',
                 tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
     objects = []
-    for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
+    for path, extra_flags in (
+        (gen_display, ['-DNATIVE_LEGACY_MACOS=1']),
+        (ext_display, ['-DNATIVE_LEGACY_MACOS=1']),
+    ):
         obj = output / (path.stem + '.o')
         command = build_compile_cmd(cpp_record, path, obj, includes, extra_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
@@ -1274,17 +1401,16 @@ def main():
         if result.returncode:
             raise SystemExit(f'{path.name}:\n{result.stdout[-8000:]}')
         target.check_object(obj.read_bytes(), path.name)
-        if path.name == DISPLAY_SOURCE:
-            init = '__GLOBAL__sub_I_' + path.name
-            late = obj.with_suffix('.late.o')
-            defer_constructor(obj, late, init)
-            target.check_object(late.read_bytes(), path.name + ' deferred')
-            undef = subprocess.check_output(['xcrun', 'nm', '-u', str(late)], text=True)
-            bad = [line for line in undef.splitlines()
-                   if 'IOMobileFramebuffer' in line or 'IOAV' in line or 'IOAVElement' in line]
-            if bad:
-                raise SystemExit('Unexpected undefined IOMobileFramebuffer symbols:\n' + '\n'.join(bad))
-            obj = late
+        init = '__GLOBAL__sub_I_' + path.name
+        late = obj.with_suffix('.late.o')
+        defer_constructor(obj, late, init)
+        target.check_object(late.read_bytes(), path.name + ' deferred')
+        undef = subprocess.check_output(['xcrun', 'nm', '-u', str(late)], text=True)
+        bad = [line for line in undef.splitlines()
+               if 'IOMobileFramebuffer' in line or 'IOAV' in line or 'IOAVElement' in line]
+        if bad:
+            raise SystemExit(f'{path.name} unexpected undefined IOMobileFramebuffer symbols:\n' + '\n'.join(bad))
+        obj = late
         objects.append(obj)
 
     # Audit the compiled vtable slot by slot before the bootstrap is compiled: the
@@ -1338,7 +1464,42 @@ def main():
         if name not in ioservice:
             raise SystemExit(f'IOService::{name} slot was not located in the owned vtable')
 
-    generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), ioservice)
+    # Audit WujiExtDisplay (BaldurExtDisplay.cpp) vtable and collect its owned slots + IOService::probe slot.
+    ext_data = objects[1].read_bytes()
+    ext_sections, ext_symbols = object_layout(ext_data)
+    ext_entries = object_vtable(ext_data, ext_sections, ext_symbols, '__ZTV14WujiExtDisplay', count)
+    if any(entry is None for entry in ext_entries):
+        raise SystemExit('WujiExtDisplay vtable is not an exact authenticated-pointer array of 483 entries')
+    ext_expected_legacy = ({slot for name, slot in abi['methods'].items() if name not in EXT_UNOWNED_METHODS}
+                           | {slot for slot, _, _ in EXT_EXTRA_METHODS.values()} | {296})
+    ext_owned, ext_base_found, ext_failures = [], {}, []
+    for index, (symbol, discriminator) in enumerate(ext_entries):
+        label = demangled_label(symbol, 'WujiExtDisplay')
+        if index < abi['base_slots']:
+            if label in EXT_IOSERVICE_SLOTS:
+                if discriminator != diversities[index]:
+                    ext_failures.append(
+                        f'WujiExtDisplay::{label} slot {index}: compiled diversity '
+                        f'{discriminator:#x} != fixture {diversities[index]:#x}')
+                ext_base_found[label] = index
+                ext_owned.append(index)
+                if label not in ioservice:
+                    ioservice[label] = index
+                    ioservice_diversity[label] = diversities[index]
+            continue
+        if discriminator != diversities[index] and index not in REBOUND_SLOTS:
+            ext_failures.append(f'WujiExtDisplay slot {index}: diversity {discriminator:#x} != {diversities[index]:#x}')
+        if index in ext_expected_legacy:
+            if label is None:
+                ext_failures.append(f'WujiExtDisplay slot {index}: expected override, got {symbol}')
+            ext_owned.append(index)
+    if ext_failures:
+        raise SystemExit('\n'.join(ext_failures[:8]))
+    for name in EXT_IOSERVICE_SLOTS:
+        if name not in ext_base_found:
+            raise SystemExit(f'WujiExtDisplay::{name} slot was not located in its vtable')
+
+    generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), sorted(ext_owned), ioservice)
     # M3 runs NativeSoftGpu + NativeSoftMetal only: there is no Adreno hardware
     # driver archive for the SM8850P, so no Adreno macro is defined and
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
@@ -1370,7 +1531,9 @@ def main():
             raise SystemExit(f'Archive references an original family symbol: {original}')
     defined = subprocess.check_output(['xcrun', 'nm', '-g', '-U', '-n', *map(str, objects)], text=True)
     for symbol in ('__ZTV19NativeLegacyDisplay', '__ZN19NativeLegacyDisplay10gMetaClassE',
-                   'native_baldur_legacy_parent', 'native_baldur_gop_display_start'):
+                   '__ZTV14WujiExtDisplay', '__ZN14WujiExtDisplay10gMetaClassE',
+                   'native_baldur_legacy_parent', 'native_baldur_gop_display_start',
+                   'wuji_extdisp_start'):
         if defined.count(symbol) != 1:
             raise SystemExit(f'{symbol} is not defined exactly once in the archive')
 

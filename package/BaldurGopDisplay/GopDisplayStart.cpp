@@ -111,12 +111,14 @@ static OSData *baldur_display_edid(unsigned rot)
 }
 extern "C" void baldur_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void wuji_extdisp_start(void);
 
 namespace {
 volatile uint32_t gGopStarted = 0;
 const OSMetaClass *gLegacyParent = nullptr;
 uintptr_t gLegacyVtable = 0;
 uint64_t *gLegacyTable = nullptr;
+uint64_t *gExtTable = nullptr;
 
 // Resolve one live family vtable entry for this call site.
 //
@@ -180,6 +182,16 @@ bool legacySlotIsOwned(unsigned slot)
     default:
         return false;
     }
+}
+
+bool extSlotIsOwned(unsigned slot)
+{
+    for (unsigned i = 0; i < BALDUR_EXT_OWNED_COUNT; i++) {
+        if (baldur_ext_owned_slots[i] == slot) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool legacyVtableLooksReviewed(uintptr_t vtable)
@@ -253,8 +265,52 @@ extern "C" void native_baldur_gop_adopt(void *object)
     *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(gLegacyTable, ptrauth_key_cxx_vtable_pointer, vdisc);
 }
 
-// Qualified base calls in NativeLegacyDisplay.cpp are routed here: the live
+extern "C" void native_baldur_ext_adopt(void *object)
+{
+    if (!object || !gLegacyVtable) {
+        return;
+    }
+    uintptr_t rawStatic = *(uintptr_t *)object;
+    uintptr_t staticTable = (uintptr_t)ptrauth_strip((void *)rawStatic, ptrauth_key_cxx_vtable_pointer);
+    if (!staticTable) {
+        return;
+    }
+    if (!gExtTable) {
+        uint64_t *table = (uint64_t *)IOMallocZero(sizeof(uint64_t) * BALDUR_GOP_SLOT_COUNT);
+        if (!table) {
+            printf("BALDUR ExtDisplay: no memory for adopted vtable\n");
+            return;
+        }
+        const uint64_t *origWords = (const uint64_t *)gLegacyVtable;
+        const uint64_t *ownedWords = (const uint64_t *)staticTable;
+        for (unsigned slot = 0; slot < BALDUR_GOP_SLOT_COUNT; slot++) {
+            uint64_t src = extSlotIsOwned(slot) ? ownedWords[slot] : origWords[slot];
+            void *stripped = ptrauth_strip((void *)(uintptr_t)src, ptrauth_key_function_pointer);
+            uint64_t disc = ptrauth_blend_discriminator(&table[slot], baldur_gop_slot_diversity[slot]);
+            table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(stripped, ptrauth_key_function_pointer, disc);
+        }
+        gExtTable = table;
+        printf("BALDUR ExtDisplay: adopted %u overrides (resigned at %p)\n",
+               BALDUR_EXT_OWNED_COUNT, (void *)table);
+    }
+    uint64_t vdisc = ptrauth_blend_discriminator(object, 0xcda1u);
+    *(uintptr_t *)object = (uintptr_t)ptrauth_sign_unauthenticated(gExtTable, ptrauth_key_cxx_vtable_pointer, vdisc);
+}
+
+// Qualified base calls in NativeLegacyDisplay.cpp / BaldurExtDisplay.cpp are routed here: the live
 // original slot, never a linked symbol.
+extern "C" IOService *native_legacy_parent_probe(void *display, IOService *provider, SInt32 *score)
+{
+    typedef IOService *(*Fn)(void *, IOService *, SInt32 *);
+    return legacyEntry<Fn>(BALDUR_GOP_SLOT_PROBE)(display, provider, score);
+}
+
+extern "C" IOReturn native_legacy_parent_display_area(void *display, float *area)
+{
+    typedef IOReturn (*Fn)(void *, float *);
+    return legacyEntry<Fn>(296)(display, area);
+}
+
 extern "C" void native_legacy_parent_free(void *display)
 {
     typedef void (*Fn)(void *);
@@ -739,6 +795,7 @@ extern "C" void native_baldur_gop_display_start(void)
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
         baldur_dpu_start();
+        wuji_extdisp_start();
     }
     display->release();
     resources->release();
