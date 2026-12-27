@@ -3037,6 +3037,18 @@ static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
 static uint64_t gpu_last_submit_abs;
+extern void baldur_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
+
+void
+baldur_gpu_input_boost(uint32_t ms)
+{
+	(void)ms;
+	if (!__atomic_load_n(&gpu_ready, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	__atomic_store_n(&gpu_dcvs_kick, 1u, __ATOMIC_RELAXED);
+	thread_wakeup(&gpu_dcvs_chan);
+}
 static uint32_t gpu_reuse_lines;
 static uint64_t gpu_reuse_count, gpu_resubmit_count;
 
@@ -4007,6 +4019,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		at_level[cur] += ns;
 		const bool pending = (int32_t)(gpu_seqno - gpu_retired()) > 0;
 		const bool active = busy_ns > 0 || pending;
+		if (baldur_gpu_activity_notify && ns > 0) {
+			const uint32_t busy_pct = (uint32_t)((busy_ns * 100ull) / ns);
+			if (busy_pct >= 25u) {
+				baldur_gpu_activity_notify(busy_pct);
+			}
+		}
 		if (__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED)) {
 			boost_hz = MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
 			absolutetime_to_nanoseconds(t, &since);

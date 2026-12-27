@@ -31,6 +31,7 @@ extern "C" void baldur_bluetooth_probe(void);
 extern "C" void baldur_backlight_probe(void);
 extern "C" void baldur_platform_power_probe(void);
 extern "C" void baldur_boot_switch_probe(void);
+extern "C" void baldur_cpufreq_probe(void);
 extern "C" void baldur_buttons_probe(void);
 extern "C" void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
                                     uint32_t *outReports, uint32_t *outMask);
@@ -381,6 +382,7 @@ extern "C" void native_baldur_services_start(void)
     baldur_bluetooth_probe();
     baldur_platform_power_probe();
     baldur_boot_switch_probe();
+    baldur_cpufreq_probe();
     baldur_backlight_probe();
     baldur_buttons_probe();
     wuji_battery_start();

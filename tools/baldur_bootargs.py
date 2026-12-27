@@ -41,7 +41,7 @@ CORE_FLAGS = (
     "baldur-early-console=1",
     "baldur-usb-cdc=1",
 )
-REQUIRED_PREFIXES = ("timebase-hz=",)
+REQUIRED_PREFIXES = ("timebase-hz=", "vsync=")
 
 # M3 software-rendered desktop: BaldurGopDisplay + BaldurMacos27Services.
 DESKTOP_FLAGS = (
@@ -60,7 +60,6 @@ DESKTOP_FLAGS = (
     "gpu-addon=1",
     "baldur-a840=2",
     "stderr-log=1",
-    "vsync=60",
     "vsync-fixed=1",
     "ml-timeout-sched-preemption=0",
     "sched_preemption_disable_debug_mode=0",

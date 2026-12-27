@@ -1281,10 +1281,21 @@ uint32_t detectIrqActiveLevel(uint32_t polArg)
     return activeLevel;
 }
 
+extern "C" void baldur_input_boost(uint32_t ms) __attribute__((weak_import));
+
 void emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
                         uint8_t *reportBytes, const baldurtouch::GestureOut &out,
                         uint64_t &totalReports)
 {
+    if (out.count > 0 && baldur_input_boost) {
+        static uint64_t lastBoostNs = 0;
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        if (nowNs - lastBoostNs >= 80000000ULL) {
+            lastBoostNs = nowNs;
+            baldur_input_boost(200u);
+        }
+    }
     for (unsigned r = 0; r < out.count; ++r) {
         uint8_t buf[baldurtouch::kPointerBytes] = {};
         baldurtouch::encodePointerReport(out.events[r], buf);

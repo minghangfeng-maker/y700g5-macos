@@ -96,9 +96,9 @@ static OSData *baldur_display_edid(unsigned rot)
     const char *name = "TB323FU";
     for (int i = 0; i < 13; i++) { e[77 + i] = (i < 7) ? (uint8_t)name[i] : ' '; }
     e[89] = 0x0A;
-    /* range limits: 50-165 Hz, 30-200 kHz, 400 MHz */
+    /* range limits: 50-165 Hz, 30-250 kHz, 800 MHz */
     e[90] = 0x00; e[91] = 0x00; e[92] = 0x00; e[93] = 0xFD; e[94] = 0x00;
-    e[95] = 50; e[96] = 165; e[97] = 30; e[98] = 200; e[99] = 40;
+    e[95] = 50; e[96] = 165; e[97] = 30; e[98] = 250; e[99] = 80;
     e[100] = 0x00; e[101] = 0x0A;
     for (int i = 102; i < 108; i++) { e[i] = 0x20; }
     /* dummy descriptor */
