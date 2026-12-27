@@ -162,6 +162,57 @@ int peach_rx_new_queues(PeachRx *r, PeachMhiDma memory)
     prepare_queues(r); barrier(r);
     return 0;
 }
+int peach_rx_prefill(PeachRx *r)
+{
+    if (!r || !r->prepared || r->started || r->in_flight) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    PeachSrng *ring = &r->rings[PeachSrngRxBuffer];
+    if (!ring->prepared || ring->started || ring->error || ring->entries <= PEACH_RX_BUFFERS ||
+        ring->dwords != 2) return PeachMhiInvalid;
+    RTRY(r, health(r));
+    uint32_t *desc = (uint32_t *)ring->descriptors.bytes;
+    for (unsigned i = 0; i < PEACH_RX_BUFFERS; i++) {
+        unsigned char *p = (unsigned char *)r->buffers.bytes + i * PEACH_RX_BUFFER_BYTES;
+        memset(p, 0, PEACH_HTT_RX_PACKET_OFFSET);
+        r->cookies[i] = (1u << 8) | i;
+        r->owned[i] = 1;
+        r->in_flight++;
+        desc[i * 2] = (uint32_t)(r->buffers.iova + i * PEACH_RX_BUFFER_BYTES);
+        desc[i * 2 + 1] = RX_RBM << 8 | r->cookies[i] << 12;
+    }
+    ring->wp = PEACH_RX_BUFFERS;
+    barrier(r);
+    *(volatile uint32_t *)ring->head.bytes = PEACH_RX_BUFFERS * ring->dwords;
+    barrier(r);
+    return 0;
+}
+int peach_rx_replenish_only(PeachRx *r)
+{
+    if (!r || !r->prepared || r->started) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    if (!r->rings[PeachSrngRxBuffer].started || r->rings[PeachSrngRxBuffer].error)
+        return PeachMhiInvalid;
+    if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
+    if (r->in_flight == 0) r->repost = PEACH_RX_BUFFERS;
+    return replenish(r);
+}
+int peach_rx_mark_started(PeachRx *r, unsigned peer_metadata_version)
+{
+    if (!r || !r->prepared || r->started || !peer_metadata_version ||
+        peer_metadata_version > 2) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
+    r->peer_metadata_version = peer_metadata_version;
+    unsigned all_ready = 1;
+    for (unsigned i = 0; i < PeachSrngKinds; i++) {
+        if (!r->rings[i].started || r->rings[i].error) {
+            all_ready = 0;
+            break;
+        }
+    }
+    if (all_ready) r->started = 1;
+    return 0;
+}
 int peach_rx_config_only(PeachRx *r, PeachHtt *h, unsigned pdev)
 {
     if (!r || !r->prepared || r->started || !h) return PeachMhiInvalid;
@@ -173,22 +224,8 @@ int peach_rx_replenish_start(PeachRx *r, unsigned peer_metadata_version)
 {
     if (!r || !r->prepared || r->started || !peer_metadata_version ||
         peer_metadata_version > 2) return PeachMhiInvalid;
-    if (r->error) return r->error;
-    if (!r->rings[PeachSrngRxBuffer].started || r->rings[PeachSrngRxBuffer].error)
-        return PeachMhiInvalid;
-    if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
-    r->repost = PEACH_RX_BUFFERS;
-    RTRY(r, replenish(r));
-    r->peer_metadata_version = peer_metadata_version;
-    unsigned all_ready = 1;
-    for (unsigned i = 0; i < PeachSrngKinds; i++) {
-        if (!r->rings[i].started || r->rings[i].error) {
-            all_ready = 0;
-            break;
-        }
-    }
-    if (all_ready) r->started = 1;
-    return 0;
+    RTRY(r, peach_rx_replenish_only(r));
+    return peach_rx_mark_started(r, peer_metadata_version);
 }
 int peach_rx_start(PeachRx *r, PeachHtt *h, unsigned pdev, unsigned peer_metadata_version)
 {

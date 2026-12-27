@@ -230,10 +230,15 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
         (h->configured[r->pdev] & (1u << r->id))) return PeachMhiInvalid;
     if (h->error) return h->error;
     size_t bytes = (size_t)r->entries * r->entry_dwords * 4;
+    uint32_t head_val = u32(r->head.bytes);
+    unsigned head_ok = (head_val == 0) ||
+        (h->allow_nonzero_head && r->id == 5 && r->type == PeachHttSwToSw &&
+         head_val < r->entries * r->entry_dwords && (head_val % r->entry_dwords) == 0);
     if (!dma_valid(h, r->descriptors, bytes, 64) || !dma_valid(h, r->head, 4, 4) ||
         !dma_valid(h, r->tail, 4, 4) || overlaps(r->descriptors, bytes, r->head, 4) ||
         overlaps(r->descriptors, bytes, r->tail, 4) || overlaps(r->head, 4, r->tail, 4) ||
-        u32(r->head.bytes) || u32(r->tail.bytes)) return PeachMhiInvalid;
+        !head_ok || u32(r->tail.bytes))
+        return PeachMhiInvalid;
     /* Current vendor struct includes the final IPA thresholds word (56B).
      * Polling: no MSI, interrupt thresholds, swaps, IPA or direct refill. */
     uint32_t command[14] = {0};
@@ -259,7 +264,8 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
     h->setup_pending = 1; h->setup_sent = h->setup_done = 0;
     h->setup_pdev = r->pdev; h->setup_id = r->id; h->setup_status = 0xffffffffu;
     h->htc->ce->ops.barrier(h->htc->ce->ops.context);
-    int err = send_message(h, command, sizeof(command));
+    size_t msg_bytes = h->srng_setup_13w ? 52u : sizeof(command);
+    int err = send_message(h, command, msg_bytes);
     if (err) return err;
     h->setup_sent = 1;
     if (!no_reply) {
@@ -275,9 +281,10 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
 }
 int peach_htt_config_rx(PeachHtt *h, unsigned pdev, unsigned buffer_bytes)
 {
-    if (!h || !h->confirmed || h->setup_pending || h->rx_config_sent || pdev >= 4 ||
+    if (!h || !h->confirmed || h->setup_pending || pdev >= 4 ||
+        (h->rx_config_mask & (1u << pdev)) ||
         !(h->configured[0] & (1u << 5)) ||
-        !(h->configured[pdev] & (1u << 7)) ||
+        !((h->configured[pdev] & (1u << 7)) || (h->configured[pdev] & (1u << 0))) ||
         buffer_bytes < PEACH_HTT_RX_PACKET_OFFSET + 14 || buffer_bytes > 65535)
         return PeachMhiInvalid;
     /* htt_rx_ring_selection_cfg_t: all 33 words, including newer optional
@@ -296,6 +303,7 @@ int peach_htt_config_rx(PeachHtt *h, unsigned pdev, unsigned buffer_bytes)
     /* word11 bit23 is deliberately zero: full, not compacted, TLVs. */
     int err = send_message(h, command, sizeof(command));
     if (err) return err;
+    h->rx_config_mask |= 1u << pdev;
     h->rx_config_sent = 1; h->rx_pdev = pdev;
     return 0;
 }

@@ -24,10 +24,11 @@ typedef struct {
     unsigned setup_pending, setup_sent, setup_done, setup_pdev, setup_id, setup_status;
     uint32_t configured[4];
     unsigned rx_config_sent, rx_pdev, backpressure_reports;
+    uint32_t rx_config_mask;
     uint32_t peer_generation;
     PeachHttPeer peers[PEACH_HTT_PEERS];
     uint32_t last_message;
-    unsigned rxmac_no_watermark;
+    unsigned rxmac_no_watermark, srng_setup_13w, allow_nonzero_head;
     int error;
 } PeachHtt;
 int peach_htt_init(PeachHtt *, PeachHtc *);
