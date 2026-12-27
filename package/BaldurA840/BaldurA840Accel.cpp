@@ -81,12 +81,13 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("NativeAdrenoCoherentImports", coherentImports ? 1ULL : 0ULL, 32);
     setProperty("NativeAdrenoImportClean", coherentImports ? 0ULL : 1ULL, 32);
     static char sandboxClients[1024] =
-        "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,WallpaperImageEx,"
+        "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,WallpaperImageEx,WallpaperAerials,"
         "ControlCenter,MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,"
-        "Spotlight,talagentd,iconservicesagent,CoreServicesUIAgent,SecurityAgent,"
-        "MTLCompilerService,System Settings,StorageSettings,StorageSettingsI,"
-        "GeneralSettings,Battery,Sound,Displays,com.apple.WebKit,com.apple.WebKit.GPU,"
-        "Safari,Preview,QuickLookUISer,VoiceMemos,QuickTime Player,TextEdit,Terminal";
+        "Spotlight,talagentd,iconservicesagent,CoreServicesUIAgent,SecurityAgent,avconferenced,"
+        "MTLCompilerService,System Settings,StorageSettings,StorageSettingsI,GeneralSettings,"
+        "Sharing,SharingPrefsExte,LocalAuthenticat,Battery,Sound,Displays,com.apple.WebKit,"
+        "com.apple.WebKit.GPU,Safari,Preview,QuickLookUISer,VoiceMemos,QuickTime Player,"
+        "TextEdit,Terminal";
     (void)PE_parse_boot_argn("baldur-a840-clients", sandboxClients, sizeof(sandboxClients));
     setProperty("NativeSandboxGrantProcess", sandboxClients);
     registerService();

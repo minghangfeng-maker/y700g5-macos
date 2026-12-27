@@ -2035,6 +2035,90 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
   return 1;
 }
 
+// ---- Strictly bounded LUN 4 boot_a (rw) & boot_b (ro) access for Android/macOS dual-boot ----
+static uint64_t gBootBFirst = 0, gBootBBlocks = 0;
+static bool gBootBOpen = false;
+
+extern "C" int baldur_ufs_boota_init (uint64_t *outFirst, uint64_t *outBlocks)
+{
+  if (!gHost.ready) return -1;
+  if (!gBootAOpen) {
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    if (!native_ufs_part_find ("boot_a", &lun, &first, &blocks)) return -2;
+    if (lun != 4U || blocks != 24576ULL) {
+      printf ("BALDUR-UFS: boot_a geometry mismatch lun=%u first=%llu blocks=%llu\n",
+              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks));
+      return -3;
+    }
+    if (!hostBootAOpen (first, blocks)) return -4;
+    printf ("BALDUR-UFS: verified LUN4 boot_a lba=%llu..%llu (%llu blocks, 96 MiB)\n",
+            static_cast<unsigned long long> (first),
+            static_cast<unsigned long long> (first + blocks - 1ULL),
+            static_cast<unsigned long long> (blocks));
+  }
+  if (outFirst) *outFirst = gBootAFirst;
+  if (outBlocks) *outBlocks = gBootABlocks;
+  return 0;
+}
+
+extern "C" int baldur_ufs_boota_read (uint64_t relLba, uint32_t sectors, void *dst)
+{
+  if (!gBootAOpen || !dst || !sectors || relLba >= gBootABlocks || sectors > gBootABlocks - relLba) return -1;
+  return native_ufs_part_read (4U, gBootAFirst + relLba, sectors, dst) ? 0 : -2;
+}
+
+extern "C" int baldur_ufs_boota_write (uint64_t relLba, uint32_t sectors, const void *src, int fua)
+{
+  if (!gBootAOpen || !src || !sectors || relLba >= gBootABlocks || sectors > gBootABlocks - relLba) return -1;
+  const uint8_t *p = static_cast<const uint8_t *> (src);
+  while (sectors) {
+    const uint32_t chunk = sectors > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : sectors;
+    if (hostWrite4kLun4BootA (gBootAFirst + relLba, chunk, p, fua != 0) != kIOReturnSuccess) return -2;
+    p += static_cast<uint64_t> (chunk) * 4096ULL;
+    relLba += chunk;
+    sectors -= chunk;
+  }
+  return 0;
+}
+
+extern "C" int baldur_ufs_boota_sync (void)
+{
+  if (!gBootAOpen) return -1;
+  return hostSyncCacheLun4 () == kIOReturnSuccess ? 0 : -2;
+}
+
+extern "C" int baldur_ufs_bootb_init (uint64_t *outFirst, uint64_t *outBlocks)
+{
+  if (!gHost.ready) return -1;
+  if (!gBootBOpen) {
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    if (!native_ufs_part_find ("boot_b", &lun, &first, &blocks)) return -2;
+    if (lun != 4U || blocks != 24576ULL) {
+      printf ("BALDUR-UFS: boot_b geometry mismatch lun=%u first=%llu blocks=%llu\n",
+              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks));
+      return -3;
+    }
+    gBootBFirst = first;
+    gBootBBlocks = blocks;
+    gBootBOpen = true;
+    printf ("BALDUR-UFS: verified LUN4 boot_b (RO) lba=%llu..%llu (%llu blocks, 96 MiB)\n",
+            static_cast<unsigned long long> (first),
+            static_cast<unsigned long long> (first + blocks - 1ULL),
+            static_cast<unsigned long long> (blocks));
+  }
+  if (outFirst) *outFirst = gBootBFirst;
+  if (outBlocks) *outBlocks = gBootBBlocks;
+  return 0;
+}
+
+extern "C" int baldur_ufs_bootb_read (uint64_t relLba, uint32_t sectors, void *dst)
+{
+  if (!gBootBOpen || !dst || !sectors || relLba >= gBootBBlocks || sectors > gBootBBlocks - relLba) return -1;
+  return native_ufs_part_read (4U, gBootBFirst + relLba, sectors, dst) ? 0 : -2;
+}
+
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
 extern "C" int native_ufs_extra_fault (uint32_t *out)
 {

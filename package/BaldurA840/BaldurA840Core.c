@@ -504,8 +504,8 @@ gpu_level3(void)
 #define GMU_ASID          1u
 #define GMU_SLOT          2u
 #define GMU_TABLE_PAGES   64u
-#define GPU_TABLE_PAGES   2048u        /* 8 MiB: level-9 tables + room for ~4 GiB of later 4K maps */
-#define GPU_INPUT_BITS    36u
+#define GPU_TABLE_PAGES   8192u        /* 32 MiB: up to 16 GiB mapped across 127 desktop clients */
+#define GPU_INPUT_BITS    39u          /* 512 GiB VA: 127 x 4 GiB client windows (matching wuji macOS) */
 
 struct gmu_buf {
 	const char *name;
@@ -2355,8 +2355,8 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "baldur_a840");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
-#define GPU_MAX_BOS       8192u
-#define GPU_MAX_CLIENTS   15u
+#define GPU_MAX_BOS       16384u
+#define GPU_MAX_CLIENTS   127u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
 	bool used;
@@ -2397,7 +2397,7 @@ static struct {
 	uint32_t allocs, imports, maps, submits, frees, fence, gen;
 } gpu_clients[GPU_MAX_CLIENTS];
 
-static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
+static const uint64_t gpu_window32[4][2] = {
 	{ 0x20000000ull, 0x40000000ull }, { 0x60000000ull, 0xaaa9000ull },
 	{ 0x6aaa9000ull, 0xaaa9000ull }, { 0x75552000ull, 0xaaa9000ull },
 };
@@ -2701,7 +2701,8 @@ baldur_a840_open(void)
 {
 	int c = -1;
 	lck_mtx_lock(&gpu_lock);
-	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? GPU_MAX_CLIENTS : 4;
+	const unsigned clients = gpu_smmu.tcfg.input_bits >= 39 ? GPU_MAX_CLIENTS :
+	    (gpu_smmu.tcfg.input_bits >= 36 ? 15u : 4u);
 	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;
@@ -3827,13 +3828,16 @@ gpu_watch_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
 	(void)result;
-	char last[GPU_MAX_CLIENTS][160] = { { 0 } };
+	static char last[GPU_MAX_CLIENTS][160];
+	static uint64_t mapped[GPU_MAX_CLIENTS];
+	memset(last, 0, sizeof(last));
 	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
 	printf("[BALDUR-A840] WATCH: thread started\n");
 	for (unsigned t = 0; ; t++) {
 		gpu_sleep(5000);
 		lck_mtx_lock(&gpu_lock);
-		uint64_t mapped[GPU_MAX_CLIENTS] = { 0 }, pooled = 0;
+		memset(mapped, 0, sizeof(mapped));
+		uint64_t pooled = 0;
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			const struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client >= 0 && b->client < (int)GPU_MAX_CLIENTS) {

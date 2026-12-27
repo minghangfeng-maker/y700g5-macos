@@ -693,3 +693,55 @@ static IOReturn hostSyncCache (void)
   return status;
 }
 
+// ---- Strictly bounded LUN 4 boot_a write & cache sync (for dual-boot & self-update) ----
+static uint64_t gBootAFirst = 0, gBootABlocks = 0;
+static bool gBootAOpen = false;
+
+static bool hostBootAOpen (uint64_t first, uint64_t blocks)
+{
+  if (!blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  gBootAFirst = first;
+  gBootABlocks = blocks;
+  gBootAOpen = true;
+  return true;
+}
+
+static IOReturn hostWrite4kLun4BootA (uint64_t lba, uint32_t blocks, const void *src, bool fua)
+{
+  if (!gHost.ready || !gBootAOpen || !src || !blocks || blocks > kDataMax / 4096) {
+    return kIOReturnBadArgument;
+  }
+  if (lba < gBootAFirst || blocks > gBootABlocks || lba - gBootAFirst > gBootABlocks - blocks) {
+    return kIOReturnNotPermitted;
+  }
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  memcpy (slot.data, src, blocks * 4096U);
+  uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, 30000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+static IOReturn hostSyncCacheLun4 (void)
+{
+  if (!gHost.ready || !gBootAOpen) return kIOReturnNotReady;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  uint8_t cdb[10] = { 0x35 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, 4, cdb, 10, 0, 0, 10000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
