@@ -117,7 +117,7 @@ int peach_wmi_bootstrap(PeachWmi *);
 int peach_wmi_start_management(PeachWmi *, PeachHtt *);
 int peach_wmi_poll_management(PeachWmi *);
 /* Bring-up diagnostic: send known-good 0x4003 TX_CHAIN_MASK and poll briefly for credit return. */
-int peach_wmi_probe_credits(PeachWmi *, uint32_t stage_tag);
+int peach_wmi_probe_credits(PeachWmi *, uint32_t stage_tag, uint32_t *out_added);
 /* Optional bring-up diagnostic; the real asynchronous reply is logged. */
 int peach_wmi_request_radio_stats(PeachWmi *);
 /* One STA vdev, firmware-supplied regulatory rules, passive 2.4/5GHz scan.

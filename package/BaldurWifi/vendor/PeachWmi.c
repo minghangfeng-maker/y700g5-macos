@@ -818,7 +818,7 @@ static int scan_channel(PeachWmi *w, unsigned frequency, unsigned band)
     w->channels[w->channel_count++] = (PeachWmiScanChannel){frequency, flags, power, antenna};
     return 0;
 }
-static int poll_credit_diag(PeachWmi *w, uint32_t stage_tag, uint32_t wait_us)
+static int poll_credit_diag(PeachWmi *w, uint32_t stage_tag, uint32_t wait_us, uint32_t *out_added)
 {
     unsigned ep = w->htc->wmi_endpoint;
     PeachHtcEndpoint *e = (ep < PEACH_HTC_ENDPOINTS) ? &w->htc->endpoint[ep] : NULL;
@@ -832,16 +832,23 @@ static int poll_credit_diag(PeachWmi *w, uint32_t stage_tag, uint32_t wait_us)
         w->htc->ops.sleep_us(w->htc->ops.context, 1000);
     }
     const PeachCeRing *ce3 = &w->htc->ce->channel[3].ring;
-    uint32_t hw_tail = ce3->pointer.bytes ? *(volatile uint32_t *)ce3->pointer.bytes : 0xffffffffu;
-    uint32_t hw_ent = (hw_tail != 0xffffffffu && ce3->dwords) ? (hw_tail / ce3->dwords) : 0xffffffffu;
+    const PeachCeRing *ce4 = &w->htc->ce->channel[4].ring;
+    uint32_t hw_tail3 = ce3->pointer.bytes ? *(volatile uint32_t *)ce3->pointer.bytes : 0xffffffffu;
+    uint32_t hw_ent3 = (hw_tail3 != 0xffffffffu && ce3->dwords) ? (hw_tail3 / ce3->dwords) : 0xffffffffu;
+    uint32_t hw_tail4 = ce4->pointer.bytes ? *(volatile uint32_t *)ce4->pointer.bytes : 0xffffffffu;
+    uint32_t hw_ent4 = (hw_tail4 != 0xffffffffu && ce4->dwords) ? (hw_tail4 / ce4->dwords) : 0xffffffffu;
+    uint32_t added = w->htc->credits_added - start_added;
+    if (out_added) *out_added = added;
     report(w, "WMI probe tag/cred_added", stage_tag,
-           ((e ? e->credits : 0xffu) << 16) | ((w->htc->credits_added - start_added) & 0xffffu));
-    report(w, "WMI probe CE3 wp_rp/hw_ent", (ce3->wp << 16) | ce3->rp, hw_ent);
+           ((e ? e->credits : 0xffu) << 16) | (added & 0xffffu));
+    report(w, "WMI probe CE3 wp_rp/hw_ent", (ce3->wp << 16) | ce3->rp, hw_ent3);
+    report(w, "WMI probe CE4 wp_rp/hw_ent", (ce4->wp << 16) | ce4->rp, hw_ent4);
     report(w, "WMI probe CE1/CE2 rx", w->htc->ce->rx_reaped[1], w->htc->ce->rx_reaped[2]);
     return 0;
 }
-int peach_wmi_probe_credits(PeachWmi *w, uint32_t stage_tag)
+int peach_wmi_probe_credits(PeachWmi *w, uint32_t stage_tag, uint32_t *out_added)
 {
+    if (out_added) *out_added = 0u;
     if (!w || !w->ready || w->error) return w ? w->error : PeachMhiInvalid;
     memset(w->command, 0, 20);
     tlv(w->command + 4, 82, 12);
@@ -849,7 +856,7 @@ int peach_wmi_probe_credits(PeachWmi *w, uint32_t stage_tag)
     p32(w->command + 12, 1); /* TX_CHAIN_MASK */
     p32(w->command + 16, w->radio.tx_chains);
     WTRY(w, send_command(w, 0x4003, 20));
-    return poll_credit_diag(w, stage_tag, 500000u);
+    return poll_credit_diag(w, stage_tag, 500000u, out_added);
 }
 static int configure_scan_channels(PeachWmi *w)
 {
@@ -880,7 +887,7 @@ static int configure_scan_channels(PeachWmi *w)
         p32(p + 24, ant | pw << 8); /* 20MHz width enum=0 */
     }
     WTRY(w, send_command(w, 0x3003, (size_t)(p - w->command)));
-    return poll_credit_diag(w, 0x3003u, 500000u);
+    return poll_credit_diag(w, 0x3003u, 500000u, NULL);
 }
 static int create_scan_vdev(PeachWmi *w)
 {
@@ -902,7 +909,7 @@ static int create_scan_vdev(PeachWmi *w)
     }
     tlv(p, TAG_ARRAY, 0); p += 4; /* no MLO MAC; same ABI as native non-MLO vdev */
     WTRY(w, send_command(w, 0x5001, (size_t)(p - w->command)));
-    WTRY(w, poll_credit_diag(w, 0x5001u, 500000u));
+    WTRY(w, poll_credit_diag(w, 0x5001u, 500000u, NULL));
     w->vdev_sent = 1; /* submission only: this ABI has no VDEV_CREATE ACK */
     /* Keep the firmware's exception path consistent with the Ethernet-II
      * TCL bank and RX resource configuration, including pre-key EAPOL. */

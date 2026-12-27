@@ -34,6 +34,8 @@ typedef struct {
 int peach_rx_prepare(PeachRx *, PeachSrng rings[PeachSrngKinds], PeachMhiDma);
 /* Host rings and the idle link pool are started/seeded before WMI INIT.
  * After HTT setup, this final step publishes packet buffers and filters. */
+int peach_rx_config_only(PeachRx *, PeachHtt *, unsigned pdev);
+int peach_rx_replenish_start(PeachRx *, unsigned peer_metadata_version);
 int peach_rx_start(PeachRx *, PeachHtt *, unsigned pdev, unsigned peer_metadata_version);
 PeachMhiDma peach_rx_queue(const PeachRx *, unsigned tid);
 /* After peer retirement only: use fresh retained storage. Old descriptors

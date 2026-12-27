@@ -26,6 +26,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import uuid
 import zlib
 from pathlib import Path
 
@@ -36,6 +37,12 @@ PACK_PHASE2 = ROOT / "scripts" / "pack-phase2-boot.py"
 GPU_FW_REQUIRED = ("gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_aqe.fw")
 GPU_FW_ZAP = "gen80200_zap.mbn"
 TOUCH_FW = "novatek_ts_fw.bin"
+LC_CODE_SIGNATURE = 0x1D
+BT_USERLAND_FILES = (
+    ("bin/bluetoothd", "sbin/bluetoothd", 0o755),
+    ("bin/BlueTool", "sbin/BlueTool", 0o755),
+    ("lib/QcaBTType0.dylib", "lib/QcaBTType0.dylib", 0o755),
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -112,6 +119,244 @@ def ensure_adt_aapl_phandle(adt_path: Path, work_dir: Path) -> Path:
 
 def pad8_bytes(data: bytes) -> bytes:
     return data + bytes(-len(data) % 8)
+
+
+def adt_build_node(name: str, props: list[tuple[str, bytes]], children: list[bytes] = ()) -> bytes:
+    all_props = [("name", name.encode("utf-8") + b"\x00"), *props]
+    out = bytearray(struct.pack("<II", len(all_props), len(children)))
+    for key, val in all_props:
+        kb = key.encode("utf-8")
+        if len(kb) > 31:
+            raise SystemExit(f"ERROR: ADT property name too long: {key}")
+        out += struct.pack("<32sI", kb, len(val))
+        out += val + bytes(-len(val) % 4)
+    for child in children:
+        out += child
+    return bytes(out)
+
+
+def ensure_adt_bluetooth_node(adt_path: Path, work_dir: Path, baud: int = 3200000) -> Path:
+    """Ensure /arm-io/bluetooth exists in the ADT without altering any other node."""
+    data = adt_path.read_bytes()
+
+    def parse_node(buf: bytes, off: int) -> tuple[str, int, int, int, int, list[tuple[str, int, int]]]:
+        n_props, n_children = struct.unpack_from("<II", buf, off)
+        p_off = off + 8
+        node_name = ""
+        for _ in range(n_props):
+            pname = buf[p_off : p_off + 32].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            plen = struct.unpack_from("<I", buf, p_off + 32)[0]
+            pval = buf[p_off + 36 : p_off + 36 + plen]
+            if pname == "name":
+                node_name = pval.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            p_off += 36 + ((plen + 3) & ~3)
+        c_off = p_off
+        children_info: list[tuple[str, int, int]] = []
+        for _ in range(n_children):
+            cname, _, _, _, cend, _ = parse_node(buf, c_off)
+            children_info.append((cname, c_off, cend))
+            c_off = cend
+        return node_name, n_props, n_children, off, c_off, children_info
+
+    _, _, root_nchild, _, root_end, root_children = parse_node(data, 0)
+    if root_end != len(data):
+        raise SystemExit(f"ERROR: Malformed ADT {adt_path}: walked {root_end} != {len(data)}")
+
+    arm_io = next((c for c in root_children if c[0] == "arm-io"), None)
+    if arm_io is None:
+        raise SystemExit(f"ERROR: /arm-io node not found in {adt_path}")
+    _, arm_nprops, arm_nchildren, arm_start, arm_end, arm_children = parse_node(data, arm_io[1])
+    if any(c[0] == "bluetooth" for c in arm_children):
+        print(f"[*] ADT /arm-io/bluetooth already present ({len(data)} B)")
+        return adt_path
+
+    bt_node = adt_build_node("bluetooth", [
+        ("device_type", b"bluetooth\x00"),
+        ("compatible", b"qcom,wcn786x-bt\x00qcom,wcn7850-bt\x00"),
+        ("transport-encoding", struct.pack("<I", 1)),
+        ("transport-speed", struct.pack("<I", baud)),
+    ])
+    patched = bytearray(data[:arm_end]) + bt_node + bytearray(data[arm_end:])
+    struct.pack_into("<II", patched, arm_start, arm_nprops, arm_nchildren + 1)
+    _, _, _, _, verify_end, _ = parse_node(bytes(patched), 0)
+    if verify_end != len(patched):
+        raise SystemExit(f"ERROR: Patched ADT verification failed: {verify_end} != {len(patched)}")
+    out_adt = work_dir / "baldur.bt.adt"
+    out_adt.write_bytes(bytes(patched))
+    print(f"[*] Inserted /arm-io/bluetooth into ADT ({len(data)} -> {len(patched)} B, baud={baud})")
+    return out_adt
+
+
+def macho_cdhash(path: Path) -> bytes:
+    """Compute 20-byte truncated SHA-256 CodeDirectory hash of a signed thin arm64e Mach-O."""
+    data = path.read_bytes()
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        raise SystemExit(f"ERROR: {path} is not a thin 64-bit Mach-O")
+    (ncmds,) = struct.unpack_from("<I", data, 16)
+    at = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, at)
+        if cmd == LC_CODE_SIGNATURE:
+            off, length = struct.unpack_from("<II", data, at + 8)
+            blob = data[off : off + length]
+            magic, _, count = struct.unpack_from(">III", blob, 0)
+            if magic != 0xFADE0CC0:
+                raise SystemExit(f"ERROR: {path} has invalid code signature magic")
+            for i in range(count):
+                _, start = struct.unpack_from(">II", blob, 12 + 8 * i)
+                cd_magic, cd_len = struct.unpack_from(">II", blob, start)
+                if cd_magic == 0xFADE0C02 and blob[start + 37] == 2:
+                    return hashlib.sha256(blob[start : start + cd_len]).digest()[:20]
+            raise SystemExit(f"ERROR: {path} has no SHA-256 CodeDirectory")
+        at += size
+    raise SystemExit(f"ERROR: {path} has no LC_CODE_SIGNATURE")
+
+
+def valid_trustcache_bundle(data: bytes) -> bool:
+    if len(data) < 8:
+        return False
+    (count,) = struct.unpack_from("<I", data, 0)
+    if not 0 < count <= 128 or count > (len(data) - 4) // 4:
+        return False
+    for idx in range(count):
+        start = struct.unpack_from("<I", data, 4 + 4 * idx)[0]
+        end = struct.unpack_from("<I", data, 8 + 4 * idx)[0] if idx + 1 < count else len(data)
+        if start < 4 + 4 * count or (start & 3) or end > len(data) or end - start < 24:
+            return False
+        if struct.unpack_from("<I", data, start)[0] != 2:
+            return False
+        entries = struct.unpack_from("<I", data, start + 20)[0]
+        if end - start != 24 + entries * 24:
+            return False
+        for e in range(entries):
+            at = start + 24 + e * 24
+            if not 1 <= data[at + 20] <= 4:
+                return False
+            if e and data[at - 24 : at - 4] >= data[at : at + 20]:
+                return False
+    return True
+
+
+def append_trustcache_module(tc_path: Path, cdhashes: list[bytes], work_dir: Path) -> Path:
+    """Append a new v2 TrustCache module while keeping all existing modules byte-for-byte intact."""
+    raw = tc_path.read_bytes()
+    if not valid_trustcache_bundle(raw):
+        raise SystemExit(f"ERROR: invalid input TrustCache bundle: {tc_path}")
+    (count,) = struct.unpack_from("<I", raw, 0)
+    existing_mods: list[bytes] = []
+    for idx in range(count):
+        start = struct.unpack_from("<I", raw, 4 + 4 * idx)[0]
+        end = struct.unpack_from("<I", raw, 8 + 4 * idx)[0] if idx + 1 < count else len(raw)
+        existing_mods.append(raw[start:end])
+
+    unique_hashes = sorted(set(cdhashes))
+    if not unique_hashes:
+        raise SystemExit("ERROR: refusing to append empty TrustCache module")
+    ident = uuid.uuid5(uuid.NAMESPACE_URL, "org.baldur.unixnu.bt:" + "".join(h.hex() for h in unique_hashes))
+    bt_mod = struct.pack("<I16sI", 2, ident.bytes, len(unique_hashes)) + b"".join(
+        h + bytes([2, 0, 0, 0]) for h in unique_hashes
+    )
+    all_mods = [*existing_mods, bt_mod]
+    offsets: list[int] = []
+    cursor = 4 + 4 * len(all_mods)
+    for mod in all_mods:
+        offsets.append(cursor)
+        cursor += len(mod)
+    blob = struct.pack(f"<{len(all_mods) + 1}I", len(all_mods), *offsets) + b"".join(all_mods)
+    if not valid_trustcache_bundle(blob):
+        raise SystemExit("ERROR: merged TrustCache bundle failed DarwinBoot validation")
+    out_tc = work_dir / "kernel.macho.bt.trustcache"
+    out_tc.write_bytes(blob)
+    print(
+        f"[*] Appended TrustCache module #{len(all_mods)} ({len(unique_hashes)} BT CDHashes): "
+        f"{len(raw)} -> {len(blob)} B"
+    )
+    return out_tc
+
+
+def inject_bt_userland(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    bt_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed QcaBluetooth userland into NGPUADD2 and append its TrustCache module."""
+    if not bt_dir.is_dir():
+        raise SystemExit(f"ERROR: --bt-userland-dir is not a directory: {bt_dir}")
+
+    report_hashes: dict[str, str] = {}
+    report_path = bt_dir / "report.json"
+    if report_path.is_file():
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        for rel, info in (rep.get("files") or {}).items():
+            if isinstance(info, dict) and info.get("cdhash"):
+                report_hashes[rel] = info["cdhash"]
+
+    bt_payloads: list[tuple[str, int, bytes]] = []
+    bt_cdhashes: list[bytes] = []
+    for src_rel, dst_rel, mode in BT_USERLAND_FILES:
+        src = bt_dir / src_rel
+        if not src.is_file():
+            raise SystemExit(f"ERROR: missing Bluetooth userland file {src_rel} in {bt_dir}")
+        cdh = macho_cdhash(src)
+        if src_rel in report_hashes and cdh.hex() != report_hashes[src_rel]:
+            raise SystemExit(
+                f"ERROR: CDHash mismatch for {src_rel}: computed {cdh.hex()} != report {report_hashes[src_rel]}"
+            )
+        bt_cdhashes.append(cdh)
+        raw_bytes = src.read_bytes()
+        bt_payloads.append((dst_rel, mode, raw_bytes))
+        print(f"[*] Staging BT userland {dst_rel}: {len(raw_bytes)} B, cdhash={cdh.hex()}")
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes}")
+
+    bt_dst_names = {dst_rel for _, dst_rel, _ in BT_USERLAND_FILES}
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if name in bt_dst_names:
+            continue
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+
+    for dst_rel, mode, raw_bytes in bt_payloads:
+        entries.append((dst_rel, mode, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    merged_addon = work_dir / "kernel.macho.bt.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(f"[*] Merged BT userland into NGPUADD2 OK: {merged_addon} ({len(entries)} entries, {len(merged)} B)")
+
+    merged_tc = append_trustcache_module(tc_path, bt_cdhashes, work_dir)
+    return merged_addon, merged_tc
 
 
 def inject_gpu_firmware(
@@ -230,6 +475,10 @@ def main() -> None:
                     help="Local directory containing gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn} to inject into NGPUADD2")
     ap.add_argument("--allow-missing-zap", action="store_true",
                     help="Warn instead of failing if gen80200_zap.mbn is absent in --gpu-fw-dir")
+    ap.add_argument("--bt-userland-dir", type=Path, default=None,
+                    help="Directory containing QcaBluetooth userland (bin/bluetoothd, bin/BlueTool, lib/QcaBTType0.dylib)")
+    ap.add_argument("--ensure-adt-bluetooth", action="store_true",
+                    help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
     ap.add_argument("--out", type=Path, default=ROOT / "out" / "uefi" / "tb323fu-macos27-m3-boot_a.img")
     args = ap.parse_args()
@@ -254,6 +503,8 @@ def main() -> None:
 
     kernel_in = ensure_edk2_lzma_header(required["kernel"], work_dir)
     adt_in = ensure_adt_aapl_phandle(required["adt"], work_dir)
+    if args.ensure_adt_bluetooth or args.bt_userland_dir is not None:
+        adt_in = ensure_adt_bluetooth_node(adt_in, work_dir)
     gpuaddon_in = (
         inject_gpu_firmware(
             required["gpuaddon"],
@@ -264,6 +515,14 @@ def main() -> None:
         if args.gpu_fw_dir is not None
         else required["gpuaddon"]
     )
+    trustcache_in = required["trustcache"]
+    if args.bt_userland_dir is not None:
+        gpuaddon_in, trustcache_in = inject_bt_userland(
+            gpuaddon_in,
+            trustcache_in,
+            args.bt_userland_dir.resolve(),
+            work_dir,
+        )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])
     print(f"[*] M3 boot-args ({len(boot_args)} B): {boot_args}")
 
@@ -312,7 +571,7 @@ def main() -> None:
         (kernel_in, "kernel.macho"),
         (adt_in, "kernel.macho.adt"),
         (required["vroot"], "kernel.macho.vroot"),
-        (required["trustcache"], "kernel.macho.trustcache"),
+        (trustcache_in, "kernel.macho.trustcache"),
         (gpuaddon_in, "kernel.macho.gpuaddon"),
         (required["data_dbr"], "scratch-data.img"),
     ]

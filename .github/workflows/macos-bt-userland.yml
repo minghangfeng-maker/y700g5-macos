@@ -1,0 +1,130 @@
+name: Baldur macOS 27.3 Bluetooth Userland
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub-hosted macOS runner label (default macos-26)
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-macos-bt-userland-${{ inputs.runner || 'macos-26' }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  bt-userland:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 60
+    steps:
+      - name: Select Xcode 26 toolchain
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            best=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$best" ] && [ -d "$best/Contents/Developer" ]; then
+              echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
+            else
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned UniXNU commit from upstream.lock.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          with open("upstream.lock.json", encoding="utf-8") as f:
+              lock = json.load(f)
+          entry = lock.get("unixnu") or {}
+          if not isinstance(entry, dict) or not entry.get("commit"):
+              raise SystemExit("upstream.lock.json must pin unixnu.commit")
+          repo = entry.get("repository") or "https://github.com/UniXNU/UniXNU.git"
+          repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
+          print("unixnu_repo=" + repo)
+          print("unixnu_commit=" + entry["commit"])
+          PY
+
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.unixnu_repo }}
+          ref: ${{ steps.pins.outputs.unixnu_commit }}
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU/QcaBluetooth
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcaBluetooth
+          ref: 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073
+          path: .work/QcaBluetooth
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install host tools
+        run: |
+          brew install age blacktop/tap/ipsw
+
+      - name: Compute feeds cache key
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Build signed macOS 27.3 QcaBluetooth userland (4K arm64e)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_bt_userland.py --out out/bt-stage --pagesize 4096
+
+      - name: Prepare clean-room upload bundle (report + age-encrypted tarball)
+        env:
+          ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/bt-upload
+          cp out/bt-stage/bt-userland-report.json out/bt-upload/
+          if [ -n "${ARTIFACT_RECIPIENT:-}" ]; then
+            if [[ "$ARTIFACT_RECIPIENT" =~ ^age1[0-9a-z]+$ ]]; then
+              age -r "$ARTIFACT_RECIPIENT" \
+                -o out/bt-upload/baldur-bt-userland.tar.gz.age \
+                out/bt-stage/baldur-bt-userland.tar.gz
+              echo "Encrypted baldur-bt-userland.tar.gz -> baldur-bt-userland.tar.gz.age"
+            else
+              echo "UNIXNU_ARTIFACT_RECIPIENT is not an age1... recipient; refused to encrypt." >&2
+              exit 1
+            fi
+          else
+            echo "UNIXNU_ARTIFACT_RECIPIENT not set: skipping Apple-derived binary upload."
+          fi
+          find out/bt-upload -type f | sort
+
+      - name: Upload Bluetooth userland report and encrypted bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-bt-userland-${{ github.run_id }}
+          path: out/bt-upload/
+          retention-days: 14

@@ -162,6 +162,34 @@ int peach_rx_new_queues(PeachRx *r, PeachMhiDma memory)
     prepare_queues(r); barrier(r);
     return 0;
 }
+int peach_rx_config_only(PeachRx *r, PeachHtt *h, unsigned pdev)
+{
+    if (!r || !r->prepared || r->started || !h) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    RTRY(r, peach_htt_config_rx(h, pdev, PEACH_RX_BUFFER_BYTES));
+    return 0;
+}
+int peach_rx_replenish_start(PeachRx *r, unsigned peer_metadata_version)
+{
+    if (!r || !r->prepared || r->started || !peer_metadata_version ||
+        peer_metadata_version > 2) return PeachMhiInvalid;
+    if (r->error) return r->error;
+    if (!r->rings[PeachSrngRxBuffer].started || r->rings[PeachSrngRxBuffer].error)
+        return PeachMhiInvalid;
+    if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
+    r->repost = PEACH_RX_BUFFERS;
+    RTRY(r, replenish(r));
+    r->peer_metadata_version = peer_metadata_version;
+    unsigned all_ready = 1;
+    for (unsigned i = 0; i < PeachSrngKinds; i++) {
+        if (!r->rings[i].started || r->rings[i].error) {
+            all_ready = 0;
+            break;
+        }
+    }
+    if (all_ready) r->started = 1;
+    return 0;
+}
 int peach_rx_start(PeachRx *r, PeachHtt *h, unsigned pdev, unsigned peer_metadata_version)
 {
     if (!r || !r->prepared || r->started || !h || !peer_metadata_version ||
@@ -172,11 +200,8 @@ int peach_rx_start(PeachRx *r, PeachHtt *h, unsigned pdev, unsigned peer_metadat
     /* The idle link pool is published before WMI INIT, alongside host
      * TCL/WBM rings; firmware initialization may already reference it. */
     if (r->rings[PeachSrngIdleLink].wp != PEACH_RX_LINKS) return PeachMhiInvalid;
-    RTRY(r, peach_htt_config_rx(h, pdev, PEACH_RX_BUFFER_BYTES));
-    r->repost = PEACH_RX_BUFFERS;
-    RTRY(r, replenish(r));
-    r->peer_metadata_version = peer_metadata_version; r->started = 1;
-    return 0;
+    RTRY(r, peach_rx_config_only(r, h, pdev));
+    return peach_rx_replenish_start(r, peer_metadata_version);
 }
 static int buffer_index(PeachRx *r, uint32_t low, unsigned high, unsigned cookie, unsigned *index)
 {

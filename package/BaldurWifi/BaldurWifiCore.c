@@ -1213,7 +1213,7 @@ wifi_prepare_srng(void)
 }
 
 static int
-wifi_setup_rxmac(void)
+wifi_alloc_rxmac(void)
 {
 	enum { entries = 4096, bytes = entries * 8 + 128 };
 	wifi_rxmac_count = 1;
@@ -1228,33 +1228,142 @@ wifi_setup_rxmac(void)
 			{p + entries * 8 + 64, base + entries * 8 + 64, 4},
 			i + 1, 0, PeachHttSwToHw, entries, 2
 		};
+	}
+	return 0;
+}
+
+static int
+wifi_submit_rxmac(void)
+{
+	for (unsigned i = 0; i < wifi_rxmac_count; i++) {
 		WIFI_TRY(peach_htt_setup_ring(&wifi_htt, &wifi_rxmac[i]));
 	}
 	return 0;
 }
 
 static int
-wifi_setup_srng(void)
+wifi_srng_trace_probe(unsigned stage, const char *label)
 {
-	int tx_err = peach_tx_start(&wifi_tx);
-	if (tx_err) {
-		printf("[BALDUR-WIFI] TX prepare failed %d\n", tx_err);
-		return EIO;
+	const PeachCeRing *ce4 = &wifi_ce.channel[4].ring;
+	for (unsigned i = 0; i < 20u; i++) {
+		int perr = peach_htc_poll(&wifi_htc);
+		if (perr) {
+			printf("[BALDUR-WIFI] SRNG-TRACE stage=%u (%s) htc_poll err=%d\n",
+			    stage, label, perr);
+			return perr;
+		}
+		if (i >= 4u && ce4->wp == ce4->rp) break;
+		wifi_sleep(NULL, 1000);
 	}
-	int err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxBuffer], &wifi_htt,
-	    0, 5, PeachHttSwToSw);
-	if (!err) err = wifi_setup_rxmac();
-	if (!err) err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxException], &wifi_htt,
-	    wifi_wmi.radio.pdev, 7, PeachHttHwToSw);
-	if (err) {
-		printf("[BALDUR-WIFI] HTT SRING_SETUP failed %d, pdev %u ring %u status %#x\n",
-		    err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status);
-		return EIO;
+	unsigned ce4_pending = (ce4->wp != ce4->rp) ? 1u : 0u;
+	if (ce4_pending) {
+		printf("[BALDUR-WIFI] SRNG-TRACE stage=%u (%s) CE4 drain timeout wp=%u rp=%u\n",
+		    stage, label, ce4->wp, ce4->rp);
 	}
-	err = peach_rx_start(&wifi_rx, &wifi_htt, wifi_wmi.radio.pdev, wifi_wmi.peer_metadata_version);
-	if (err) {
-		printf("[BALDUR-WIFI] RX start failed %d\n", err);
-		return EIO;
+	uint32_t mhi_st = 0, bhi_ee = 0, fsr = 0;
+	uint64_t far = 0;
+	(void)wifi_rd(W_BAR, 0x48, &mhi_st);
+	(void)wifi_rd(W_BAR, wifi_firmware.bhi + 0x28, &bhi_ee);
+	if (wifi_context_offset) {
+		(void)wifi_rd(W_SMMU, wifi_context_offset + 0x58, &fsr);
+		if (fsr & 0xc00001feu) {
+			(void)wifi_access(W_SMMU, wifi_context_offset + 0x60, &far, 0, 1);
+		}
+	}
+	printf("[BALDUR-WIFI] SRNG-TRACE stage=%u (%s) dma_next=%#llx ce4_pend=%u mhi=%u/%u/%#x bhi_ee=%#x smmu_fsr=%#x far=%#llx\n",
+	    stage, label, (unsigned long long)wifi_dma_next, ce4_pending,
+	    wifi_host.state, wifi_host.environment, mhi_st, bhi_ee, fsr, (unsigned long long)far);
+	uint32_t added = 0u;
+	int err = peach_wmi_probe_credits(&wifi_wmi, 0x1500u + stage, &added);
+	if (err || added == 0u) {
+		printf("[BALDUR-WIFI] SRNG-TRACE FIRST FAIL = STAGE %u (%s) err=%d added=%u\n",
+		    stage, label, err, added);
+		return err ? err : ECANCELED;
+	}
+	return 0;
+}
+
+static int
+wifi_setup_srng(uint32_t trace, uint32_t skip)
+{
+	if (trace) {
+		WIFI_TRY(wifi_srng_trace_probe(0u, "pre-srng"));
+	}
+	if (!(skip & 0x01u)) {
+		int tx_err = peach_tx_start(&wifi_tx);
+		if (tx_err) {
+			printf("[BALDUR-WIFI] TX prepare failed %d\n", tx_err);
+			return EIO;
+		}
+		if (trace) WIFI_TRY(wifi_srng_trace_probe(1u, "peach_tx_start"));
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit0: skipping peach_tx_start\n");
+	}
+	if (!(skip & 0x02u)) {
+		int err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxBuffer], &wifi_htt,
+		    0, 5, PeachHttSwToSw);
+		if (err) {
+			printf("[BALDUR-WIFI] HTT SRING_SETUP failed %d, pdev %u ring %u status %#x\n",
+			    err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status);
+			return EIO;
+		}
+		if (trace) WIFI_TRY(wifi_srng_trace_probe(2u, "rxbuf_ring5"));
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit1: skipping RxBuffer ring5\n");
+	}
+	if (!(skip & 0x04u)) {
+		WIFI_TRY(wifi_alloc_rxmac());
+		if (trace) WIFI_TRY(wifi_srng_trace_probe(3u, "rxmac_alloc"));
+		int err = wifi_submit_rxmac();
+		if (err) {
+			printf("[BALDUR-WIFI] HTT SRING_SETUP failed %d, pdev %u ring %u status %#x\n",
+			    err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status);
+			return EIO;
+		}
+		if (trace) WIFI_TRY(wifi_srng_trace_probe(4u, "rxmac_ring0"));
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit2: skipping rxmac ring0\n");
+	}
+	if (!(skip & 0x08u)) {
+		int err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxException], &wifi_htt,
+		    wifi_wmi.radio.pdev, 7, PeachHttHwToSw);
+		if (err) {
+			printf("[BALDUR-WIFI] HTT SRING_SETUP failed %d, pdev %u ring %u status %#x\n",
+			    err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status);
+			return EIO;
+		}
+		if (trace) WIFI_TRY(wifi_srng_trace_probe(5u, "rxexc_ring7"));
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit3: skipping RxException ring7\n");
+	}
+	if (!(skip & 0x10u)) {
+		if ((wifi_htt.configured[0] & (1u << 5)) &&
+		    (wifi_htt.configured[wifi_wmi.radio.pdev] & (1u << 7))) {
+			int err = peach_rx_config_only(&wifi_rx, &wifi_htt, wifi_wmi.radio.pdev);
+			if (err) {
+				printf("[BALDUR-WIFI] RX config_rx failed %d\n", err);
+				return EIO;
+			}
+			if (trace) WIFI_TRY(wifi_srng_trace_probe(6u, "htt_config_rx"));
+		} else {
+			printf("[BALDUR-WIFI] skipping htt_config_rx (rings 5/7 not both configured)\n");
+		}
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit4: skipping htt_config_rx\n");
+	}
+	if (!(skip & 0x20u)) {
+		if (wifi_srng[PeachSrngRxBuffer].started) {
+			int err = peach_rx_replenish_start(&wifi_rx, wifi_wmi.peer_metadata_version);
+			if (err) {
+				printf("[BALDUR-WIFI] RX replenish start failed %d\n", err);
+				return EIO;
+			}
+			if (trace) WIFI_TRY(wifi_srng_trace_probe(7u, "rx_replenish"));
+		} else {
+			printf("[BALDUR-WIFI] skipping rx_replenish (RxBuffer ring5 not started)\n");
+		}
+	} else {
+		printf("[BALDUR-WIFI] srng-skip bit5: skipping rx_replenish\n");
 	}
 	return 0;
 }
@@ -1445,16 +1554,21 @@ wifi_mission_start(PeachMhiDma calibration)
 	    peach_htc_init(&wifi_htc, &wifi_ce, &wifi_htc_ops) ||
 	    peach_htt_init(&wifi_htt, &wifi_htc) ||
 	    peach_wmi_init(&wifi_wmi, &wifi_htc, &wifi_wmi_ops)) return EIO;
+	uint32_t srng_trace = 0u, srng_skip = 0u;
 	{
-		uint32_t mgmt_mode = 0u, only_2g = 0u, half_dbm = 0u;
+		uint32_t mgmt_mode = 1u, only_2g = 0u, half_dbm = 0u;
 		(void)PE_parse_boot_argn("baldur-wifi-mgmt", &mgmt_mode, sizeof(mgmt_mode));
 		(void)PE_parse_boot_argn("baldur-wifi-2g", &only_2g, sizeof(only_2g));
 		(void)PE_parse_boot_argn("baldur-wifi-halfdbm", &half_dbm, sizeof(half_dbm));
-		wifi_wmi.mgmt_srng_mode = (mgmt_mode <= 2u) ? mgmt_mode : 0u;
+		(void)PE_parse_boot_argn("baldur-wifi-srng-trace", &srng_trace, sizeof(srng_trace));
+		(void)PE_parse_boot_argn("baldur-wifi-srng-skip", &srng_skip, sizeof(srng_skip));
+		wifi_wmi.mgmt_srng_mode = (mgmt_mode <= 2u) ? mgmt_mode : 1u;
 		wifi_wmi.scan_2g_only = only_2g != 0u ? 1u : 0u;
 		wifi_wmi.chan_half_dbm = half_dbm != 0u ? 1u : 0u;
-		printf("[BALDUR-WIFI] WMI knobs: mgmt=%u 2g=%u halfdbm=%u\n",
-		    wifi_wmi.mgmt_srng_mode, wifi_wmi.scan_2g_only, wifi_wmi.chan_half_dbm);
+		wifi_htt.rxmac_no_watermark = (srng_skip & 0x40u) ? 1u : 0u;
+		printf("[BALDUR-WIFI] WMI knobs: mgmt=%u 2g=%u halfdbm=%u trace=%u skip=%#x\n",
+		    wifi_wmi.mgmt_srng_mode, wifi_wmi.scan_2g_only, wifi_wmi.chan_half_dbm,
+		    srng_trace, srng_skip);
 	}
 	wifi_step = "WLFW WLAN_CFG/MISSION";
 	unsigned char mac[6];
@@ -1507,13 +1621,16 @@ wifi_mission_start(PeachMhiDma calibration)
 	(void)PE_parse_boot_argn("baldur-wifi-nosrng", &no_srng, sizeof(no_srng));
 	if (!no_srng) {
 		wifi_step = "Peach UMAC/LMAC SRNG setup";
-		WIFI_TRY(wifi_setup_srng());
+		WIFI_TRY(wifi_setup_srng(srng_trace, srng_skip));
 	} else {
 		printf("[BALDUR-WIFI] baldur-wifi-nosrng=1: skipping wifi_setup_srng()\n");
 	}
-	wifi_step = "post-SRNG WMI credit probe";
-	WIFI_TRY(peach_wmi_probe_credits(&wifi_wmi, no_srng ? 0x1400u : 0x1401u));
-	if (!no_srng && peach_station_init(&wifi_station, &wifi_wmi, &wifi_htt, &wifi_rx, &wifi_tx)) return EIO;
+	if (no_srng || !srng_trace) {
+		wifi_step = "post-SRNG WMI credit probe";
+		WIFI_TRY(peach_wmi_probe_credits(&wifi_wmi, no_srng ? 0x1400u : 0x1401u, NULL));
+	}
+	bool dp_ready = !no_srng && wifi_rx.started && wifi_tx.started && !(srng_skip & 0x3fu);
+	if (dp_ready && peach_station_init(&wifi_station, &wifi_wmi, &wifi_htt, &wifi_rx, &wifi_tx)) return EIO;
 	wifi_phase = 15;
 	wifi_step = "regulatory rules and passive scan";
 	err = peach_wmi_passive_scan(&wifi_wmi);
@@ -1526,7 +1643,7 @@ wifi_mission_start(PeachMhiDma calibration)
 	if (err == PeachWmiScanFailed) {
 		printf("[BALDUR-WIFI] initial scan ended (event %#x reason %u); retry available\n",
 		    wifi_wmi.scan_event, wifi_wmi.scan_reason);
-		return no_srng ? ECANCELED : 0;
+		return dp_ready ? 0 : ECANCELED;
 	}
 	printf("[BALDUR-WIFI] passive scan complete: %u BSS found\n", wifi_wmi.bss_count);
 	for (unsigned i = 0; i < wifi_wmi.bss_count && i < 8u; i++) {
@@ -1536,8 +1653,9 @@ wifi_mission_start(PeachMhiDma calibration)
 		    b->frequency, b->rssi,
 		    (int)(b->ssid_bytes > 32u ? 32u : b->ssid_bytes), (const char *)b->ssid);
 	}
-	if (no_srng) {
-		printf("[BALDUR-WIFI] baldur-wifi-nosrng=1 diagnostic complete; stopping before data path\n");
+	if (!dp_ready) {
+		printf("[BALDUR-WIFI] diagnostic mode (no_srng=%u skip=%#x) complete; stopping before data path\n",
+		    no_srng, srng_skip);
 		return ECANCELED;
 	}
 	return 0;
