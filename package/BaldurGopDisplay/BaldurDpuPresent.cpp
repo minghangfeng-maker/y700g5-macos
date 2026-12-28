@@ -126,10 +126,14 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     }
     uint64_t c[8] = {};
     baldur_dpu_counts(c);
-    char buf[256];
+    uint64_t vbIrqs = 0;
+    uint32_t vbArmed = 0, vbStray = 0, vbStorm = 0;
+    baldur_dpu_vblank_stats(&vbIrqs, &vbArmed, &vbStray, &vbStorm);
+    char buf[320];
     snprintf(buf, sizeof(buf),
              "mode=%u on=%d ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
-             "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu",
+             "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
+             "vb=%llu(a=%u,s=%u,st=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
              baldur_dpu_ready() ? 1 : 0, baldur_dpu_on_panel() ? 1 : 0,
              g.panelW, g.panelH,
@@ -138,7 +142,8 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              (unsigned long long)c[4], (unsigned long long)c[5],
              (unsigned long long)g.stats[0], (unsigned long long)g.stats[1],
              (unsigned long long)g.stats[2], (unsigned long long)g.stats[7],
-             (unsigned long long)g.stats[8]);
+             (unsigned long long)g.stats[8],
+             (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 

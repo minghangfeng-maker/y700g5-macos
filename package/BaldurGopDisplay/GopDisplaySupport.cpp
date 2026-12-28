@@ -1396,23 +1396,6 @@ extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void)
 {
 }
 
-extern "C" __attribute__((weak)) int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
-{
-    (void)cb;
-    (void)ctx;
-    return -1;
-}
-
-extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool enable)
-{
-    (void)enable;
-}
-
-extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void)
-{
-    return 0;
-}
-
 extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
 {
     (void)off;

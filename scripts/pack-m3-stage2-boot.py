@@ -808,6 +808,10 @@ def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
         for a in load_bootargs()
     ]
     for item in extra_args:
+        if item.startswith("!"):
+            drop_key = item[1:].split("=", 1)[0]
+            args = [a for a in args if (a.split("=", 1)[0] if "=" in a else a) != drop_key]
+            continue
         key = item.split("=", 1)[0] if "=" in item else item
         args = [a for a in args if (a.split("=", 1)[0] if "=" in a else a) != key]
         args.append(item)
