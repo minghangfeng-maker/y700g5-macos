@@ -38,7 +38,8 @@ redistributor_stride = "0x40000"
 high_ddr_base = "0x8c0000000"
 high_ddr_end = "0xc00000000"
 high_ddr_size = "0x340000000"
-owned_memory_size = "0x200000000"
+# 12 GiB contiguous XNU initial window inside the 13 GiB high DDR span (16 GiB physical RAM).
+owned_memory_size = "0x300000000"
 
 [display]
 panel = "CSOT 8.8-inch 1904x3040 120Hz Dual-DSI LCD"

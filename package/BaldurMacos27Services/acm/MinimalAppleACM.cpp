@@ -196,20 +196,10 @@ IOReturn AppleCredentialManager::performCommand(const void *inBuf,
     }
 
     if (shouldLog) {
-        const uint8_t *b = static_cast<const uint8_t *>(inBuf);
-        char hex[73];
-        size_t n = inSize < 24 ? inSize : 24;
-        static const char kHex[] = "0123456789abcdef";
-        for (size_t i = 0; i < n; ++i) {
-            hex[i * 3 + 0] = kHex[b[i] >> 4];
-            hex[i * 3 + 1] = kHex[b[i] & 0xf];
-            hex[i * 3 + 2] = (i + 1 < n) ? ' ' : '\0';
-        }
-        if (n == 0) hex[0] = '\0';
-        IOLog("MinimalACM: AUDIT cmd=0x%02x ver=0x%08x in=%u out=%u flg=%u rc=%d hits=%u hex=[%s]\n",
+        IOLog("MinimalACM: AUDIT cmd=0x%02x ver=0x%08x in=%u out=%u flg=%u rc=%d hits=%u\n",
               (unsigned)hdr.command, (unsigned)hdr.version,
               (unsigned)inSize, (unsigned)reqOutSize, (unsigned)ioFlags,
-              (int)acmRc, (unsigned)hitCount, hex);
+              (int)acmRc, (unsigned)hitCount);
     }
 
     if (acmRc == kMinimalACMStatusSuccess) {
@@ -361,9 +351,17 @@ IOReturn AppleCredentialManagerUserClient::externalMethod(uint32_t selector,
 
         if (tmpOut) {
             if (kr == kIOReturnSuccess && outSize > 0 && arguments->structureOutputDescriptor) {
-                if (arguments->structureOutputDescriptor->prepare(kIODirectionIn) == kIOReturnSuccess) {
-                    arguments->structureOutputDescriptor->writeBytes(0, tmpOut, outSize);
+                IOReturn prepOut = arguments->structureOutputDescriptor->prepare(kIODirectionIn);
+                if (prepOut != kIOReturnSuccess) {
+                    kr = prepOut;
+                    outSize = 0;
+                } else {
+                    IOByteCount wrote = arguments->structureOutputDescriptor->writeBytes(0, tmpOut, outSize);
                     arguments->structureOutputDescriptor->complete(kIODirectionIn);
+                    if (wrote != outSize) {
+                        kr = kIOReturnVMError;
+                        outSize = 0;
+                    }
                 }
             }
             arguments->structureOutputSize = (uint32_t)outSize;

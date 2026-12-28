@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/* Open i2c5 (QUP1 SE5) and probe FSA4480 at 0x43 (fallback 0x42). Returns 0 on ACK. */
+/* Open i2c5 (QUP1 SE5) and probe main DP port FSA4480 at 0x43 only (never touch sub-port 0x42). Returns 0 on ACK. */
 int baldur_fsa4480_probe(uint8_t *out_id, uint8_t *out_en, uint8_t *out_sel);
 
 /* Switch SBU/AUX lanes for DP Alt Mode (enable=true) or return to USB-only idle (enable=false).

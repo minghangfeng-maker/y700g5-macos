@@ -186,7 +186,7 @@ struct Dpout {
     vm_offset_t window[Wins];
     uint32_t big, most;                          // Out's of every session; big: changed under the lock, while the thread rests; most: since the plug
     bool raised;                                 // the MDP clock is, or may be, held for us
-    bool low, clean;                             // the pictures are in kLow; nothing of it is in a cache any more
+    bool low, clean, allow4Lane;                 // the pictures are in kLow; nothing of it is in a cache any more; 4-lane opt-in
     Block block[2];                              // a page's each; in the tail, which has one mapping, the second one begins behind the present mode's first page
     Out out;
     uint32_t marks;
@@ -665,6 +665,9 @@ const char *enter() {
 }
 // With the port: four lanes reset the PHY's part that USB 3 shares.
 bool phy(bool four, bool reversed) {
+    if (four && !gOut->allow4Lane) {
+        return gOut->out.fail("4-lane DP refused until USB3 SS quiesce (set wuji-dp-4lane=1 to opt in)");
+    }
     if (four) wuji_usb_pipe_utmi();
     return gOut->out.phyOn(four, reversed);
 }
@@ -1528,6 +1531,11 @@ int reserve(uint32_t what) {
         gOut->linked = true;
         gOut->marks = 0;
         if (seen.pins >= 3 && seen.lanes == 4 && !(passed() & L2b)) {
+            if (!gOut->allow4Lane) {
+                WUJI_LOG("wuji dp: out: 4-lane DP refused by default (set wuji-dp-4lane=1 to opt in)\n");
+                error = ENOTSUP;
+                continue;
+            }
             state("level 2b: four lanes");
             error = landed() ? lanes(true, seen.orientation) : EIO;
             if (error == EAGAIN) done.hpd = false;   // the same plug again after the dark
@@ -1542,13 +1550,14 @@ int reserve(uint32_t what) {
     }
     gOut->linked = false;
     if (touched) {                               // the reset stays until somebody can see how it went
-        WUJI_LOG("wuji dp: out: done, result %d: the reset stays armed until the computer's serial port is back\n", error);
+        WUJI_LOG("wuji dp: out: done, result %d: waiting briefly for cancel/serial return\n", error);
         state("waiting for the computer's cable");
         IOLockLock(gOut->lock);
         gOut->parked = true;
         IOLockWakeup(gOut->lock, &gOut->result, false);
         IOLockUnlock(gOut->lock);
-        for (back = 0; !gOut->cancel; IOSleep(kWatchMs)) {     // or the reset comes: it is not to be taken back in its last second
+        const uint64_t parkUntil = nowMs() + 15000ULL;
+        for (back = 0; !gOut->cancel && nowMs() < parkUntil; IOSleep(kWatchMs)) {
             if (!returned(before)) back = 0;
             else if (!back) back = nowMs();
             else if (nowMs() - back >= 3000) break;
@@ -1591,6 +1600,11 @@ bool rouse() {                                   // from here on the machine doe
 }
 // The levels a light needs and this boot has not passed yet. 0, EAGAIN: no verdict, later; else the one that failed is told.
 int checks(const struct wuji_dp_link &l) {
+    if (l.lanes == 4 && !gOut->allow4Lane) {
+        WUJI_LOG("wuji dp: out: automatic: 4-lane DP refused by default until USB3 SS quiesce (pass wuji-dp-4lane=1 to opt in)\n");
+        told([](Told &t) { t.error = "4-lane DP requires wuji-dp-4lane=1"; t.detail[0] = 24; t.detail[1] = ENOTSUP; t.detail[2] = 0; });
+        return ENOTSUP;
+    }
     static const struct {uint32_t what, bit;} need[] = {{1, L1}, {2, L2a}, {3, L3}, {24, L2b}};
     for (const auto &n : need) {
         if ((passed() & n.bit) || (n.what == 24 && l.lanes != 4)) continue;
@@ -1780,6 +1794,7 @@ int command(uint32_t what) {
     const bool sets = what >= kBig && what <= kBig + 7;
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 || stills(what) ? L1 | L2a | L3 : what == 24 ? L2a : 0;
     if (what > 6 && what != 24 && (what < 30 || what > 33) && !stills(what) && !sets) return EINVAL;
+    if (what == 24 && !gOut->allow4Lane) return ENOTSUP;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
@@ -1954,6 +1969,8 @@ extern "C" void wuji_dpout_start(bool automatic) {
     }
     uint32_t low = 0;
     d->low = PE_parse_boot_argn("wuji-dp-low", &low, sizeof low) && low == 1;
+    uint32_t fourOk = 0;
+    d->allow4Lane = PE_parse_boot_argn("wuji-dp-4lane", &fourOk, sizeof fourOk) && fourOk == 1;
     uint32_t big = 0;
     d->big = !PE_parse_boot_argn("wuji-dp-big", &big, sizeof big) ? d->low ? 7 : 0 : big <= 7 ? big : 0;
     if (d->low) for (unsigned i = 0; i < 2; ++i) d->block[i] = {kLow[i], kLowBytes, 0};

@@ -47,15 +47,9 @@ static uint32_t record_audit(MinimalACMRegistry *reg,
             reg->audit[i].lastOutSize = outSize;
             reg->audit[i].lastFlags = ioFlags;
             reg->audit[i].hitCount = 1;
-            uint8_t cap = inSize < MINIMAL_ACM_AUDIT_HEX_BYTES
-                              ? (uint8_t)inSize
-                              : (uint8_t)MINIMAL_ACM_AUDIT_HEX_BYTES;
-            if (inBytes && cap > 0) {
-                memcpy(reg->audit[i].firstHex, inBytes, cap);
-                reg->audit[i].firstHexLen = cap;
-            } else {
-                reg->audit[i].firstHexLen = 0;
-            }
+            /* Do not store raw command payload bytes (may contain 16B context handles). */
+            (void)inBytes;
+            reg->audit[i].firstHexLen = 0;
             reg->auditUniqueCount++;
             if (isNewEntry) *isNewEntry = true;
             return 1;
@@ -338,7 +332,7 @@ int32_t minimal_acm_registry_perform_command(MinimalACMRegistry *reg,
      * Everything else remains Fail-Closed (kMinimalACMStatusNotSupported) while
      * still being audited in MinimalACMAudit.
      */
-    if (mode >= 3u) {
+    if (mode == 3u) {
         switch (hdr.command) {
         case kMinimalACMCmdFeatureProbe:
             if (outBuf && inOutSize && outCap >= 1u) {
@@ -624,7 +618,6 @@ size_t minimal_acm_registry_format_audit(const MinimalACMRegistry *reg,
     buf[0] = '\0';
     if (!reg) return 0;
 
-    static const char kHex[] = "0123456789abcdef";
     size_t pos = 0;
     for (uint32_t i = 0; i < MINIMAL_ACM_MAX_AUDIT_ENTRIES; ++i) {
         const MinimalACMAuditEntry *e = &reg->audit[i];
@@ -642,13 +635,6 @@ size_t minimal_acm_registry_format_audit(const MinimalACMRegistry *reg,
         pos = append_u32_dec(buf, bufSize, pos, e->lastFlags);
         pos = append_str(buf, bufSize, pos, " hits=");
         pos = append_u32_dec(buf, bufSize, pos, e->hitCount);
-        pos = append_str(buf, bufSize, pos, " hex=[");
-        for (uint8_t j = 0; j < e->firstHexLen && pos + 3 < bufSize; ++j) {
-            if (j > 0) buf[pos++] = ' ';
-            buf[pos++] = kHex[e->firstHex[j] >> 4];
-            buf[pos++] = kHex[e->firstHex[j] & 0xfu];
-        }
-        pos = append_str(buf, bufSize, pos, "]");
         if (pos + 24 >= bufSize) break;
     }
     buf[pos] = '\0';

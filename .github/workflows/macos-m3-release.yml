@@ -69,6 +69,20 @@ jobs:
           path: .work/UniXNU
           persist-credentials: false
 
+      - name: Check out pinned UniXNU/Ath12kWifi (1846d2d)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/Ath12kWifi
+          ref: 1846d2db2bc0adba9ce5a3de7283a958544ef94c
+          path: .work/Ath12kWifi
+          persist-credentials: false
+
+      - name: Cache Ath12kWifi pinned Linux/FreeBSD sources
+        uses: actions/cache@v4
+        with:
+          path: .work/Ath12kWifi/deps
+          key: baldur-ath12k-deps-1846d2d-v1
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'

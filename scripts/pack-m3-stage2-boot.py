@@ -911,7 +911,12 @@ def main() -> None:
             work_dir,
         )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])
-    print(f"[*] M3 boot-args ({len(boot_args)} B): {boot_args}")
+    install_max_len = len(f"{boot_args} data-reset=1".encode("ascii"))
+    if install_max_len > 1000:
+        raise SystemExit(
+            f"FATAL: M3 install boot-args exceed 1000 B budget ({install_max_len} B > 1000 B): {boot_args}"
+        )
+    print(f"[*] M3 boot-args ({len(boot_args)} B, install max {install_max_len} B): {boot_args}")
 
     toml_lines = [
         "version = 1",
@@ -934,10 +939,13 @@ def main() -> None:
         "[[entry]]",
         'id = "install"',
         'title = "Initialize macOS Data and Boot"',
+        'confirm = "Erase persistent macOS Data and re-initialize from seed?"',
+        'confirm_titles = ["Cancel (boot normally)", "Confirm reset Data"]',
+        'confirm_args = ["", "data-reset=1"]',
         'type = "xnu"',
         'path = "Payloads/kernel.macho"',
         'initrd = "Payloads/scratch-data.img"',
-        f'args = "{boot_args} data-reset=1"',
+        f'args = "{boot_args}"',
         "",
         "[[entry]]",
         'id = "reset"',

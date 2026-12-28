@@ -380,11 +380,11 @@ wifi_map(unsigned index)
 }
 
 static int
-wifi_access(unsigned window, size_t off, uint64_t *value, unsigned write, unsigned wide)
+wifi_access_impl(unsigned window, size_t off, uint64_t *value, unsigned write, unsigned wide, int allow_on_fault)
 {
 	struct wifi_window *w = &wifi_windows[window];
 	size_t bytes = wide ? 8 : 4;
-	if (wifi_fault) return EIO;
+	if (wifi_fault && !allow_on_fault) return EIO;
 	if (!w->va || (off & (bytes - 1)) || off > w->bytes - bytes) return EINVAL;
 	if (wifi_mmio_access(w->va + off, value, write, wide)) {
 		wifi_fault = 1;
@@ -393,6 +393,12 @@ wifi_access(unsigned window, size_t off, uint64_t *value, unsigned write, unsign
 		return EIO;
 	}
 	return 0;
+}
+
+static int
+wifi_access(unsigned window, size_t off, uint64_t *value, unsigned write, unsigned wide)
+{
+	return wifi_access_impl(window, off, value, write, wide, 0);
 }
 
 static int wifi_rd(unsigned w, size_t o, uint32_t *v)
@@ -1024,13 +1030,19 @@ baldur_wifi_hw_dma(unsigned mib, struct baldur_wifi_arena *arena)
 int
 baldur_wifi_hw_master(int on)
 {
+	uint64_t raw = 0;
 	uint32_t value, check;
 	wifi_step = "endpoint bus master";
-	if (on && !wifi_context_offset) return EPERM;
-	WIFI_TRY(wifi_rd(W_CFG, 4, &value));
-	value = (value & 0xfffbu) | 2u | (on ? 4u : 0u);
-	WIFI_TRY(wifi_wr(W_CFG, 4, value));
-	WIFI_TRY(wifi_rd(W_CFG, 4, &check));
+	if (on && (wifi_fault || !wifi_context_offset)) return EPERM;
+	/* Always permit disabling bus-master DMA (on == 0) even after wifi_fault. */
+	const int allow_fault = (on == 0) ? 1 : 0;
+	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault));
+	value = ((uint32_t)raw & 0xfffbu) | 2u | (on ? 4u : 0u);
+	raw = value;
+	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 1, 0, allow_fault));
+	raw = 0;
+	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault));
+	check = (uint32_t)raw;
 	if ((check & 0x406u) != (value & 0x406u)) return EIO;
 	wifi_phase = on ? 5 : 4;
 	printf("[BALDUR-WIFI] endpoint command %#x (bus master %u)\n", check & 0xffffu, on ? 1u : 0u);

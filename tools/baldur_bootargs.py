@@ -47,7 +47,6 @@ REQUIRED_PREFIXES = ("timebase-hz=", "vsync=")
 DESKTOP_FLAGS = (
     "baldur-gop=1",
     "offline-legacy-gop=1",
-    "offline-legacy-unit-scale=2",
     "offline-legacy-validate=1",
     "offline-legacy-transfer=1",
     "offline-legacy-pm=1",
@@ -55,7 +54,6 @@ DESKTOP_FLAGS = (
     "offline-legacy-register=1",
     "offline-legacy-cpu-present=1",
     "fb-half=2",
-    "fb-bgra=1",
     "gpu-metal=1",
     "gpu-addon=1",
     "baldur-a840=2",

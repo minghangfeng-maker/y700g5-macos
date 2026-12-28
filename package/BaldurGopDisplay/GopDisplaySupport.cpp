@@ -734,112 +734,11 @@ extern "C" void native_legacy_surface_rejected(uint64_t width, uint64_t height, 
     }
 }
 
-/* The scanout copy writes the same framebuffer the DPU reads, and the copy takes about 10 ms
- * at 3200x2000 - most of a 60 Hz frame. Starting it at an arbitrary point means the panel
- * fetches a surface that is part written, which is what the occasional flat-green tile in the
- * corner of the lock screen is: the composer's pixels never reached that region.
- *
- * Hardware direct scanout would remove the copy entirely, but on this board it is gated behind
- * native_ufs_dpu_state bit 31, and the driver that sets that bit (ShengUfs) refuses to start at
- * all when the Sheng-only SMMU boot arguments are present. Measured: sheng-dpu or
- * sheng-dpu-scanout makes NativeUfs::start() return false, which takes the root volume with it
- * and kills the kernel before the console exists. So the copy has to be scheduled instead.
- *
- * caihong's padLatch() solves the same problem the same way and is the reference here: read the
- * two INTF frame counters, and only commit when they have moved since the previous look. An
- * unchanged counter means the display is still fetching the frame that is already up, and a
- * changed one means a frame boundary has just gone by.
- *
- * Registers are read only. The MDP window is the same one startDirect() maps, but this does not
- * depend on startDirect() succeeding: it takes its own mapping so the wait still works while
- * direct scanout is unavailable. Offsets are relative to 0xae01000, i.e. caihong's (measured
- * from 0xae00000) minus 0x1000; the CTL flush word agrees at 0x15018 == 0x16018 - 0x1000. */
-namespace {
-constexpr uint64_t kScanoutCtlBase = 0x0ae01000ull;
-constexpr uint32_t kScanoutCtlBytes = 0x8f000u;
-/* INTF frame counters, one per DSI link. caihong reads these at 0x360ac / 0x370ac. */
-constexpr uint32_t kIntfFrameCounter[2] = {0x350acu, 0x360acu};
-/* CTL flush/status word. Bits 0..1 assert while a flush is pending. */
-constexpr uint32_t kCtlFlushStatus = 0x15018u;
-
-/* One frame of polling. A wait longer than this cannot help a copy that takes 10 ms anyway. */
-constexpr unsigned kScanoutWaitPolls = 64;
-constexpr unsigned kScanoutWaitPollUs = 250;
-
-/* If the counters do not move for this many swaps in a row the display is not the one this
- * driver thinks it is (a different INTF layout, or scanning left off), and waiting 16 ms every
- * swap would halve the frame rate for nothing. Give up on the wait and copy straight through,
- * which is exactly the behaviour before this change. */
-constexpr unsigned kScanoutGiveUpAfter = 8;
-
-volatile uint32_t *gScanoutCtl;
-uint32_t gScanoutCounter[2];
-bool gScanoutCounterValid;
-bool gScanoutMapTried;
-bool gScanoutDisabled;
-unsigned gScanoutMisses;
-
-volatile uint32_t *scanoutCtl(void)
-{
-    if (gScanoutMapTried) return gScanoutCtl;
-    gScanoutMapTried = true;
-    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-        kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
-    if (!desc) return nullptr;
-    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-    desc->release();
-    if (!map) return nullptr;
-    /* Deliberately leaked for the life of the kernel: the window is small, the display keeps it
-     * for as long as it scans, and there is no unambiguous place to tear it down from. */
-    gScanoutCtl = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-    return gScanoutCtl;
-}
-
-uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
-{
-    return base[offset / 4u];
-}
-} // namespace
-
 extern "C" bool native_legacy_prepare_scanout(void)
 {
+    /* Legacy 0x0ae01000 INTF wait path belonged to a previous-generation SoC
+     * (TB323FU / SM8850P MDSS lives at 0x09800000 and is managed by BaldurDpu). */
     baldur_dpu_note_prepare();
-    static int scanoutWait = -1;
-    if (scanoutWait < 0) {
-        int v = 0;
-        (void)PE_parse_boot_argn("baldur-gop-scanout-wait", &v, sizeof(v));
-        scanoutWait = (v != 0) ? 1 : 0;
-    }
-    if (!scanoutWait || gScanoutDisabled) return true;
-    volatile uint32_t *ctl = scanoutCtl();
-    if (!ctl) return true;   /* no window: keep the previous behaviour rather than fail a swap */
-
-    /* Wait for the frame boundary that follows a look at both counters, so the copy starts as
-     * soon as the display has moved on instead of anywhere inside the frame it is scanning. */
-    for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
-        const uint32_t left = scanoutWord(ctl, kIntfFrameCounter[0]);
-        const uint32_t right = scanoutWord(ctl, kIntfFrameCounter[1]);
-        if (gScanoutCounterValid &&
-            (left != gScanoutCounter[0] || right != gScanoutCounter[1]) &&
-            !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
-            gScanoutCounter[0] = left;
-            gScanoutCounter[1] = right;
-            gScanoutMisses = 0;
-            return true;
-        }
-        if (!gScanoutCounterValid) {
-            gScanoutCounter[0] = left;
-            gScanoutCounter[1] = right;
-            gScanoutCounterValid = true;
-        }
-        IODelay(kScanoutWaitPollUs);
-    }
-    /* The counters did not move. Take the frame anyway: a dropped swap shows up as a stutter,
-     * while refusing here would stop the compositor entirely. If that keeps happening the wait
-     * is not describing this display, so stop paying for it. */
-    gScanoutCounter[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
-    gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
-    if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
     return true;
 }
 

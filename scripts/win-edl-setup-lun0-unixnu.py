@@ -30,9 +30,15 @@ import uuid
 import zlib
 from pathlib import Path
 
+import importlib.util
+
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
-import win_edl_readonly as ro  # type: ignore
+_ro_path = SCRIPT_DIR / "win-edl-readonly.py"
+_ro_spec = importlib.util.spec_from_file_location("win_edl_readonly", _ro_path)
+if _ro_spec is None or _ro_spec.loader is None:
+    raise RuntimeError(f"Cannot load {_ro_path}")
+ro = importlib.util.module_from_spec(_ro_spec)
+_ro_spec.loader.exec_module(ro)
 
 SECTOR_SIZE = 4096
 LUN0 = 0
@@ -113,15 +119,32 @@ def build_updated_gpts(
     if prim_hdr_bytes[:8] != b"EFI PART" or bkp_hdr_bytes[:8] != b"EFI PART":
         raise RuntimeError("Invalid GPT header signature")
 
-    hdr_size = struct.unpack_from("<I", prim_hdr_bytes, 12)[0]
+    hdr_size, hdr_crc = struct.unpack_from("<II", prim_hdr_bytes, 12)
+    bkp_hdr_size, bkp_hdr_crc = struct.unpack_from("<II", bkp_hdr_bytes, 12)
+    if hdr_size < 92 or hdr_size > SECTOR_SIZE or bkp_hdr_size != hdr_size:
+        raise RuntimeError(f"Invalid GPT header size: primary={hdr_size} backup={bkp_hdr_size}")
+    for label, raw_h, expected_crc in (("primary", prim_hdr_bytes, hdr_crc), ("backup", bkp_hdr_bytes, bkp_hdr_crc)):
+        chk = bytearray(raw_h[:hdr_size])
+        struct.pack_into("<I", chk, 16, 0)
+        got_crc = zlib.crc32(bytes(chk)) & 0xFFFFFFFF
+        if got_crc != expected_crc:
+            raise RuntimeError(f"Input {label} GPT header CRC32 mismatch: got 0x{got_crc:08x}, expected 0x{expected_crc:08x}")
     my_lba, alt_lba, first_u, last_u = struct.unpack_from("<QQQQ", prim_hdr_bytes, 24)
-    part_entry_lba, num_entries, entry_size = struct.unpack_from("<QII", prim_hdr_bytes, 72)
+    part_entry_lba, num_entries, entry_size, orig_entries_crc = struct.unpack_from("<QIII", prim_hdr_bytes, 72)
     bkp_entry_lba = struct.unpack_from("<Q", bkp_hdr_bytes, 72)[0]
+    if entry_size < 128 or entry_size > 4096 or (entry_size % 128) != 0:
+        raise RuntimeError(f"Invalid GPT entry size: {entry_size}")
+    if len(entries_bytes) < num_entries * entry_size:
+        raise RuntimeError("Truncated GPT partition entry array")
+    got_ent_crc = zlib.crc32(entries_bytes[: num_entries * entry_size]) & 0xFFFFFFFF
+    if got_ent_crc != orig_entries_crc:
+        raise RuntimeError(f"Input GPT entries CRC32 mismatch: got 0x{got_ent_crc:08x}, expected 0x{orig_entries_crc:08x}")
 
     entries = bytearray(entries_bytes)
     ud_idx = None
     free_idx = None
     existing_unixnu = None
+    other_spans: list[tuple[int, int, str]] = []
 
     for i in range(num_entries):
         off = i * entry_size
@@ -130,11 +153,18 @@ def build_updated_gpts(
             if free_idx is None:
                 free_idx = i
             continue
+        p_first, p_last = struct.unpack_from("<QQ", ent, 32)
+        if p_first > p_last or p_first < first_u or p_last > last_u:
+            raise RuntimeError(f"Existing GPT entry #{i} out of usable range [{first_u}..{last_u}]")
         name = ent[56:128].decode("utf-16le").rstrip("\x00")
         if name == "userdata":
+            if ud_idx is not None:
+                raise RuntimeError("Duplicate 'userdata' GPT entries")
             ud_idx = i
         elif name == "unixnu":
             existing_unixnu = i
+        else:
+            other_spans.append((p_first, p_last, name or f"slot{i}"))
 
     if ud_idx is None:
         raise RuntimeError("LUN 0 GPT has no 'userdata' partition")
@@ -145,11 +175,20 @@ def build_updated_gpts(
 
     ud_off = ud_idx * entry_size
     ud_first, ud_last_orig = struct.unpack_from("<QQ", entries, ud_off + 32)
+    ud_orig_sectors = ud_last_orig - ud_first + 1
+    if ud_orig_sectors <= GIB_128_SECTORS + 256:
+        raise RuntimeError(f"Original userdata ({ud_orig_sectors} sectors) too small to shrink to 128 GiB")
     ud_last_new = ud_first + GIB_128_SECTORS - 1
     ux_first = ((ud_last_new + 1 + 255) // 256) * 256
-    ux_last = last_u
+    # Strictly bound unixnu inside the original userdata span (never extend past ud_last_orig into trailing partitions).
+    ux_last = min(ud_last_orig, last_u)
     if ux_first >= ux_last:
         raise RuntimeError("Invalid geometry after 128 GiB userdata shrink")
+    for p_first, p_last, p_name in other_spans:
+        if not (ux_last < p_first or ux_first > p_last):
+            raise RuntimeError(
+                f"Proposed unixnu [{ux_first}..{ux_last}] overlaps partition {p_name!r} [{p_first}..{p_last}]"
+            )
 
     # Update userdata last_lba only (preserves start, type GUID, unique GUID, flags, name)
     struct.pack_into("<Q", entries, ud_off + 40, ud_last_new)

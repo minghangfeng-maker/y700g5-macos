@@ -999,10 +999,17 @@ void btWorker(void *arg, wait_result_t) {
         for (unsigned g = 0; g < 4u; ++g) {
             wr32(b->tlmmPins.va, g * 0x1000u, (g >= 2u) ? 3u : 1u);
         }
-        Region tlmmWcn = {};
-        if (mapRegion(kTlmm + 16ULL * 0x1000ULL, 4ULL * 0x1000ULL, tlmmWcn)) {
-            wr32(tlmmWcn.va, 2u * 0x1000u, 1u); // GPIO 18 sw_ctrl input pull-down
-            unmapRegion(tlmmWcn);
+        /* Never clobber WCN7860 GPIO 18 (sw_ctrl) when Wi-Fi is active or its
+         * hardware mux function (FUNC_SEL != 0) is already configured. */
+        if (wifiOn <= 0) {
+            Region tlmmWcn = {};
+            if (mapRegion(kTlmm + 16ULL * 0x1000ULL, 4ULL * 0x1000ULL, tlmmWcn)) {
+                const uint32_t g18 = rd32(tlmmWcn.va, 2u * 0x1000u);
+                if (((g18 >> 2) & 0xfu) == 0u) {
+                    wr32(tlmmWcn.va, 2u * 0x1000u, 1u); // GPIO 18 sw_ctrl input pull-down
+                }
+                unmapRegion(tlmmWcn);
+            }
         }
         IOSleep(100);
     }

@@ -141,17 +141,29 @@ static uint8_t short_sum(const uint8_t *d)
 
 static void long_part(LongName *l, const uint8_t *d)
 {
-    const unsigned seq = d[0] & 0x1f;
-    if (d[0] & 0x40) {  /* the last part comes first */
-        l->valid = seq >= 1 && seq <= LFN_ENTRIES;
+    const unsigned seq = d[0] & 0x1fu;
+    /* Reject reserved order bits, non-zero LFN type, non-zero first cluster, or out-of-range seq (incl. 0). */
+    if ((d[0] & 0xa0u) != 0u || d[12] != 0u || d[26] != 0u || d[27] != 0u ||
+        seq < 1u || seq > LFN_ENTRIES) {
+        l->valid = 0;
+        return;
+    }
+    if (d[0] & 0x40u) {  /* the last part comes first */
+        l->valid = 1;
         l->count = (uint8_t)seq;
         l->sum = d[13];
-    } else if (!l->valid || seq != l->next - 1u || d[13] != l->sum) {
+    } else if (!l->valid || l->next <= 1u || seq != (unsigned)(l->next - 1u) ||
+               seq > l->count || d[13] != l->sum) {
         l->valid = 0;
+        return;
     }
-    if (!l->valid) return;
     l->next = (uint8_t)seq;
-    for (unsigned k = 0; k < 13; ++k) l->text[(seq - 1) * 13 + k] = le16(d + lfn_slots[k]);
+    const size_t base = (size_t)(seq - 1u) * 13u;
+    if (base + 13u > LFN_ENTRIES * 13u) {
+        l->valid = 0;
+        return;
+    }
+    for (unsigned k = 0; k < 13u; ++k) l->text[base + k] = le16(d + lfn_slots[k]);
 }
 
 static int long_matches(const LongName *l, const uint8_t *d, const char *name, size_t length)

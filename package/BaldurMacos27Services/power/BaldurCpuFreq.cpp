@@ -479,9 +479,22 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 int32_t maxT = (temp[0] > temp[1]) ? temp[0] : temp[1];
                 if (maxT > -1000) __atomic_store_n(&gSocMaxTempDeci, maxT, __ATOMIC_RELEASE);
 
+                static uint32_t badTsensStreak[2] = { 0u, 0u };
                 for (unsigned d = 0; d < scanDomains; ++d) {
-                    if (!domTarget[d] || temp[d] <= -1000) continue;
+                    if (!domTarget[d]) continue;
                     uint32_t cap = thermalCap[d];
+                    if (temp[d] <= -1000) {
+                        /* Conservative fail-safe if TSENS reads invalid repeatedly. */
+                        if (++badTsensStreak[d] >= 5u && cap > floorLvl[d]) {
+                            cap = floorLvl[d];
+                            thermalCap[d] = cap;
+                            throttled[d] = true;
+                            printf("BALDUR CpuFreq: dom%u TSENS invalid x%u -> conservative cap=%u(%uMHz)\n",
+                                   d, badTsensStreak[d], cap, domMHz(d, cap));
+                        }
+                        continue;
+                    }
+                    badTsensStreak[d] = 0u;
                     const uint32_t severeFloor = severeFloorLvl[d];
                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
                     if (temp[d] >= kEmergDeci) {
@@ -506,8 +519,6 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         if (cap < maxRecov) {
                             cap = (cap + 1u <= maxRecov) ? (cap + 1u) : maxRecov;
                         }
-                    } else if (allowClimb && cap < floorLvl[d]) {
-                        cap = cap + 1u;
                     }
                     if (cap != thermalCap[d]) {
                         thermalCap[d] = cap;
@@ -566,7 +577,11 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
 
                 if (want > effCap) want = effCap;
-                if (want < domCur[d]) {
+                if (domCur[d] > effCap) {
+                    /* Thermal or boot cap breach: drop immediately, never delay behind downHold. */
+                    want = effCap;
+                    downHold[d] = 0u;
+                } else if (want < domCur[d]) {
                     const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
                     const uint32_t holdNeed = trulyIdle ? 1u : 2u;
                     if (++downHold[d] < holdNeed) {
@@ -580,6 +595,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 } else {
                     downHold[d] = 0u;
                 }
+                /* Final safety invariant: no smoothing branch may ever exceed active cap. */
+                if (want > effCap) want = effCap;
 
                 if (want != domCur[d]) {
                     if (fcSetLevel(d, want)) domCur[d] = want;

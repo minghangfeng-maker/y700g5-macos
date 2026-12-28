@@ -25,7 +25,10 @@ gMemoryDescriptor[] = {
   {"PIL_Reserved",       0x8AA00000, 0x1D300000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Display_Demura",     0xA7D00000, 0x02C80000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
   {"DBI_Dump",           0xAA980000, 0x05770000, NoHob,  MMAP_IO, INITIALIZED, Conv,   UNCACHED_UNBUFFERED_XN},
-  {"DXE_Heap",           0xB00F0000, 0x131A0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"DXE_Heap",           0xB00F0000, 0x11F10000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // Preserve 768 KiB Android ramoops no-map region (0xC2000000..0xC20C0000) from stock FDT baseline.
+  {"Ramoops_Reserved",   0xC2000000, 0x000C0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+  {"DXE_Heap_Tail",      0xC20C0000, 0x011D0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"HLOS1",              0xC4800000, 0x02000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"FD_Reserved",        0xC6800000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
   {"UEFI_FD",            0xC6900000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
@@ -45,7 +48,7 @@ gMemoryDescriptor[] = {
   {"Display_Reserved",   0xFC800000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   // High contiguous 13 GiB DDR span (0x8c0000000..0xc00000000, verified identical
   // on 16 GB TB323FU ZUXOS 2.0.12.088). Required by DarwinBoot to allocate the
-  // 8 GiB contiguous XNU owned_memory_size window without Qualcomm RamPartition.
+  // 12 GiB contiguous XNU owned_memory_size window without Qualcomm RamPartition.
   {"High_RAM",           0x8C0000000ULL, 0x340000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other Memory Regions

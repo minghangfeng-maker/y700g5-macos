@@ -474,25 +474,66 @@ def fh_read_sectors(usb: EdlUsb, lun: int, start_sector: int, num_sectors: int, 
     return h.hexdigest()
 
 
-def parse_gpt(gpt_bytes: bytes) -> list[tuple[str, int, int]]:
-    """Return [(name, first_lba, last_lba)] from 6-sector (24 KiB) UFS 4K GPT dump."""
-    if gpt_bytes[SECTOR_SIZE:SECTOR_SIZE + 8] != b"EFI PART":
+def parse_gpt(gpt_bytes: bytes, strict: bool = True) -> list[tuple[str, int, int]]:
+    """Return [(name, first_lba, last_lba)] from UFS 4K GPT dump with CRC32 & overlap checks."""
+    import zlib
+
+    if len(gpt_bytes) < 2 * SECTOR_SIZE or gpt_bytes[SECTOR_SIZE:SECTOR_SIZE + 8] != b"EFI PART":
         return []
-    part_entry_lba, num_entries, entry_size = struct.unpack_from("<QII", gpt_bytes, SECTOR_SIZE + 72)
+    hdr = gpt_bytes[SECTOR_SIZE:2 * SECTOR_SIZE]
+    hdr_size, hdr_crc = struct.unpack_from("<II", hdr, 12)
+    if hdr_size < 92 or hdr_size > SECTOR_SIZE:
+        raise RuntimeError(f"Invalid GPT header size: {hdr_size}")
+    if strict:
+        hdr_check = bytearray(hdr[:hdr_size])
+        struct.pack_into("<I", hdr_check, 16, 0)
+        calc_hdr_crc = zlib.crc32(bytes(hdr_check)) & 0xFFFFFFFF
+        if calc_hdr_crc != hdr_crc:
+            raise RuntimeError(f"GPT header CRC32 mismatch: got 0x{calc_hdr_crc:08x}, header 0x{hdr_crc:08x}")
+    first_usable, last_usable = struct.unpack_from("<QQ", hdr, 40)
+    part_entry_lba, num_entries, entry_size, entries_crc = struct.unpack_from("<QIII", hdr, 72)
+    if entry_size < 128 or entry_size > 4096 or (entry_size % 128) != 0:
+        raise RuntimeError(f"Invalid GPT entry size: {entry_size}")
     base = part_entry_lba * SECTOR_SIZE
-    out = []
+    table_len = num_entries * entry_size
+    if base + table_len > len(gpt_bytes):
+        raise RuntimeError(
+            f"Truncated GPT buffer: need {base + table_len} B for {num_entries}x{entry_size} entries, got {len(gpt_bytes)} B"
+        )
+    if strict:
+        calc_ent_crc = zlib.crc32(gpt_bytes[base:base + table_len]) & 0xFFFFFFFF
+        if calc_ent_crc != entries_crc:
+            raise RuntimeError(f"GPT entries CRC32 mismatch: got 0x{calc_ent_crc:08x}, header 0x{entries_crc:08x}")
+    out: list[tuple[str, int, int]] = []
+    seen_names: set[str] = set()
+    spans: list[tuple[int, int, str]] = []
     for i in range(num_entries):
         off = base + i * entry_size
-        if off + entry_size > len(gpt_bytes):
-            break
         type_guid = gpt_bytes[off:off + 16]
         if type_guid == b"\x00" * 16:
             continue
         first_lba, last_lba = struct.unpack_from("<QQ", gpt_bytes, off + 32)
+        if first_lba > last_lba or first_lba < first_usable or last_lba > last_usable:
+            raise RuntimeError(
+                f"GPT entry #{i} out of usable range [{first_usable}..{last_usable}]: [{first_lba}..{last_lba}]"
+            )
         name_raw = gpt_bytes[off + 56:off + 128]
         name = name_raw.decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
         if name:
+            if strict and name in seen_names:
+                raise RuntimeError(f"Duplicate GPT partition name: {name!r}")
+            seen_names.add(name)
             out.append((name, first_lba, last_lba))
+            spans.append((first_lba, last_lba, name))
+    if strict:
+        spans.sort()
+        for idx in range(1, len(spans)):
+            prev_s, prev_e, prev_n = spans[idx - 1]
+            cur_s, cur_e, cur_n = spans[idx]
+            if cur_s <= prev_e:
+                raise RuntimeError(
+                    f"Overlapping GPT partitions: {prev_n}[{prev_s}..{prev_e}] vs {cur_n}[{cur_s}..{cur_e}]"
+                )
     return out
 
 

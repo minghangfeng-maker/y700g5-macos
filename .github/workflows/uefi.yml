@@ -65,6 +65,9 @@ jobs:
           path: upstream/UniXNU
           persist-credentials: false
 
+      - name: Initialize pinned DarwinBoot submodule in UniXNU
+        run: git -C upstream/UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
+
       - name: Check out pinned Mu-Silicium
         uses: actions/checkout@v4
         with:

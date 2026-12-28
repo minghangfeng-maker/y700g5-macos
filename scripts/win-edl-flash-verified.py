@@ -19,9 +19,15 @@ import time
 from pathlib import Path
 
 # Reuse tested USB / Sahara / Firehose read transport from win-edl-readonly.py
+import importlib.util
+
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
-import win_edl_readonly as ro  # type: ignore  # imported via fallback below if dashed
+_ro_path = SCRIPT_DIR / "win-edl-readonly.py"
+_ro_spec = importlib.util.spec_from_file_location("win_edl_readonly", _ro_path)
+if _ro_spec is None or _ro_spec.loader is None:
+    raise RuntimeError(f"Cannot load {_ro_path}")
+ro = importlib.util.module_from_spec(_ro_spec)
+_ro_spec.loader.exec_module(ro)
 
 ALLOWED_PARTITIONS = frozenset({"efisp", "boot_a", "boot_b"})
 SECTOR_SIZE = 4096

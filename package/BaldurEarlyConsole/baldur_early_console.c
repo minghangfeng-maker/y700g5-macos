@@ -424,12 +424,10 @@ baldur_early_console_init (void)
   uint32_t on = 1u;
   uint32_t state;
 
-  state = __atomic_load_n (&g_mode, __ATOMIC_ACQUIRE);
-  if (state == BALDUR_EC_MODE_READY || state == BALDUR_EC_MODE_DISABLED) {
-    return;
-  }
-  if (__atomic_exchange_n (&g_mode, BALDUR_EC_MODE_BUSY, __ATOMIC_ACQ_REL) != 0u) {
-    return;                         /* another core is initialising it */
+  state = 0u;
+  if (!__atomic_compare_exchange_n (&g_mode, &state, BALDUR_EC_MODE_BUSY,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return;                         /* already initialized, disabled, or another core won */
   }
 
   if (PE_parse_boot_argn ("baldur-early-console", &on, sizeof (on)) && on == 0u) {
