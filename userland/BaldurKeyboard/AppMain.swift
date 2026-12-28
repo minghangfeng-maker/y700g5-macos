@@ -173,6 +173,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusWatcher.onShouldShow = { [weak self] in
             self?.showKeyboard()
         }
+        focusWatcher.onFocusChanged = { [weak self] in
+            self?.keyboardView.clearComposition()
+        }
         focusWatcher.start()
     }
 

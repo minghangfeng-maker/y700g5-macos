@@ -33,6 +33,7 @@ bool baldur_dpu_confirm_panel(void);
 bool baldur_dpu_is_active_iova(uint32_t addr);
 void baldur_dpu_counts(uint64_t out[8]);
 void baldur_dpu_vblank_stats(uint64_t *irqs, uint32_t *armed, uint32_t *stray, uint32_t *storm);
+void sheng_dpu_vblank_arm(bool enable);
 
 void baldur_dpu_start(void);
 void baldur_dpu_note_prepare(void);

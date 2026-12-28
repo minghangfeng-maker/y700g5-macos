@@ -45,6 +45,7 @@ extern int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_impo
 #define DPU_MDP_INTR_ST   (DPU_MDP + 0x014u)
 #define DPU_MDP_INTR_CLR  (DPU_MDP + 0x018u)
 #define DPU_VSYNC_INTF1   (1u << 27)
+#define DPU_VSYNC_INTF2   (1u << 29)
 #define DPU_GIC_INTID     115u /* SM8850P Canoe DTB qcom,mdss_mdp@9800000: GIC_SPI 83 (32+83), level-high */
 #define DPU_CTL(n)        (DPU_MDP + 0x1f000u + 0x1000u * (n))
 #define DPU_LM(n)         (DPU_MDP + 0x103000u + 0x8000u * (n))
@@ -842,13 +843,15 @@ baldur_dpu_counts(uint64_t out[8])
 	out[7] = sc.map_failures;
 }
 
-/* ---------------- DPU v13.0 Hardware VSync (GIC SPI 83 / INTF_1_VSYNC) ---------------- */
+/* ---------------- DPU v13.0 Hardware VSync (GIC SPI 83 / INTF_1 or INTF_2) ---------------- */
 
 static struct {
 	void (*cb)(void *);
 	void *ctx;
 	uint64_t last_abs;
 	uint64_t irqs;
+	uint32_t vsync_bit;
+	uint32_t intf_idx;
 	uint32_t armed;
 	uint32_t stray;
 	uint32_t storm;
@@ -862,10 +865,14 @@ dpu_vblank_irq(void *ctx)
 	if (!dpu_va || __atomic_load_n(&dpu_vb.storm, __ATOMIC_ACQUIRE)) {
 		return;
 	}
+	const uint32_t bit = __atomic_load_n(&dpu_vb.vsync_bit, __ATOMIC_ACQUIRE);
+	if (!bit) {
+		return;
+	}
 	const uint32_t hw = dpu_rd(DPU_MDSS_INTR_ST);
 	if (!(hw & DPU_MDSS_INTR_MDP)) {
-		if (++dpu_vb.stray >= 64u) {
-			dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~DPU_VSYNC_INTF1);
+		if (__atomic_add_fetch(&dpu_vb.stray, 1u, __ATOMIC_RELAXED) >= 64u) {
+			dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~bit);
 			__asm__ volatile ("dsb sy" ::: "memory");
 			if (armcpu_spi_mask) {
 				(void)armcpu_spi_mask(DPU_GIC_INTID, true);
@@ -876,10 +883,10 @@ dpu_vblank_irq(void *ctx)
 	}
 	const uint32_t en = dpu_rd(DPU_MDP_INTR_EN);
 	const uint32_t st = dpu_rd(DPU_MDP_INTR_ST);
-	const uint32_t mine = st & en;
-	if (!mine) {
-		if (++dpu_vb.stray >= 64u) {
-			dpu_wr(DPU_MDP_INTR_EN, en & ~DPU_VSYNC_INTF1);
+	/* Only inspect and clear our own VSYNC bit; never clear foreign MDP interrupts. */
+	if (!(st & en & bit)) {
+		if (__atomic_add_fetch(&dpu_vb.stray, 1u, __ATOMIC_RELAXED) >= 64u) {
+			dpu_wr(DPU_MDP_INTR_EN, en & ~bit);
 			__asm__ volatile ("dsb sy" ::: "memory");
 			if (armcpu_spi_mask) {
 				(void)armcpu_spi_mask(DPU_GIC_INTID, true);
@@ -888,22 +895,23 @@ dpu_vblank_irq(void *ctx)
 		}
 		return;
 	}
-	dpu_wr(DPU_MDP_INTR_CLR, mine);
+	dpu_wr(DPU_MDP_INTR_CLR, bit);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
-	if (mine & DPU_VSYNC_INTF1) {
-		const uint64_t ts = mach_absolute_time();
-		__atomic_store_n(&dpu_vb.last_abs, ts, __ATOMIC_RELEASE);
-		dpu_vb.irqs++;
-		dpu_vb.stray = 0u;
-		if (!__atomic_load_n(&dpu_vb.armed, __ATOMIC_ACQUIRE)) {
-			dpu_wr(DPU_MDP_INTR_EN, en & ~DPU_VSYNC_INTF1);
-			__asm__ volatile ("dsb sy" ::: "memory");
-		}
-		void (*cb)(void *) = __atomic_load_n(&dpu_vb.cb, __ATOMIC_ACQUIRE);
-		if (cb) {
-			cb(dpu_vb.ctx);
-		}
+	const uint64_t ts = mach_absolute_time();
+	__atomic_store_n(&dpu_vb.last_abs, ts, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&dpu_vb.irqs, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&dpu_vb.stray, 0u, __ATOMIC_RELAXED);
+
+	const uint32_t was_armed = __atomic_load_n(&dpu_vb.armed, __ATOMIC_ACQUIRE);
+	if (!was_armed) {
+		dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~bit);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return;
+	}
+	void (*cb)(void *) = __atomic_load_n(&dpu_vb.cb, __ATOMIC_ACQUIRE);
+	if (cb) {
+		cb(dpu_vb.ctx);
 	}
 }
 
@@ -921,9 +929,19 @@ sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
 		       cb != NULL, armcpu_spi_attach != NULL, dpu_va != 0);
 		return -1;
 	}
-	const uint32_t eng = dpu_rd(DPU_INTF(1u) + INTF_TIMING_EN);
-	if (!(eng & 1u)) {
-		printf("BALDUR DPU: hw vblank skipped (INTF_1 timing off, eng=%#x)\n", eng);
+	/* Dynamically select the active primary DSI timing interface (INTF_1 or INTF_2). */
+	const uint32_t eng1 = dpu_rd(DPU_INTF(1u) + INTF_TIMING_EN);
+	const uint32_t eng2 = dpu_rd(DPU_INTF(2u) + INTF_TIMING_EN);
+	uint32_t bit = 0u;
+	uint32_t intf_idx = 0u;
+	if (eng1 & 1u) {
+		bit = DPU_VSYNC_INTF1;
+		intf_idx = 1u;
+	} else if (eng2 & 1u) {
+		bit = DPU_VSYNC_INTF2;
+		intf_idx = 2u;
+	} else {
+		printf("BALDUR DPU: hw vblank skipped (INTF_1=%#x INTF_2=%#x timing off)\n", eng1, eng2);
 		return -1;
 	}
 	const uint32_t hw = dpu_rd(DPU_MDSS_INTR_ST);
@@ -931,19 +949,26 @@ sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
 		printf("BALDUR DPU: hw vblank skipped (other MDSS intr active hw=%#x)\n", hw);
 		return -1;
 	}
+	const uint32_t foreign_en = dpu_rd(DPU_MDP_INTR_EN) & ~bit;
+	if (foreign_en != 0u) {
+		printf("BALDUR DPU: hw vblank note: other MDP intr bits enabled (%#x), isolating bit %#x\n",
+		       foreign_en, bit);
+	}
 
+	const boolean_t prev_ie = ml_set_interrupts_enabled(FALSE);
 	dpu_vb.ctx = ctx;
+	__atomic_store_n(&dpu_vb.vsync_bit, bit, __ATOMIC_RELEASE);
+	__atomic_store_n(&dpu_vb.intf_idx, intf_idx, __ATOMIC_RELEASE);
 	__atomic_store_n(&dpu_vb.cb, cb, __ATOMIC_RELEASE);
 	__atomic_store_n(&dpu_vb.armed, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&dpu_vb.storm, 0u, __ATOMIC_RELEASE);
-	dpu_vb.stray = 0u;
+	__atomic_store_n(&dpu_vb.stray, 0u, __ATOMIC_RELEASE);
+	dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~bit);
+	dpu_wr(DPU_MDP_INTR_CLR, bit);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ml_set_interrupts_enabled(prev_ie);
 
 	if (!__atomic_load_n(&dpu_vb.attached, __ATOMIC_ACQUIRE)) {
-		/* Clear stale INTF1_VSYNC before unmasking shared MDSS SPI 83 */
-		dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~DPU_VSYNC_INTF1);
-		dpu_wr(DPU_MDP_INTR_CLR, DPU_VSYNC_INTF1);
-		__asm__ volatile ("dsb sy" ::: "memory");
-
 		uint32_t rb = 0u;
 		uint64_t router = 0u;
 		const int rc = armcpu_spi_attach(DPU_GIC_INTID, false, dpu_vblank_irq, NULL, &rb, &router);
@@ -953,8 +978,10 @@ sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
 			return -1;
 		}
 		__atomic_store_n(&dpu_vb.attached, 1u, __ATOMIC_RELEASE);
-		printf("BALDUR DPU: hw vblank GIC SPI 83 (INTID %u, INTF1_VSYNC) attached rb=%#x router=%#llx\n",
-		       DPU_GIC_INTID, rb, (unsigned long long)router);
+		printf("BALDUR DPU: hw vblank GIC SPI 83 (INTID %u, INTF_%u_VSYNC eng=%#x/%#x) attached rb=%#x router=%#llx\n",
+		       DPU_GIC_INTID, intf_idx, eng1, eng2, rb, (unsigned long long)router);
+	} else if (armcpu_spi_mask) {
+		(void)armcpu_spi_mask(DPU_GIC_INTID, false);
 	}
 	return 0;
 }
@@ -962,19 +989,26 @@ sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
 void
 sheng_dpu_vblank_arm(bool enable)
 {
-	if (!dpu_va || !__atomic_load_n(&dpu_vb.attached, __ATOMIC_ACQUIRE) ||
+	const uint32_t bit = __atomic_load_n(&dpu_vb.vsync_bit, __ATOMIC_ACQUIRE);
+	if (!dpu_va || !bit || !__atomic_load_n(&dpu_vb.attached, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&dpu_vb.storm, __ATOMIC_ACQUIRE)) {
 		return;
 	}
+	const boolean_t prev_ie = ml_set_interrupts_enabled(FALSE);
+	const uint32_t was_armed = __atomic_load_n(&dpu_vb.armed, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&dpu_vb.armed, enable ? 1u : 0u, __ATOMIC_RELEASE);
 	const uint32_t en = dpu_rd(DPU_MDP_INTR_EN);
 	if (enable) {
-		dpu_wr(DPU_MDP_INTR_CLR, DPU_VSYNC_INTF1);
-		dpu_wr(DPU_MDP_INTR_EN, en | DPU_VSYNC_INTF1);
+		/* Only clear stale pending edge on 0 -> 1 transition so re-arming does not drop a frame. */
+		if (!was_armed) {
+			dpu_wr(DPU_MDP_INTR_CLR, bit);
+		}
+		dpu_wr(DPU_MDP_INTR_EN, en | bit);
 	} else {
-		dpu_wr(DPU_MDP_INTR_EN, en & ~DPU_VSYNC_INTF1);
+		dpu_wr(DPU_MDP_INTR_EN, en & ~bit);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+	ml_set_interrupts_enabled(prev_ie);
 }
 
 uint64_t
@@ -986,8 +1020,8 @@ sheng_dpu_vblank_last_abs(void)
 void
 baldur_dpu_vblank_stats(uint64_t *irqs, uint32_t *armed, uint32_t *stray, uint32_t *storm)
 {
-	if (irqs) *irqs = dpu_vb.irqs;
+	if (irqs) *irqs = __atomic_load_n(&dpu_vb.irqs, __ATOMIC_RELAXED);
 	if (armed) *armed = __atomic_load_n(&dpu_vb.armed, __ATOMIC_ACQUIRE);
-	if (stray) *stray = dpu_vb.stray;
+	if (stray) *stray = __atomic_load_n(&dpu_vb.stray, __ATOMIC_RELAXED);
 	if (storm) *storm = __atomic_load_n(&dpu_vb.storm, __ATOMIC_ACQUIRE);
 }

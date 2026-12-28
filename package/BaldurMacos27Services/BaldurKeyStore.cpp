@@ -1119,9 +1119,18 @@ class GracePeriodStore {
 
     bool access(bool write, int64_t &value)
     {
+        uint64_t waitTicks = 0;
+        nanoseconds_to_absolutetime(5000000000ULL, &waitTicks);
         IOLockLock(fLock);
-        while (fBusy)
-            IOLockSleep(fLock, &fBusy, THREAD_UNINT);
+        const uint64_t busyDeadline = mach_absolute_time() + waitTicks;
+        while (fBusy) {
+            if (mach_absolute_time() >= busyDeadline) {
+                IOLockUnlock(fLock);
+                value = 0;
+                return false;
+            }
+            IOLockSleepDeadline(fLock, &fBusy, busyDeadline, THREAD_UNINT);
+        }
         fBusy = true;
         fDone = false;
         fWrite = write;
@@ -1129,12 +1138,21 @@ class GracePeriodStore {
         IOLockUnlock(fLock);
         thread_call_enter(fCall);
         IOLockLock(fLock);
-        while (!fDone)
-            IOLockSleep(fLock, &fDone, THREAD_UNINT);
-        value = fValue;
-        const bool ok = fOk;
-        fBusy = false;
-        IOLockWakeup(fLock, &fBusy, false);
+        const uint64_t doneDeadline = mach_absolute_time() + waitTicks;
+        while (!fDone) {
+            if (mach_absolute_time() >= doneDeadline) {
+                /* Wait for in-flight call to complete or fail cleanly; keep fBusy until done. */
+                break;
+            }
+            IOLockSleepDeadline(fLock, &fDone, doneDeadline, THREAD_UNINT);
+        }
+        const bool completed = fDone;
+        value = completed ? fValue : 0;
+        const bool ok = completed && fOk;
+        if (completed) {
+            fBusy = false;
+            IOLockWakeup(fLock, &fBusy, false);
+        }
         IOLockUnlock(fLock);
         return ok;
     }
@@ -1150,6 +1168,7 @@ public:
     void destroy()
     {
         if (fCall) {
+            thread_call_cancel_wait(fCall);
             thread_call_free(fCall);
             fCall = nullptr;
         }
@@ -2669,8 +2688,10 @@ public:
     {
         if (!IOService::start(provider))
             return false;
-        setName("Native keystore state service");
-        if (!setProperty("NativeKeyStoreEvents", true) || !setProperty("KeyOperationsAvailable", true)) {
+        /* Keep registry node name as "AppleKeyStore" so IOService:/IOResources/AppleKeyStore
+         * path lookup in libaks resolves cleanly (do NOT override via setName()). */
+        if (!setProperty("BaldurKeyStoreDescription", "Native keystore state service") ||
+            !setProperty("NativeKeyStoreEvents", true) || !setProperty("KeyOperationsAvailable", true)) {
             IOService::stop(provider);
             return false;
         }

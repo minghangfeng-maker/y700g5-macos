@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // BALDUR (TB323FU / SM8850P) macOS 27.3 OS services bootstrap:
-//   - AppleKeyStoreState (aks=1 aks-sls=3)
+//   - AppleKeyStore (per-UID software keybag + SecureToken, aks=1)
+//   - FairPlayIdentity (deterministic serial/MLB + FairPlayIOKit fallback + IODTNVRAM MLB/ROM)
 //   - SoftwareAES (IOAESAccelerator on Oryon ARMv8.2 Crypto Extensions)
 //   - Synthetic en0 Ethernet (for IOTimeSyncFamily / clocksyncd / WindowServer)
 //   - NativeSoftGpu (Stage 2 CPU Metal accelerator for WindowServer bring-up)
@@ -342,8 +343,18 @@ extern "C" void native_baldur_services_start(void)
     }
 
     if (IOService *aks = native_keyevents_allocate()) {
-        const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
-                           !aks->start(resources) ? "start" : nullptr;
+        const char *step = nullptr;
+        if (!aks->init()) {
+            step = "init";
+        } else if (!aks->attach(resources)) {
+            step = "attach";
+        } else if (!aks->start(resources)) {
+            step = "start";
+            aks->detach(resources);
+        }
+        if (step) {
+            aks->release();
+        }
         printf("BALDUR Services: AppleKeyStore %s\n", step ? step : "started");
     }
 

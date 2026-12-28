@@ -29,6 +29,7 @@ final class KeyButton: NSView {
     var onTap: (() -> Void)?
     var repeatable: Bool = false
     var isAccent: Bool = false { didSet { updateAppearance(pressed: false) } }
+    var isWarning: Bool = false { didSet { updateAppearance(pressed: false) } }
     var isFunctionKey: Bool = false { didSet { updateAppearance(pressed: false) } }
     var isHighlightedKey: Bool = false { didSet { updateAppearance(pressed: false) } }
 
@@ -36,10 +37,11 @@ final class KeyButton: NSView {
     private var isPressed = false
 
     init(title: String, sub: String = "", fontSize: CGFloat = 20, subFontSize: CGFloat = 11,
-         functionKey: Bool = false, accent: Bool = false, repeatable: Bool = false,
-         onTap: (() -> Void)? = nil) {
+         functionKey: Bool = false, accent: Bool = false, warning: Bool = false,
+         repeatable: Bool = false, onTap: (() -> Void)? = nil) {
         self.isFunctionKey = functionKey
         self.isAccent = accent
+        self.isWarning = warning
         self.repeatable = repeatable
         self.onTap = onTap
         super.init(frame: .zero)
@@ -77,13 +79,34 @@ final class KeyButton: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        stopRepeat()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopRepeat()
+        }
+    }
+
+    private func stopRepeat() {
+        isPressed = false
+        repeatTimer?.invalidate()
+        repeatTimer = nil
+    }
+
     func setTitle(_ t: String, sub: String? = nil) {
         primaryLabel.stringValue = t
         if let s = sub { subLabel.stringValue = s }
     }
 
     private func updateAppearance(pressed: Bool) {
-        if isAccent {
+        if isWarning {
+            layer?.backgroundColor = (pressed ? NSColor.systemOrange.blended(withFraction: 0.25, of: .black) : NSColor.systemOrange)?.cgColor
+            primaryLabel.textColor = .white
+            subLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        } else if isAccent {
             layer?.backgroundColor = (pressed ? NSColor.systemBlue.blended(withFraction: 0.25, of: .black) : NSColor.systemBlue)?.cgColor
             primaryLabel.textColor = .white
             subLabel.textColor = NSColor.white.withAlphaComponent(0.85)
@@ -112,9 +135,16 @@ final class KeyButton: NSView {
         onTap?()
         if repeatable {
             repeatTimer?.invalidate()
-            repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] _ in
-                self?.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-                    guard let self = self, self.isPressed else { return }
+            repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] t in
+                guard let self = self, self.isPressed, self.window != nil else {
+                    t.invalidate()
+                    return
+                }
+                self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] rt in
+                    guard let self = self, self.isPressed, self.window != nil else {
+                        rt.invalidate()
+                        return
+                    }
                     self.onTap?()
                 }
             }
@@ -122,17 +152,13 @@ final class KeyButton: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        isPressed = false
-        repeatTimer?.invalidate()
-        repeatTimer = nil
+        stopRepeat()
         updateAppearance(pressed: false)
     }
 
     override func mouseExited(with event: NSEvent) {
         if isPressed {
-            isPressed = false
-            repeatTimer?.invalidate()
-            repeatTimer = nil
+            stopRepeat()
             updateAppearance(pressed: false)
         }
     }
@@ -158,9 +184,10 @@ final class KeyboardContentView: NSVisualEffectView {
         title: "⚠️ 点此开启「辅助功能」权限，开启后即可输入到备忘录并自动弹出 →",
         fontSize: 13,
         functionKey: false,
-        accent: true
+        warning: true
     )
     private var axBannerHeight: NSLayoutConstraint!
+    private var headerTopGap: NSLayoutConstraint!
     private var axPollTimer: Timer?
     private let headerBar = NSView()
     private let compositionLabel = NSTextField(labelWithString: "")
@@ -170,6 +197,9 @@ final class KeyboardContentView: NSVisualEffectView {
     private let modeBadge = NSTextField(labelWithString: "九宫格")
     private var shiftButton: KeyButton?
     private var letterButtons: [(Character, KeyButton)] = []
+    private var zh9SidebarStack: NSStackView?
+    private var zh9ClearButton: KeyButton?
+    private let maxCompositionLen = 32
 
     var onDismiss: (() -> Void)?
 
@@ -185,6 +215,7 @@ final class KeyboardContentView: NSVisualEffectView {
         layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
 
         setupLayout()
+        refreshCandidatesUI()
         rebuildBody()
         startAccessibilityWatcher()
     }
@@ -211,6 +242,7 @@ final class KeyboardContentView: NSVisualEffectView {
         let trusted = AXIsProcessTrusted()
         axBanner.isHidden = trusted
         axBannerHeight.constant = trusted ? 0 : 34
+        headerTopGap.constant = trusted ? 0 : 4
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -218,7 +250,6 @@ final class KeyboardContentView: NSVisualEffectView {
     private func setupLayout() {
         axBanner.translatesAutoresizingMaskIntoConstraints = false
         axBanner.layer?.cornerRadius = 10
-        axBanner.layer?.backgroundColor = NSColor.systemOrange.cgColor
         addSubview(axBanner)
 
         // Top bar: drag pill + composition preview + candidate bar + quick dismiss
@@ -261,14 +292,16 @@ final class KeyboardContentView: NSVisualEffectView {
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bodyContainer)
 
-        axBannerHeight = axBanner.heightAnchor.constraint(equalToConstant: AXIsProcessTrusted() ? 0 : 34)
+        let trustedNow = AXIsProcessTrusted()
+        axBannerHeight = axBanner.heightAnchor.constraint(equalToConstant: trustedNow ? 0 : 34)
+        headerTopGap = headerBar.topAnchor.constraint(equalTo: axBanner.bottomAnchor, constant: trustedNow ? 0 : 4)
         NSLayoutConstraint.activate([
             axBanner.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             axBanner.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             axBanner.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             axBannerHeight,
 
-            headerBar.topAnchor.constraint(equalTo: axBanner.bottomAnchor, constant: 4),
+            headerTopGap,
             headerBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             headerBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             headerBar.heightAnchor.constraint(equalToConstant: 56),
@@ -303,19 +336,23 @@ final class KeyboardContentView: NSVisualEffectView {
         ])
     }
 
-    private func clearComposition() {
+    func clearComposition() {
         t9Digits = ""
         pinnedSyllables = []
         zh26Buffer = ""
         candidates = []
+        compositionLabel.stringValue = ""
         refreshCandidatesUI()
+        if mode == .zh9 {
+            refreshZh9Sidebar()
+        }
     }
 
     func switchMode(_ next: KeyboardMode) {
         if mode != .sym { prevTextMode = mode }
-        clearComposition()
         mode = next
         modeBadge.stringValue = next.shortLabel + (mecabra.isReady ? "" : " (无词库)")
+        clearComposition()
         rebuildBody()
     }
 
@@ -349,7 +386,7 @@ final class KeyboardContentView: NSVisualEffectView {
         }
         refreshCandidatesUI()
         if mode == .zh9 {
-            rebuildBody() // update left Pinyin syllable sidebar
+            refreshZh9Sidebar()
         }
     }
 
@@ -399,7 +436,10 @@ final class KeyboardContentView: NSVisualEffectView {
     }
 
     private func commitCandidate(_ item: MecabraCandidateItem) {
-        KeySender.sendUnicode(item.surface)
+        guard KeySender.sendUnicode(item.surface) else {
+            updateAccessibilityBanner()
+            return
+        }
         let consumed = item.analysis.lowercased().filter { $0 >= "a" && $0 <= "z" }.count
         if mode == .zh9 {
             if consumed >= t9Digits.count || consumed == 0 {
@@ -408,9 +448,7 @@ final class KeyboardContentView: NSVisualEffectView {
                 t9Digits = String(t9Digits.dropFirst(consumed))
                 pinnedSyllables = []
                 updateCandidates()
-                return
             }
-            rebuildBody()
         } else if mode == .zh26 {
             if consumed >= zh26Buffer.count || consumed == 0 {
                 clearComposition()
@@ -431,7 +469,6 @@ final class KeyboardContentView: NSVisualEffectView {
             }
             if t9Digits.isEmpty {
                 clearComposition()
-                rebuildBody()
             } else {
                 updateCandidates()
             }
@@ -457,15 +494,18 @@ final class KeyboardContentView: NSVisualEffectView {
 
     private func handleReturn() {
         if mode == .zh26 && !zh26Buffer.isEmpty {
-            KeySender.sendUnicode(zh26Buffer)
-            clearComposition()
+            if KeySender.sendUnicode(zh26Buffer) {
+                clearComposition()
+            } else {
+                updateAccessibilityBanner()
+            }
         } else if mode == .zh9 && !t9Digits.isEmpty {
             if let first = candidates.first {
                 commitCandidate(first)
-            } else {
-                KeySender.sendUnicode(t9Digits)
+            } else if KeySender.sendUnicode(t9Digits) {
                 clearComposition()
-                rebuildBody()
+            } else {
+                updateAccessibilityBanner()
             }
         } else {
             KeySender.sendKeyCode(KeySender.kReturn)
@@ -477,12 +517,47 @@ final class KeyboardContentView: NSVisualEffectView {
         for sub in bodyContainer.subviews { sub.removeFromSuperview() }
         letterButtons = []
         shiftButton = nil
+        zh9SidebarStack = nil
+        zh9ClearButton = nil
 
         switch mode {
         case .zh9: buildZh9Body()
         case .zh26: buildQwertyBody(chinese: true)
         case .en26: buildQwertyBody(chinese: false)
         case .sym: buildSymbolsBody()
+        }
+    }
+
+    private func refreshZh9Sidebar() {
+        guard let leftStack = zh9SidebarStack else { return }
+        for v in leftStack.arrangedSubviews {
+            leftStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        zh9ClearButton?.setTitle(t9Digits.isEmpty ? "Tab" : "重输")
+        if t9Digits.isEmpty {
+            for punct in ["，", "。", "？", "！", "、", "："] {
+                let b = KeyButton(title: punct, fontSize: 19, functionKey: true) {
+                    KeySender.sendUnicode(punct)
+                }
+                b.translatesAutoresizingMaskIntoConstraints = false
+                b.heightAnchor.constraint(equalToConstant: 36).isActive = true
+                leftStack.addArrangedSubview(b)
+            }
+        } else {
+            let pinnedLen = pinnedSyllables.reduce(0) { $0 + $1.count }
+            let rem = String(t9Digits.dropFirst(min(pinnedLen, t9Digits.count)))
+            let syls = t9.sidebarSyllables(for: rem)
+            for s in syls {
+                let b = KeyButton(title: s, fontSize: 17, functionKey: true) { [weak self] in
+                    guard let self = self else { return }
+                    self.pinnedSyllables.append(s)
+                    self.updateCandidates()
+                }
+                b.translatesAutoresizingMaskIntoConstraints = false
+                b.heightAnchor.constraint(equalToConstant: 36).isActive = true
+                leftStack.addArrangedSubview(b)
+            }
         }
     }
 
@@ -523,30 +598,8 @@ final class KeyboardContentView: NSVisualEffectView {
             leftDoc.widthAnchor.constraint(equalTo: leftScroll.widthAnchor)
         ])
 
-        if t9Digits.isEmpty {
-            for punct in ["，", "。", "？", "！", "、", "："] {
-                let b = KeyButton(title: punct, fontSize: 19, functionKey: true) {
-                    KeySender.sendUnicode(punct)
-                }
-                b.translatesAutoresizingMaskIntoConstraints = false
-                b.heightAnchor.constraint(equalToConstant: 36).isActive = true
-                leftStack.addArrangedSubview(b)
-            }
-        } else {
-            let pinnedLen = pinnedSyllables.reduce(0) { $0 + $1.count }
-            let rem = String(t9Digits.dropFirst(min(pinnedLen, t9Digits.count)))
-            let syls = t9.sidebarSyllables(for: rem)
-            for s in syls {
-                let b = KeyButton(title: s, fontSize: 17, functionKey: true) { [weak self] in
-                    guard let self = self else { return }
-                    self.pinnedSyllables.append(s)
-                    self.updateCandidates()
-                }
-                b.translatesAutoresizingMaskIntoConstraints = false
-                b.heightAnchor.constraint(equalToConstant: 36).isActive = true
-                leftStack.addArrangedSubview(b)
-            }
-        }
+        zh9SidebarStack = leftStack
+        refreshZh9Sidebar()
         root.addArrangedSubview(leftScroll)
 
         // 2. Center 3x3 T9 Grid + Bottom Bar
@@ -574,7 +627,7 @@ final class KeyboardContentView: NSVisualEffectView {
                             self.commitCandidate(first)
                         }
                         KeySender.sendUnicode("，")
-                    } else {
+                    } else if self.t9Digits.count < self.maxCompositionLen {
                         self.t9Digits.append(dig)
                         self.updateCandidates()
                     }
@@ -623,9 +676,9 @@ final class KeyboardContentView: NSVisualEffectView {
                 KeySender.sendKeyCode(KeySender.kTab)
             } else {
                 self.clearComposition()
-                self.rebuildBody()
             }
         }
+        zh9ClearButton = clearBtn
         let engBtn = KeyButton(title: "中/英", fontSize: 15, functionKey: true) { [weak self] in
             self?.switchMode(.en26)
         }
@@ -687,8 +740,10 @@ final class KeyboardContentView: NSVisualEffectView {
                 let btn = KeyButton(title: display, fontSize: 20) { [weak self] in
                     guard let self = self else { return }
                     if chinese {
-                        self.zh26Buffer.append(ch)
-                        self.updateCandidates()
+                        if self.zh26Buffer.count < self.maxCompositionLen {
+                            self.zh26Buffer.append(ch)
+                            self.updateCandidates()
+                        }
                     } else {
                         let isUp = self.shifted || self.capsLock
                         KeySender.sendLetter(ch, shifted: isUp)

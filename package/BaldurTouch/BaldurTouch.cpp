@@ -36,6 +36,9 @@
 #include "BaldurHidDevice.h"
 #include "BaldurTouchHid.h"
 
+extern "C" bool sm8850_apps_smmu_lock(void);
+extern "C" void sm8850_apps_smmu_unlock(void);
+
 SYSCTL_DECL(_kern);
 
 namespace {
@@ -258,6 +261,10 @@ bool gpiCmd(uint32_t regOff, uint32_t cmdVal, uint32_t ctxOff, uint32_t wantStat
 // pointing at the same bypass context bank UFS (SID 0x60) already uses.
 bool gpiSmmuSetup()
 {
+    if (!sm8850_apps_smmu_lock()) {
+        gTouchStep = "gpi-smmu-lock";
+        return false;
+    }
     static const uint16_t kSids[2] = {0x536u, 0x523u};
     const uint32_t cr0 = rd32(gSmmu.va + 0x00u);
     const uint32_t id0 = rd32(gSmmu.va + 0x20u);
@@ -284,6 +291,7 @@ bool gpiSmmuSetup()
     if (!foundUfs || ((ufsS2cr >> 16) & 3u) != 0u) {
         gTouchStep = "gpi-smmu-noufs";
         gTouchErr = ufsS2cr;
+        sm8850_apps_smmu_unlock();
         IOLog("BALDUR Touch: no UFS SMMU stream match to copy (found=%u s2cr=%#x)\n",
               foundUfs ? 1u : 0u, ufsS2cr);
         return false;
@@ -314,6 +322,7 @@ bool gpiSmmuSetup()
         if (freeIdx == 0xffffffffu) {
             gTouchStep = "gpi-smmu-full";
             gTouchErr = kSids[j];
+            sm8850_apps_smmu_unlock();
             return false;
         }
         if (exids) {
@@ -329,6 +338,7 @@ bool gpiSmmuSetup()
         IOLog("BALDUR Touch: SMMU SMR %u = sid %#x -> S2CR %#x\n",
               freeIdx, kSids[j], rd32(gSmmu.va + 0xc00u + 4u * freeIdx));
     }
+    sm8850_apps_smmu_unlock();
     return true;
 }
 
@@ -1718,6 +1728,8 @@ void touchWorker(void *, wait_result_t)
 
                     // Suppress charger/ESD ghost-touch floods (>=7 simultaneous touches)
                     // so plugging a power bank or noisy adapter never injects phantom clicks.
+                    // Always fall through to the unified sleep path so IRQ-low storms never spin.
+                    bool suppressed = false;
                     if (count >= kNoiseFloodThreshold) {
                         noiseSuppressUntilMs = now + kNoiseCooldownMs;
                         ++noiseFloodCount;
@@ -1732,19 +1744,21 @@ void touchWorker(void *, wait_result_t)
                                 baldurtouch::nativeCancel(nativeRouter, cout);
                                 emitNativeReports(hidDev, reportDesc, reportBytes, cout, totalReports);
                             } else {
+                                /* Reset legacy gesture state without synthesizing a click. */
                                 baldurtouch::GestureOut gout;
-                                baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, gout);
+                                gout.count = 0u;
+                                gout.push(0u, gesture.lastX, gesture.lastY, gesture.width, gesture.height);
                                 emitGestureReports(hidDev, reportDesc, reportBytes, gout, totalReports);
+                                baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
                             }
                             gTouchReports = totalReports;
                         }
-                        continue;
-                    }
-                    if (now < noiseSuppressUntilMs) {
-                        continue;
+                        suppressed = true;
+                    } else if (now < noiseSuppressUntilMs) {
+                        suppressed = true;
                     }
 
-                    if (nativeDigitizer) {
+                    if (!suppressed && nativeDigitizer) {
                         if (count > 0u || hadContacts) {
                             baldurtouch::NativeOut nout;
                             baldurtouch::nativeUpdate(nativeRouter, natContacts, count,
@@ -1764,7 +1778,7 @@ void touchWorker(void *, wait_result_t)
                                       count, (unsigned long long)totalReports);
                             }
                         }
-                    } else if (count > 0u || hadContacts) {
+                    } else if (!suppressed && (count > 0u || hadContacts)) {
                         hadContacts = (count > 0u);
                         baldurtouch::GestureOut out;
                         baldurtouch::gestureUpdate(gesture, legContacts, count, now, out);

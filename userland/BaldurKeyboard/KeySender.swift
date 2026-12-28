@@ -5,35 +5,65 @@ import Cocoa
 import ApplicationServices
 
 enum KeySender {
-    static func sendUnicode(_ text: String) {
-        let utf16 = Array(text.utf16)
-        guard !utf16.isEmpty else { return }
-        // Chunk in 16-code-unit bursts so CGEventKeyboardSetUnicodeString handles long phrases cleanly.
-        let src = CGEventSource(stateID: .hidSystemState)
-        var i = 0
-        while i < utf16.count {
-            let end = min(i + 16, utf16.count)
-            var slice = Array(utf16[i..<end])
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-            }
-            i = end
-        }
+    static var canPostEvents: Bool {
+        AXIsProcessTrusted()
     }
 
-    static func sendKeyCode(_ keyCode: CGKeyCode, flags: CGEventFlags = []) {
+    @discardableResult
+    static func sendUnicode(_ text: String) -> Bool {
+        guard canPostEvents else { return false }
+        guard !text.isEmpty else { return true }
         let src = CGEventSource(stateID: .hidSystemState)
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
-           let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
-            down.flags = flags
-            up.flags = flags
+        // Chunk on whole Swift Character boundaries (<=16 UTF-16 code units per burst)
+        // so emoji/surrogate pairs are never split across events.
+        var chunk: [UniChar] = []
+        chunk.reserveCapacity(16)
+
+        func flush() -> Bool {
+            guard !chunk.isEmpty else { return true }
+            var buf = chunk
+            chunk.removeAll(keepingCapacity: true)
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+                return false
+            }
+            down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: &buf)
+            up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: &buf)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
+            return true
         }
+
+        for ch in text {
+            let units = Array(ch.utf16)
+            if !chunk.isEmpty && chunk.count + units.count > 16 {
+                if !flush() { return false }
+            }
+            if units.count > 16 {
+                for u in units {
+                    chunk.append(u)
+                    if chunk.count == 16 && !flush() { return false }
+                }
+            } else {
+                chunk.append(contentsOf: units)
+            }
+        }
+        return flush()
+    }
+
+    @discardableResult
+    static func sendKeyCode(_ keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+        guard canPostEvents else { return false }
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     // Standard macOS virtual keycodes
@@ -56,52 +86,78 @@ enum KeySender {
         "`": 50
     ]
 
-    static func sendLetter(_ ch: Character, shifted: Bool) {
+    @discardableResult
+    static func sendLetter(_ ch: Character, shifted: Bool) -> Bool {
         let lower = Character(String(ch).lowercased())
         if let code = letterKeyCodes[lower] {
-            sendKeyCode(code, flags: shifted ? .maskShift : [])
+            return sendKeyCode(code, flags: shifted ? .maskShift : [])
         } else {
-            sendUnicode(shifted ? String(ch).uppercased() : String(ch))
+            return sendUnicode(shifted ? String(ch).uppercased() : String(ch))
         }
     }
 }
 
 /// Lightweight Accessibility focus watcher for automatic tablet keyboard popup.
+/// Compares AXUIElement instances with CFEqual + frontmost PID, skips password fields
+/// (AXSecureTextField), and resets dismissed session state whenever focus moves.
 final class FocusWatcher {
     private var timer: Timer?
-    private var lastElementHash: Int = 0
-    private var dismissedHash: Int = 0
+    private var lastElement: AXUIElement?
+    private var lastPid: pid_t = 0
+    private var dismissedElement: AXUIElement?
+    private var dismissedPid: pid_t = 0
     private var lastWasTextInput: Bool = false
 
     var enabled: Bool = true
     var onShouldShow: (() -> Void)?
-    var onShouldHide: (() -> Void)?
+    var onFocusChanged: (() -> Void)?
+
+    deinit {
+        stop()
+    }
 
     func start() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: true) { [weak self] _ in
+        stop()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
             self?.poll()
         }
     }
 
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
     func markUserDismissed() {
-        dismissedHash = lastElementHash
+        dismissedElement = lastElement
+        dismissedPid = lastPid
+    }
+
+    private func sameElement(_ a: AXUIElement?, _ pidA: pid_t, _ b: AXUIElement?, _ pidB: pid_t) -> Bool {
+        guard pidA == pidB, let ea = a, let eb = b else { return false }
+        return CFEqual(ea, eb)
     }
 
     private func poll() {
         guard enabled, AXIsProcessTrusted() else { return }
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.15)
         var focusedRef: CFTypeRef?
         let rc = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef)
-        guard rc == .success, let ref = focusedRef else {
+        guard rc == .success, let ref = focusedRef, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
             if lastWasTextInput {
                 lastWasTextInput = false
-                lastElementHash = 0
+                lastElement = nil
+                lastPid = 0
+                dismissedElement = nil
+                dismissedPid = 0
+                onFocusChanged?()
             }
             return
         }
         let elem = ref as! AXUIElement
-        let hash = Int(CFHash(elem))
+        AXUIElementSetMessagingTimeout(elem, 0.15)
 
         var roleRef: CFTypeRef?
         var subroleRef: CFTypeRef?
@@ -110,8 +166,19 @@ final class FocusWatcher {
         let role = (roleRef as? String) ?? ""
         let subrole = (subroleRef as? String) ?? ""
 
+        // Never auto-popup or capture composition for secure password fields.
+        if subrole == "AXSecureTextField" {
+            if lastWasTextInput {
+                lastWasTextInput = false
+                lastElement = nil
+                lastPid = 0
+                onFocusChanged?()
+            }
+            return
+        }
+
         var isText = (role == "AXTextField" || role == "AXTextArea" || role == "AXSearchField" ||
-                      role == "AXComboBox" || subrole == "AXSearchField" || subrole == "AXSecureTextField")
+                      role == "AXComboBox" || subrole == "AXSearchField")
         if !isText && (role == "AXWebArea" || role == "AXGroup") {
             var editableRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(elem, "AXEditable" as CFString, &editableRef) == .success,
@@ -121,18 +188,25 @@ final class FocusWatcher {
         }
 
         if isText {
-            let changed = (hash != lastElementHash)
-            lastElementHash = hash
+            let changed = !sameElement(elem, frontPid, lastElement, lastPid)
+            lastElement = elem
+            lastPid = frontPid
             lastWasTextInput = true
-            if changed && hash != dismissedHash {
-                onShouldShow?()
+            if changed {
+                if !sameElement(elem, frontPid, dismissedElement, dismissedPid) {
+                    dismissedElement = nil
+                    dismissedPid = 0
+                    onFocusChanged?()
+                    onShouldShow?()
+                }
             }
-        } else {
-            if lastWasTextInput {
-                lastWasTextInput = false
-                lastElementHash = 0
-                dismissedHash = 0
-            }
+        } else if lastWasTextInput {
+            lastWasTextInput = false
+            lastElement = nil
+            lastPid = 0
+            dismissedElement = nil
+            dismissedPid = 0
+            onFocusChanged?()
         }
     }
 }

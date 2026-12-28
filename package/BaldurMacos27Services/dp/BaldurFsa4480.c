@@ -3,11 +3,12 @@
  * BALDUR (Lenovo TB323FU, SM8850P / Kaanapali) FSA4480 USB-C SBU/AUX switch
  * over native QUPv3 GENI I2C5 (0x00a94000).
  *
- * Verified against TB323FU stock CanoeP v2 DTB & mainline kaanapali:
- *   - Controller: i2c5 = QUPv3 wrapper 1 SE5 @ 0x00a94000 (0x4000 bytes)
+ * Verified against TB323FU stock CanoeP v2 DTB (@0xce1281), mainline kaanapali,
+ * and SM8850 Qualcomm GPI ABI (msm_gpi.h / i2c-msm-geni.c):
+ *   - Controller: i2c5 = QUPv3 wrapper 1 SE5 @ 0x00a94000 (0x4000 bytes, qcom,shared)
  *   - GPI DMA:    qcom,gpi-dma@0x00a00000 (ee-offset 0x10000, gpii-mask 0x1f,
- *                 APPS SMMU SID 0xb6, GPII 0 @ 0x00a10000, SE 5, proto 3 I2C)
- *   - GCC vote:   0x00152008 bits 18..21 (wrapper 1 core/m_axi/s_ahb) | BIT(27) (SE5)
+ *                 APPS SMMU SID 0xb6, dynamic idle GPII in 0..4, SE 5, proto 3 I2C)
+ *   - GCC vote:   0x00152008 bits 18..21 (wrapper 1 shared with SE4 audio) | BIT(27) (SE5)
  *   - GCC branch: 0x00118508 (gcc_qupv3_wrap1_s5_clk), wrapper branches 0x00123140..0x0012315c
  *   - GCC RCG:    0x00118518 (gcc_qupv3_wrap1_s5_clk_src cmd_rcgr)
  *   - TLMM pins:  GPIO 52 (SDA) and GPIO 53 (SCL), function 1 (qup1_se5), pull-up, 2 mA
@@ -17,8 +18,9 @@
  * Transport selection:
  *   - If SE5 reports GENI_IF_DISABLE_RO=0: native GENI I2C FIFO path.
  *   - If SE5 reports GENI_IF_DISABLE_RO=1 (GSI-only on TB323FU):
- *       * Default: native QUP1 GPI DMA I2C (gpi-dma@0x00a00000, GPII 0, SID 0xb6).
- *       * Opt-in fallback (baldur-fsa-bb=1): TLMM GPIO 52/53 open-drain bit-bang.
+ *       * Default: native QUP1 shared-SE5 GPI DMA I2C (LOCK 0x30 / CONFIG0 / GO /
+ *         DMA_IMMEDIATE 0x11 / UNLOCK 0x31 with error-path UNLOCK).
+ *       * Opt-in diagnostic fallback (baldur-fsa-bb=1): TLMM GPIO 52/53 open-drain bit-bang.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -40,12 +42,16 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
+_Static_assert(GENI_SE_IRQ_EN == 0xe1cu, "GENI_SE_IRQ_EN must be 0xe1c, not GENI_M_CMD0 (0x600)");
+
 #define FSA_MAP(pa, len)  ml_io_map_unmappable((vm_offset_t)(pa), (vm_size_t)(len), VM_WIMG_IO)
 
 /* QUPv3 wrapper 1 SE5 (i2c5) clocks & MMIO */
 #define FSA_GCC_VOTE_PA   0x00152000u
 #define FSA_GCC_VOTE_OFF  0x008u
-#define FSA_VOTE_BITS     ((0xfu << 18) | (1u << 27))
+#define FSA_WRAP_BITS     (0xfu << 18)
+#define FSA_SE5_VOTE_BIT  (1u << 27)
+#define FSA_VOTE_BITS     (FSA_WRAP_BITS | FSA_SE5_VOTE_BIT)
 #define FSA_GCC_BR_PA     0x00123000u
 #define FSA_GCC_SE_PA     0x00118000u
 #define FSA_SE5_CBCR      0x508u
@@ -66,8 +72,6 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define FSA_CGC_CTRL      0x28u
 #define FSA_GENI_STATUS   0x40u
 #define FSA_CLK_SEL       0x7cu
-#define FSA_IRQ_EN        0x600u
-#define FSA_M_IRQ_EN      0x614u
 #define FSA_S_IRQ_EN      0x644u
 #define FSA_S_IRQ_CLEAR   0x648u
 #define FSA_DMA_TX_CLR    0xc44u
@@ -75,9 +79,15 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define FSA_GSI_EVENT_EN  0xe18u
 #define FSA_DMA_GEN_CFG   0xe30u
 
+/* GENI M_IRQ error bits in QUP_NOTIF_EV_TYPE (0x31) dword[0]:
+ * GP1 (NACK) = bit10, GP3 (ARB_LOST) = bit12, GP4 (BUS_ERR) = bit13,
+ * plus CMD_OVERRUN (1), ILLEGAL_CMD (2), CMD_FAILURE (3), DMA errors. */
+#define FSA_QUP_I2C_ERR_MASK (0x00003400u | 0x0000000eu)
+
 /* QUP1 GPI DMA (Canoe DTB qcom,gpi-dma@a00000: ee-offset 0x10000, gpii-mask 0x1f, SID 0xb6) */
-#define FSA_GPI_GPII      0u
-#define FSA_GPI_PA        (0x00a00000u - 0x10000u + 0x20000u + 0x4000u * FSA_GPI_GPII)
+#define FSA_GPI_MASK      0x1fu
+#define FSA_GPI_COUNT     5u
+#define FSA_GPI_PA(n)     (0x00a00000u - 0x10000u + 0x20000u + 0x4000u * (uint32_t)(n))
 #define FSA_GPI_LEN       0x4000u
 #define FSA_SMMU_PA       0x15000000u
 #define FSA_SMMU_LEN      0x1000u
@@ -103,6 +113,16 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define FSA_GPI_SCRATCH_RX ((0u << 16) | (3u << 4) | 5u)
 /* I2C CONFIG0 WD0: t_low=11 | t_high=5<<8 | t_cycle=22<<16 | tx_pack<<24 | rx_pack<<25 */
 #define FSA_GPI_I2C_C0_D0  (11u | (5u << 8) | (22u << 16) | (1u << 24) | (1u << 25))
+/* SM8850 GSI TRE dword[3] flags (msm_gpi.h): type[23:16] | link_rx[11] | bei[10] | ieot[9] | ieob[8] | chain[0] */
+#define FSA_TRE_LOCK_CHAIN     0x00300001u
+#define FSA_TRE_UNLOCK_IEOB    0x00310100u
+#define FSA_TRE_CONFIG0_CHAIN  0x00220001u
+#define FSA_TRE_GO_CHAIN       0x00200001u
+#define FSA_TRE_GO_READ_LINK   0x00200801u
+#define FSA_TRE_DMA_IEOT       0x00100200u
+#define FSA_TRE_DMA_BEI_CHAIN  0x00100401u
+#define FSA_TRE_IMM_IEOT       0x00110200u
+#define FSA_TRE_IMM_BEI_CHAIN  0x00110401u
 
 /* Opt-in TLMM GPIO 52/53 fallback (baldur-fsa-bb=1, default 0) */
 #define FSA_TLMM_PA       0x0f100000u
@@ -142,11 +162,13 @@ static struct {
 	vm_offset_t tlmm;
 	vm_offset_t gpi_dma_va;
 	uint64_t gpi_dma_pa;
+	uint32_t gpi_id;
+	bool gpi_owned;
+	bool gpi_dma_failed;
 	uint32_t gpi_wp[2];
 	uint32_t gpi_ev_rp;
 	uint32_t gpi_dfs_level;
 	bool gpi_dead;
-	uint32_t vote_before;
 	enum fsa_transport xport;
 	bool open;
 	uint8_t addr;
@@ -293,42 +315,110 @@ fsa_se5_io_init(vm_offset_t se)
 }
 
 static void
-fsa_release_vote(void)
+fsa_release_se5_vote(void)
 {
+	/* Never clear shared wrapper 1 bus bits (18..21) that WujiAudioI2c (SE4) may hold;
+	 * only release SE5's dedicated vote bit (27). */
 	if (g_fsa.vote) {
-		const uint32_t added = FSA_VOTE_BITS & ~g_fsa.vote_before;
-		if (added) {
-			(void)sm8850_gcc_update32((volatile uint32_t *)(g_fsa.vote + FSA_GCC_VOTE_OFF), added, 0u);
-		}
+		(void)sm8850_gcc_update32((volatile uint32_t *)(g_fsa.vote + FSA_GCC_VOTE_OFF),
+		                          FSA_SE5_VOTE_BIT, 0u);
 	}
 }
 
-/* ---- Native QUP1 SE5 GPI DMA I2C (gpi-dma@0x00a00000, GPII 0, SID 0xb6) ---- */
+/* ---- Native QUP1 SE5 shared-bus GPI DMA I2C (gpi-dma@0x00a00000, SID 0xb6) ---- */
 
 static inline uint32_t
-fsa_gpi_state(uint32_t ctx_off)
+fsa_gpi_state(vm_offset_t gpi, uint32_t ctx_off)
 {
-	return (fsa_rd(g_fsa.gpi, ctx_off) >> 20) & 0xfu;
+	return (fsa_rd(gpi, ctx_off) >> 20) & 0xfu;
 }
 
 static bool
 fsa_gpi_cmd(uint32_t reg_off, uint32_t cmd_val, uint32_t ctx_off, uint32_t want_state)
 {
 	fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + reg_off, cmd_val);
-	for (unsigned i = 0; i < 50000u; i++) {
-		const uint32_t st = fsa_gpi_state(ctx_off);
+	uint64_t ticks = 0;
+	nanoseconds_to_absolutetime(50000000ULL, &ticks); /* 50 ms */
+	const uint64_t deadline = mach_absolute_time() + ticks;
+	for (;;) {
+		const uint32_t st = fsa_gpi_state(g_fsa.gpi, ctx_off);
 		if (st == want_state) {
 			fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0xa0u, fsa_rd(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x90u));
 			fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0xa4u, fsa_rd(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x94u));
 			return true;
 		}
-		if (st == 0xfu) {
+		if (st == 0xfu || mach_absolute_time() >= deadline) {
 			break;
 		}
-		delay(1);
+		delay(5);
 	}
-	printf("BALDUR FSA4480: GPI cmd %#x -> state %u (want %u) errlog=%#x\n",
-	       cmd_val, fsa_gpi_state(ctx_off), want_state, fsa_rd(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x200u));
+	printf("BALDUR FSA4480: GPII %u cmd %#x -> state %u (want %u) errlog=%#x\n",
+	       g_fsa.gpi_id, cmd_val, fsa_gpi_state(g_fsa.gpi, ctx_off), want_state,
+	       fsa_rd(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x200u));
+	return false;
+}
+
+static bool
+fsa_gpi_teardown_owned(void)
+{
+	if (!g_fsa.gpi || !g_fsa.gpi_owned) {
+		return false;
+	}
+	bool ok = true;
+	for (unsigned k = 0; k < 2u; k++) {
+		const uint32_t ch = k ? FSA_GPI_CH1 : FSA_GPI_CH0;
+		const uint32_t st = fsa_gpi_state(g_fsa.gpi, ch);
+		if (st == 2u && !fsa_gpi_cmd(0x08u, (2u << 24) | k, ch, 3u)) {
+			ok = false;
+		}
+		if (fsa_gpi_state(g_fsa.gpi, ch) != 0u) {
+			if (!fsa_gpi_cmd(0x08u, (9u << 24) | k, ch, 1u)) {
+				ok = false;
+			}
+			if (!fsa_gpi_cmd(0x08u, (10u << 24) | k, ch, 0u)) {
+				ok = false;
+			}
+		}
+	}
+	if (fsa_gpi_state(g_fsa.gpi, FSA_GPI_EV) != 0u) {
+		if (!fsa_gpi_cmd(0x10u, 9u << 24, FSA_GPI_EV, 1u)) {
+			ok = false;
+		}
+		if (!fsa_gpi_cmd(0x10u, 10u << 24, FSA_GPI_EV, 0u)) {
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+static bool
+fsa_gpi_acquire_idle(void)
+{
+	if (g_fsa.gpi && g_fsa.gpi_owned) {
+		return true;
+	}
+	/* Scan qcom,gpii-mask (0x1f -> GPII 0..4) for a completely idle instance;
+	 * never reset an unknown active GPII belonging to another subsystem. */
+	for (uint32_t n = 0; n < FSA_GPI_COUNT; n++) {
+		if (!(FSA_GPI_MASK & (1u << n))) {
+			continue;
+		}
+		vm_offset_t cand = FSA_MAP(FSA_GPI_PA(n), FSA_GPI_LEN);
+		if (!cand) {
+			continue;
+		}
+		const uint32_t s0 = fsa_gpi_state(cand, FSA_GPI_CH0);
+		const uint32_t s1 = fsa_gpi_state(cand, FSA_GPI_CH1);
+		const uint32_t se = fsa_gpi_state(cand, FSA_GPI_EV);
+		if (s0 == 0u && s1 == 0u && se == 0u) {
+			g_fsa.gpi = cand;
+			g_fsa.gpi_id = n;
+			g_fsa.gpi_owned = true;
+			return true;
+		}
+		ml_io_unmap(cand, FSA_GPI_LEN);
+	}
+	printf("BALDUR FSA4480: no idle QUP1 GPII available in mask %#x\n", FSA_GPI_MASK);
 	return false;
 }
 
@@ -354,6 +444,7 @@ fsa_gpi_smmu_setup(void)
 	bool found_ufs = false;
 	uint32_t free_idx = 0xffffffffu;
 	bool matched_gpi = false;
+	uint32_t matched_s2cr = 0u;
 
 	for (uint32_t i = 0; i < nsmr; i++) {
 		const uint32_t smr = fsa_rd(smmu, 0x800u + 4u * i);
@@ -370,15 +461,27 @@ fsa_gpi_smmu_setup(void)
 		}
 		if (((FSA_GPI_SMMU_SID ^ smr) & ~mask & sid_mask) == 0u) {
 			matched_gpi = true;
+			matched_s2cr = s2cr;
 		}
 	}
 
 	bool ok = true;
-	if (matched_gpi) {
-		printf("BALDUR FSA4480: apps SMMU SID %#x already mapped\n", FSA_GPI_SMMU_SID);
-	} else if (!found_ufs || ((ufs_s2cr >> 16) & 3u) != 0u || free_idx == 0xffffffffu) {
-		printf("BALDUR FSA4480: apps SMMU setup failed (ufs=%u s2cr=%#x free=%u)\n",
-		       found_ufs ? 1u : 0u, ufs_s2cr, free_idx);
+	if (!found_ufs || ((ufs_s2cr >> 16) & 3u) != 0u) {
+		printf("BALDUR FSA4480: apps SMMU UFS reference bank unavailable (found=%u s2cr=%#x)\n",
+		       found_ufs ? 1u : 0u, ufs_s2cr);
+		ok = false;
+	} else if (matched_gpi) {
+		/* Verify existing SID 0xb6 mapping uses the same bypass/identity S2CR domain. */
+		if (((matched_s2cr >> 16) & 3u) != 0u || ((matched_s2cr & 0xffu) != (ufs_s2cr & 0xffu))) {
+			printf("BALDUR FSA4480: apps SMMU SID %#x has incompatible S2CR %#x (want cb %u)\n",
+			       FSA_GPI_SMMU_SID, matched_s2cr, ufs_s2cr & 0xffu);
+			ok = false;
+		} else {
+			printf("BALDUR FSA4480: apps SMMU SID %#x verified (S2CR %#x)\n",
+			       FSA_GPI_SMMU_SID, matched_s2cr);
+		}
+	} else if (free_idx == 0xffffffffu) {
+		printf("BALDUR FSA4480: apps SMMU SMR table full\n");
 		ok = false;
 	} else {
 		if (exids) {
@@ -399,24 +502,12 @@ fsa_gpi_smmu_setup(void)
 static bool
 fsa_gpi_init_rings(void)
 {
-	const uint32_t lo = (uint32_t)g_fsa.gpi_dma_pa;
-	const uint32_t hi = (uint32_t)(g_fsa.gpi_dma_pa >> 32);
-
-	for (unsigned k = 0; k < 2u; k++) {
-		const uint32_t ch = k ? FSA_GPI_CH1 : FSA_GPI_CH0;
-		if (fsa_gpi_state(ch) == 2u) {
-			(void)fsa_gpi_cmd(0x08u, (2u << 24) | k, ch, 3u);
-		}
-		if (fsa_gpi_state(ch) != 0u) {
-			(void)fsa_gpi_cmd(0x08u, (9u << 24) | k, ch, 1u);
-			fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x08u, (10u << 24) | k);
-			delay(1000);
-		}
+	if (!g_fsa.gpi || !g_fsa.gpi_owned || !g_fsa.gpi_dma_va || !g_fsa.gpi_dma_pa) {
+		return false;
 	}
-	if (fsa_gpi_state(FSA_GPI_EV) != 0u) {
-		(void)fsa_gpi_cmd(0x10u, 9u << 24, FSA_GPI_EV, 1u);
-		fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x10u, 10u << 24);
-		delay(1000);
+	if (!fsa_gpi_teardown_owned()) {
+		printf("BALDUR FSA4480: GPII %u teardown incomplete; isolating\n", g_fsa.gpi_id);
+		return false;
 	}
 
 	bzero((void *)g_fsa.gpi_dma_va, FSA_GPI_DMA_BYTES);
@@ -438,29 +529,32 @@ fsa_gpi_init_rings(void)
 	if (!fsa_gpi_cmd(0x10u, 0u, FSA_GPI_EV, 1u)) {
 		return false;
 	}
+	const uint64_t ev_pa = g_fsa.gpi_dma_pa + FSA_GPI_EV_OFF;
+	const uint64_t ev_db_pa = ev_pa + FSA_GPI_EV_LEN * 16u - 16u;
 	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x00u, 0x10010002u);
 	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x04u, FSA_GPI_EV_LEN * 16u);
-	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x08u, lo + FSA_GPI_EV_OFF);
-	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x0cu, hi);
-	fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB + 4u, hi);
+	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x08u, (uint32_t)ev_pa);
+	fsa_wr(g_fsa.gpi, FSA_GPI_EV + 0x0cu, (uint32_t)(ev_pa >> 32));
+	fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB + 4u, (uint32_t)(ev_db_pa >> 32));
 	for (uint32_t o = 0x20u; o <= 0x34u; o += 4u) {
 		fsa_wr(g_fsa.gpi, FSA_GPI_EV + o, 0u);
 	}
 	g_fsa.gpi_ev_rp = 0u;
-	fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB, lo + FSA_GPI_EV_OFF + FSA_GPI_EV_LEN * 16u - 16u);
+	fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB, (uint32_t)ev_db_pa);
 
 	for (unsigned k = 0; k < 2u; k++) {
 		const uint32_t ch = k ? FSA_GPI_CH1 : FSA_GPI_CH0;
 		const uint32_t ch_db = k ? FSA_GPI_CH_DB1 : FSA_GPI_CH_DB0;
-		const uint32_t ring_off = k ? FSA_GPI_RX_OFF : FSA_GPI_TX_OFF;
+		const uint64_t ring_pa = g_fsa.gpi_dma_pa + (k ? FSA_GPI_RX_OFF : FSA_GPI_TX_OFF);
 		if (!fsa_gpi_cmd(0x08u, k, ch, 1u)) {
+			(void)fsa_gpi_teardown_owned();
 			return false;
 		}
 		fsa_wr(g_fsa.gpi, ch + 0x00u, k ? 0x10000002u : 0x1000000au);
 		fsa_wr(g_fsa.gpi, ch + 0x04u, FSA_GPI_RING_LEN * 16u);
-		fsa_wr(g_fsa.gpi, ch + 0x08u, lo + ring_off);
-		fsa_wr(g_fsa.gpi, ch + 0x0cu, hi);
-		fsa_wr(g_fsa.gpi, ch_db + 4u, hi);
+		fsa_wr(g_fsa.gpi, ch + 0x08u, (uint32_t)ring_pa);
+		fsa_wr(g_fsa.gpi, ch + 0x0cu, (uint32_t)(ring_pa >> 32));
+		fsa_wr(g_fsa.gpi, ch_db + 4u, (uint32_t)(ring_pa >> 32));
 		fsa_wr(g_fsa.gpi, ch + 0x60u, k ? FSA_GPI_SCRATCH_RX : FSA_GPI_SCRATCH_TX);
 		fsa_wr(g_fsa.gpi, ch + 0x64u, 0u);
 		fsa_wr(g_fsa.gpi, ch + 0x68u, 0u);
@@ -471,6 +565,7 @@ fsa_gpi_init_rings(void)
 	for (unsigned k = 0; k < 2u; k++) {
 		const uint32_t ch = k ? FSA_GPI_CH1 : FSA_GPI_CH0;
 		if (!fsa_gpi_cmd(0x08u, (1u << 24) | k, ch, 2u)) {
+			(void)fsa_gpi_teardown_owned();
 			return false;
 		}
 	}
@@ -478,8 +573,58 @@ fsa_gpi_init_rings(void)
 }
 
 static bool
+fsa_gpi_alloc_dma(void)
+{
+	if (g_fsa.gpi_dma_va && g_fsa.gpi_dma_pa) {
+		return true;
+	}
+	if (g_fsa.gpi_dma_failed) {
+		return false;
+	}
+	vm_offset_t va = 0;
+	const ppnum_t max_pnum = (ppnum_t)((1ull << 36) >> PAGE_SHIFT);
+	if (kmem_alloc_contig(kernel_map, &va, FSA_GPI_DMA_BYTES, PAGE_MASK, max_pnum, 0,
+	                      KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		g_fsa.gpi_dma_failed = true;
+		printf("BALDUR FSA4480: GPI DMA contig alloc failed\n");
+		return false;
+	}
+	const uint64_t first_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+	const uint64_t last_pa = ptoa_64(pmap_find_phys(kernel_pmap,
+	    (addr64_t)(va + FSA_GPI_DMA_BYTES - 4096u)));
+	const uint64_t end_pa = first_pa + FSA_GPI_DMA_BYTES - 1ull;
+	/* Require 4K alignment, physical contiguity, <=36-bit PA, and no 4 GiB upper-word wrap. */
+	if (!first_pa || (first_pa & 4095ull) || last_pa != first_pa + FSA_GPI_DMA_BYTES - 4096u ||
+	    (first_pa + FSA_GPI_DMA_BYTES) > (1ull << 36) || (end_pa >> 32) != (first_pa >> 32)) {
+		g_fsa.gpi_dma_failed = true;
+		printf("BALDUR FSA4480: GPI DMA bad PA range %#llx..%#llx\n",
+		       (unsigned long long)first_pa, (unsigned long long)last_pa);
+		return false;
+	}
+	/* Publish VA and PA together only after full validation. */
+	g_fsa.gpi_dma_va = va;
+	g_fsa.gpi_dma_pa = first_pa;
+	return true;
+}
+
+static bool
 fsa_gpi_setup(int xo_level)
 {
+	if (xo_level < 0) {
+		printf("BALDUR FSA4480: SE5 XO clock level unavailable (lvl=%d)\n", xo_level);
+		return false;
+	}
+	if (!fsa_gpi_acquire_idle()) {
+		return false;
+	}
+	if (!fsa_gpi_smmu_setup()) {
+		return false;
+	}
+	if (!fsa_gpi_alloc_dma()) {
+		return false;
+	}
+
+	/* Configure SE5 for GENI_GPI_DMA mode (matches Linux geni_se_select_gpi_mode). */
 	const vm_offset_t se = g_fsa.se;
 	fsa_wr(se, FSA_GSI_EVENT_EN, 0u);
 	fsa_wr(se, GENI_M_IRQ_CLEAR, 0xffffffffu);
@@ -487,44 +632,19 @@ fsa_gpi_setup(int xo_level)
 	fsa_wr(se, FSA_DMA_TX_CLR, 0xffffffffu);
 	fsa_wr(se, FSA_DMA_RX_CLR, 0xffffffffu);
 	fsa_se5_io_init(se);
-	fsa_wr(se, FSA_IRQ_EN, 0u);
-	fsa_wr(se, FSA_M_IRQ_EN, fsa_rd(se, FSA_M_IRQ_EN) & ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
+	fsa_wr(se, GENI_SE_IRQ_EN, 0u);
+	fsa_wr(se, GENI_M_IRQ_EN, fsa_rd(se, GENI_M_IRQ_EN) & ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
 	fsa_wr(se, FSA_S_IRQ_EN, fsa_rd(se, FSA_S_IRQ_EN) & ~1u);
 	fsa_wr(se, GENI_DMA_MODE, 1u);
 	fsa_wr(se, FSA_GSI_EVENT_EN, fsa_rd(se, FSA_GSI_EVENT_EN) | 0xfu);
 
-	if (!g_fsa.gpi && !(g_fsa.gpi = FSA_MAP(FSA_GPI_PA, FSA_GPI_LEN))) {
-		printf("BALDUR FSA4480: failed to map QUP1 GPII %u @ %#x\n", FSA_GPI_GPII, FSA_GPI_PA);
-		return false;
-	}
-	if (!fsa_gpi_smmu_setup()) {
-		return false;
-	}
-	if (!g_fsa.gpi_dma_va) {
-		if (kmem_alloc_contig(kernel_map, &g_fsa.gpi_dma_va, FSA_GPI_DMA_BYTES, PAGE_MASK, 0, 0,
-		                      KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			g_fsa.gpi_dma_va = 0;
-			printf("BALDUR FSA4480: GPI DMA contig alloc failed\n");
-			return false;
-		}
-		const uint64_t first_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)g_fsa.gpi_dma_va));
-		const uint64_t last_pa = ptoa_64(pmap_find_phys(kernel_pmap,
-		    (addr64_t)(g_fsa.gpi_dma_va + FSA_GPI_DMA_BYTES - 4096u)));
-		if (!first_pa || (first_pa & 4095ull) || last_pa != first_pa + FSA_GPI_DMA_BYTES - 4096u ||
-		    first_pa + FSA_GPI_DMA_BYTES > (1ull << 36)) {
-			printf("BALDUR FSA4480: GPI DMA bad PA range %#llx..%#llx\n",
-			       (unsigned long long)first_pa, (unsigned long long)last_pa);
-			return false;
-		}
-		g_fsa.gpi_dma_pa = first_pa;
-	}
-	g_fsa.gpi_dfs_level = (xo_level >= 0) ? ((uint32_t)xo_level & 7u) : 0u;
+	g_fsa.gpi_dfs_level = (uint32_t)xo_level & 7u;
 	g_fsa.gpi_dead = false;
 	if (!fsa_gpi_init_rings()) {
 		return false;
 	}
-	printf("BALDUR FSA4480: native QUP1 SE5 GPI DMA active (GPII=%u dma=%#llx dfs=%u)\n",
-	       FSA_GPI_GPII, (unsigned long long)g_fsa.gpi_dma_pa, g_fsa.gpi_dfs_level);
+	printf("BALDUR FSA4480: native QUP1 SE5 shared GPI DMA active (GPII=%u dma=%#llx dfs=%u)\n",
+	       g_fsa.gpi_id, (unsigned long long)g_fsa.gpi_dma_pa, g_fsa.gpi_dfs_level);
 	return true;
 }
 
@@ -547,24 +667,33 @@ fsa_gpi_ring_db(unsigned k)
 {
 	const uint32_t ring_off = k ? FSA_GPI_RX_OFF : FSA_GPI_TX_OFF;
 	const uint32_t ch_db = k ? FSA_GPI_CH_DB1 : FSA_GPI_CH_DB0;
-	fsa_wr(g_fsa.gpi, ch_db, (uint32_t)g_fsa.gpi_dma_pa + ring_off + 16u * g_fsa.gpi_wp[k]);
+	const uint64_t wp_pa = g_fsa.gpi_dma_pa + ring_off + 16u * g_fsa.gpi_wp[k];
+	fsa_wr(g_fsa.gpi, ch_db, (uint32_t)wp_pa);
 }
 
+/* want_ch0_code: 0=none, 2=EOT, 4=EOB; want_ch1_eot: true if waiting RX DMA EOT. */
 static int
-fsa_gpi_wait(uint32_t want_mask)
+fsa_gpi_wait(uint32_t want_ch0_code, bool want_ch1_eot, uint32_t timeout_ms)
 {
-	uint32_t seen = 0u;
+	bool got_ch0 = (want_ch0_code == 0u);
+	bool got_ch1 = !want_ch1_eot;
 	uint32_t qup_err = 0u;
-	const uint32_t ev_base_lo = (uint32_t)g_fsa.gpi_dma_pa + FSA_GPI_EV_OFF;
-	for (unsigned us = 0; us < 100000u; us++) {
+	const uint32_t ev_base_lo = (uint32_t)(g_fsa.gpi_dma_pa + FSA_GPI_EV_OFF);
+	const uint32_t ev_ring_bytes = 16u * FSA_GPI_EV_LEN;
+	uint64_t ticks = 0;
+	nanoseconds_to_absolutetime((uint64_t)timeout_ms * 1000000ULL, &ticks);
+	const uint64_t deadline = mach_absolute_time() + ticks;
+
+	for (;;) {
 		const uint32_t hw = fsa_rd(g_fsa.gpi, FSA_GPI_EV + 0x10u);
-		if (hw < ev_base_lo || hw >= ev_base_lo + 16u * FSA_GPI_EV_LEN || ((hw - ev_base_lo) & 15u) != 0u) {
+		const uint32_t rel = hw - ev_base_lo;
+		if (rel >= ev_ring_bytes || (rel & 15u) != 0u) {
 			printf("BALDUR FSA4480: GPI bad ev rp hw=%#x base=%#x\n", hw, ev_base_lo);
 			return EIO;
 		}
 		bool bad = false;
 		unsigned drained = 0u;
-		while (hw != ev_base_lo + 16u * g_fsa.gpi_ev_rp && drained < FSA_GPI_EV_LEN) {
+		while (rel != 16u * g_fsa.gpi_ev_rp && drained < FSA_GPI_EV_LEN) {
 			drained++;
 			const uint32_t off = FSA_GPI_EV_OFF + 16u * g_fsa.gpi_ev_rp;
 			fsa_dcache_flush(g_fsa.gpi_dma_va + off, 16u);
@@ -572,85 +701,154 @@ fsa_gpi_wait(uint32_t want_mask)
 			const uint32_t d0 = e[0], d2 = e[2], d3 = e[3];
 			g_fsa.gpi_ev_rp = (g_fsa.gpi_ev_rp + 1u) % FSA_GPI_EV_LEN;
 			const uint32_t code = d2 >> 24;
+			const uint32_t status = d3 & 0xffffu;
 			const uint32_t type = (d3 >> 16) & 0xffu;
 			const uint32_t ch = d3 >> 24;
 			if (type == 0x31u) {
-				/* QUP_NOTIF_EV_TYPE: d0 holds GENI M_IRQ_STATUS (NACK/bus error). */
-				if (d0 & 0x03800400u) {
+				/* QUP_NOTIF_EV_TYPE: d0 holds GENI M_IRQ_STATUS (GP1 NACK / GP3 ARB / GP4 BUS_ERR). */
+				if (d0 & FSA_QUP_I2C_ERR_MASK) {
 					qup_err = d0;
 					bad = true;
 				}
 			} else if (code == 16u || type == 0xffu || ch >= 2u) {
-				printf("BALDUR FSA4480: GPI bad ev type=%#x code=%u ch=%u d0=%#x d2=%#x d3=%#x\n",
-				       type, code, ch, d0, d2, d3);
+				printf("BALDUR FSA4480: GPI bad ev type=%#x code=%u ch=%u st=%#x d0=%#x d2=%#x\n",
+				       type, code, ch, status, d0, d2);
 				bad = true;
-			} else if (type == 0x22u && (code == 2u || code == 1u || code == 4u)) {
-				seen |= (1u << ch);
+			} else if (type == 0x22u || type == 0x30u) {
+				if (ch == 0u && want_ch0_code && code == want_ch0_code) {
+					got_ch0 = true;
+				} else if (ch == 1u && want_ch1_eot && code == 2u) {
+					got_ch1 = true;
+				}
 			}
 		}
-		fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB,
-		       ev_base_lo + 16u * ((g_fsa.gpi_ev_rp + FSA_GPI_EV_LEN - 1u) % FSA_GPI_EV_LEN));
-		fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0xc0u, 1u);
+		if (drained > 0u) {
+			const uint32_t recycle_idx = (g_fsa.gpi_ev_rp + FSA_GPI_EV_LEN - 1u) % FSA_GPI_EV_LEN;
+			fsa_wr(g_fsa.gpi, FSA_GPI_EV_DB, ev_base_lo + 16u * recycle_idx);
+			fsa_wr(g_fsa.gpi, FSA_GPI_GPII_OFF + 0xc0u, 1u);
+		}
 		if (bad) {
 			if (qup_err) {
-				printf("BALDUR FSA4480: GPI I2C bus error status=%#x\n", qup_err);
+				printf("BALDUR FSA4480: GPI I2C bus error m_irq=%#x\n", qup_err);
 			}
 			return EIO;
 		}
-		if ((seen & want_mask) == want_mask) {
+		if (got_ch0 && got_ch1) {
 			return 0;
 		}
-		delay(1);
+		if (mach_absolute_time() >= deadline) {
+			break;
+		}
+		delay(5);
 	}
-	printf("BALDUR FSA4480: GPI timeout want=%#x seen=%#x ch0=%#x ch1=%#x err=%#x\n",
-	       want_mask, seen, fsa_rd(g_fsa.gpi, FSA_GPI_CH0), fsa_rd(g_fsa.gpi, FSA_GPI_CH1),
+	printf("BALDUR FSA4480: GPI timeout ch0=%u/%u ch1=%u/%u ch0_st=%#x ch1_st=%#x err=%#x\n",
+	       got_ch0 ? 1u : 0u, want_ch0_code, got_ch1 ? 1u : 0u, want_ch1_eot ? 1u : 0u,
+	       fsa_rd(g_fsa.gpi, FSA_GPI_CH0), fsa_rd(g_fsa.gpi, FSA_GPI_CH1),
 	       fsa_rd(g_fsa.gpi, FSA_GPI_GPII_OFF + 0x200u));
 	return ETIMEDOUT;
+}
+
+static void
+fsa_gpi_release_bus_on_error(void)
+{
+	/* Best-effort UNLOCK TRE (0x31) so shared SE5 is never left locked on error. */
+	fsa_gpi_push_tre(0u, 0u, 0u, 0u, FSA_TRE_UNLOCK_IEOB);
+	fsa_gpi_ring_db(0u);
+	(void)fsa_gpi_wait(4u, false, 20u);
+}
+
+static void
+fsa_gpi_push_tx_payload(const uint8_t *w, unsigned nw, bool chain_unlock)
+{
+	if (nw <= 8u) {
+		uint8_t pad[8] = { 0 };
+		memcpy(pad, w, nw);
+		const uint32_t d0 = (uint32_t)pad[0] | ((uint32_t)pad[1] << 8) |
+		                    ((uint32_t)pad[2] << 16) | ((uint32_t)pad[3] << 24);
+		const uint32_t d1 = (uint32_t)pad[4] | ((uint32_t)pad[5] << 8) |
+		                    ((uint32_t)pad[6] << 16) | ((uint32_t)pad[7] << 24);
+		fsa_gpi_push_tre(0u, d0, d1, nw & 0xfu,
+		                 chain_unlock ? FSA_TRE_IMM_BEI_CHAIN : FSA_TRE_IMM_IEOT);
+	} else {
+		uint8_t *txb = (uint8_t *)(g_fsa.gpi_dma_va + FSA_GPI_TXB_OFF);
+		const uint64_t tx_pa = g_fsa.gpi_dma_pa + FSA_GPI_TXB_OFF;
+		memcpy(txb, w, nw);
+		fsa_dcache_clean(g_fsa.gpi_dma_va + FSA_GPI_TXB_OFF, nw);
+		fsa_gpi_push_tre(0u, (uint32_t)tx_pa, (uint32_t)(tx_pa >> 32), nw,
+		                 chain_unlock ? FSA_TRE_DMA_BEI_CHAIN : FSA_TRE_DMA_IEOT);
+	}
 }
 
 static int
 fsa_gpi_xfer(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr)
 {
 	if (g_fsa.gpi_dead || !nw || nw > FSA_GPI_BUF_MAX || nr > FSA_GPI_BUF_MAX) {
-		return EINVAL;
+		return g_fsa.gpi_dead ? EIO : EINVAL;
 	}
-	uint8_t *txb = (uint8_t *)(g_fsa.gpi_dma_va + FSA_GPI_TXB_OFF);
-	uint8_t *rxb = (uint8_t *)(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF);
-	const uint32_t lo = (uint32_t)g_fsa.gpi_dma_pa;
-	const uint32_t hi = (uint32_t)(g_fsa.gpi_dma_pa >> 32);
 
-	/* Phase 1: I2C_WRITE (stretch=1 if a repeated-start I2C_READ follows). */
-	memcpy(txb, w, nw);
-	fsa_dcache_clean(g_fsa.gpi_dma_va + FSA_GPI_TXB_OFF, nw);
-	fsa_gpi_push_tre(0u, FSA_GPI_I2C_C0_D0, 0u, (g_fsa.gpi_dfs_level << 16) | 2u, 0x00220001u);
-	fsa_gpi_push_tre(0u, 1u | ((uint32_t)addr << 8) | (nr ? (1u << 26) : 0u), 0u, 0u, 0x00200001u);
-	fsa_gpi_push_tre(0u, lo + FSA_GPI_TXB_OFF, hi, nw, 0x00100200u);
-	fsa_gpi_ring_db(0u);
-	int rc = fsa_gpi_wait(1u);
-	if (rc != 0) {
-		if (!fsa_gpi_init_rings()) g_fsa.gpi_dead = true;
+	/* Shared SE5 transaction wrapped in SM8850 GSI LOCK (0x30) .. UNLOCK (0x31). */
+	if (nr == 0u) {
+		/* Write-only: LOCK -> CONFIG0 -> GO(WRITE) -> IMM/DMA(TX, BEI|CHAIN) -> UNLOCK(IEOB) */
+		fsa_gpi_push_tre(0u, 0u, 0u, 0u, FSA_TRE_LOCK_CHAIN);
+		fsa_gpi_push_tre(0u, FSA_GPI_I2C_C0_D0, 0u, (g_fsa.gpi_dfs_level << 16) | 2u,
+		                 FSA_TRE_CONFIG0_CHAIN);
+		fsa_gpi_push_tre(0u, 1u | ((uint32_t)addr << 8), 0u, 0u, FSA_TRE_GO_CHAIN);
+		fsa_gpi_push_tx_payload(w, nw, true);
+		fsa_gpi_push_tre(0u, 0u, 0u, 0u, FSA_TRE_UNLOCK_IEOB);
+		fsa_gpi_ring_db(0u);
+		int rc = fsa_gpi_wait(4u, false, 100u);
+		if (rc != 0) {
+			fsa_gpi_release_bus_on_error();
+			if (!fsa_gpi_init_rings()) {
+				g_fsa.gpi_dead = true;
+				g_fsa.open = false;
+			}
+		}
 		return rc;
 	}
 
-	/* Phase 2: optional repeated-start I2C_READ (stretch=0 -> issues STOP). */
-	if (nr) {
-		fsa_dcache_flush(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF, nr);
-		fsa_gpi_push_tre(1u, lo + FSA_GPI_RXB_OFF, hi, nr, 0x00100200u);
-		fsa_gpi_push_tre(0u, 2u | ((uint32_t)addr << 8), 0u, nr, 0x00200800u);
-		fsa_gpi_ring_db(1u);
-		fsa_gpi_ring_db(0u);
-		rc = fsa_gpi_wait(2u);
-		if (rc != 0) {
-			if (!fsa_gpi_init_rings()) g_fsa.gpi_dead = true;
-			return rc;
+	/* Combined Write+Read (repeated start while bus stays LOCKED across both phases):
+	 * Phase 1: LOCK -> CONFIG0 -> GO(WRITE, stretch=1) -> IMM/DMA(TX, IEOT) */
+	fsa_gpi_push_tre(0u, 0u, 0u, 0u, FSA_TRE_LOCK_CHAIN);
+	fsa_gpi_push_tre(0u, FSA_GPI_I2C_C0_D0, 0u, (g_fsa.gpi_dfs_level << 16) | 2u,
+	                 FSA_TRE_CONFIG0_CHAIN);
+	fsa_gpi_push_tre(0u, 1u | ((uint32_t)addr << 8) | (1u << 26), 0u, 0u, FSA_TRE_GO_CHAIN);
+	fsa_gpi_push_tx_payload(w, nw, false);
+	fsa_gpi_ring_db(0u);
+	int rc = fsa_gpi_wait(2u, false, 100u);
+	if (rc != 0) {
+		fsa_gpi_release_bus_on_error();
+		if (!fsa_gpi_init_rings()) {
+			g_fsa.gpi_dead = true;
+			g_fsa.open = false;
 		}
-		fsa_dcache_flush(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF, nr);
-		memcpy(r, rxb, nr);
+		return rc;
 	}
+
+	/* Phase 2: CH1 DMA(RX, IEOT) + CH0 GO(READ, LINK|CHAIN) -> UNLOCK(IEOB) */
+	uint8_t *rxb = (uint8_t *)(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF);
+	const uint64_t rx_pa = g_fsa.gpi_dma_pa + FSA_GPI_RXB_OFF;
+	fsa_dcache_flush(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF, nr);
+	fsa_gpi_push_tre(1u, (uint32_t)rx_pa, (uint32_t)(rx_pa >> 32), nr, FSA_TRE_DMA_IEOT);
+	fsa_gpi_push_tre(0u, 2u | ((uint32_t)addr << 8), 0u, nr, FSA_TRE_GO_READ_LINK);
+	fsa_gpi_push_tre(0u, 0u, 0u, 0u, FSA_TRE_UNLOCK_IEOB);
+	fsa_gpi_ring_db(1u);
+	fsa_gpi_ring_db(0u);
+	rc = fsa_gpi_wait(4u, true, 100u);
+	if (rc != 0) {
+		fsa_gpi_release_bus_on_error();
+		if (!fsa_gpi_init_rings()) {
+			g_fsa.gpi_dead = true;
+			g_fsa.open = false;
+		}
+		return rc;
+	}
+	fsa_dcache_flush(g_fsa.gpi_dma_va + FSA_GPI_RXB_OFF, nr);
+	memcpy(r, rxb, nr);
 	return 0;
 }
 
-/* ---- Opt-in TLMM GPIO 52/53 open-drain fallback (baldur-fsa-bb=1) ---- */
+/* ---- Opt-in TLMM GPIO 52/53 open-drain diagnostic fallback (baldur-fsa-bb=1) ---- */
 
 static inline volatile uint32_t *bb_ctl(uint32_t p) { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_CTL_OFF); }
 static inline volatile uint32_t *bb_io(uint32_t p)  { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_IO_OFF); }
@@ -775,14 +973,13 @@ fsa_open_bus(void)
 	if (!g_fsa.vote && !(g_fsa.vote = FSA_MAP(FSA_GCC_VOTE_PA, 0x1000u))) {
 		return ENOMEM;
 	}
-	g_fsa.vote_before = fsa_rd(g_fsa.vote, FSA_GCC_VOTE_OFF);
 	if (!sm8850_gcc_update32((volatile uint32_t *)(g_fsa.vote + FSA_GCC_VOTE_OFF), 0u, FSA_VOTE_BITS)) {
 		printf("BALDUR FSA4480: GCC vote failed (%#x)\n", fsa_rd(g_fsa.vote, FSA_GCC_VOTE_OFF));
 		return EIO;
 	}
 	if (!fsa_branches_on()) {
 		printf("BALDUR FSA4480: GCC wrapper1/SE5 branches stayed off\n");
-		fsa_release_vote();
+		fsa_release_se5_vote();
 		return EIO;
 	}
 
@@ -790,7 +987,7 @@ fsa_open_bus(void)
 	uint32_t cfg = 0, dfsr = 0;
 	int level = fsa_se5_xo_level(&cfg, &dfsr);
 	if (!g_fsa.se && !(g_fsa.se = FSA_MAP(FSA_SE_PA, FSA_SE_LEN))) {
-		fsa_release_vote();
+		fsa_release_se5_vote();
 		return ENOMEM;
 	}
 	const vm_offset_t se = g_fsa.se;
@@ -814,7 +1011,7 @@ fsa_open_bus(void)
 				g_fsa.tlmm = FSA_MAP(FSA_TLMM_PA, FSA_TLMM_LEN);
 			}
 			if (g_fsa.tlmm) {
-				fsa_release_vote();
+				fsa_release_se5_vote();
 				g_fsa.xport = FSA_XPORT_BB;
 				g_fsa.open = true;
 				printf("BALDUR FSA4480: SE5 is GSI-only (if_dis=1); using opt-in baldur-fsa-bb=1 fallback\n");
@@ -825,12 +1022,15 @@ fsa_open_bus(void)
 			if (level < 0 && !(dfsr & 1u) && fsa_se5_rcg_to_xo()) {
 				level = 0;
 			}
-			if (fsa_gpi_setup(level)) {
+			if (level < 0) {
+				err = EIO;
+			} else if (fsa_gpi_setup(level)) {
 				g_fsa.xport = FSA_XPORT_GPI;
 				g_fsa.open = true;
 				return 0;
+			} else {
+				err = EIO;
 			}
-			err = EIO;
 		}
 	} else {
 		const uint32_t clk = fsa_rd(se, GENI_CLK_CFG);
@@ -862,7 +1062,7 @@ fsa_open_bus(void)
 	}
 	if (err) {
 		printf("BALDUR FSA4480: SE5 unavailable (rc=%d gcfg=%#x)\n", err, gcfg);
-		fsa_release_vote();
+		fsa_release_se5_vote();
 		return err;
 	}
 	g_fsa.xport = FSA_XPORT_FIFO;

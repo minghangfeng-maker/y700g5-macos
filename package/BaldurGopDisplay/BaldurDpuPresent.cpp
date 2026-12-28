@@ -389,10 +389,21 @@ extern "C" void baldur_dpu_note_prepare(void) {
 }
 
 extern "C" void baldur_dpu_power(bool on) {
-    __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
-        /* Worker exclusively owns all DPU registers/slots; wake without taking g.lock in PM context. */
-        thread_wakeup(&g.frame);
+    if (!on) {
+        sheng_dpu_vblank_arm(false);
+    }
+    if (g.lock && !ml_at_interrupt_context() && ml_get_interrupts_enabled() && preemption_enabled()) {
+        IOLockLock(g.lock);
+        __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+            IOLockWakeup(g.lock, &g.frame, true);
+        }
+        IOLockUnlock(g.lock);
+    } else {
+        __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+            thread_wakeup(&g.frame);
+        }
     }
 }
 

@@ -202,88 +202,17 @@ FP_LABEL_SER = b"UniXNU FairPlay serial-number"
 FP_LABEL_MLB = b"UniXNU FairPlay mlb-serial-number"
 
 
-def _chrp_checksum(hdr16: bytes) -> int:
-    s = hdr16[0]
-    for b in hdr16[2:16]:
-        s += b
-        if s >= 256:
-            s = (s + 1) & 0xFF
-    return s
-
-
-def _chrp_escape(raw: bytes) -> bytes:
-    out = bytearray()
-    for b in raw:
-        if b < 0x20 or b >= 0x7F or b == 0x25:
-            out.extend(f"%{b:02X}".encode("ascii"))
-        else:
-            out.append(b)
-    return bytes(out)
-
-
-def _patch_chrp_nvram(nv_bytes: bytes, entries: list[tuple[str, bytes]]) -> bytes:
-    """Populate CHRP NVRAM 'common' partition with key=value\\0 entries and recompute checksums."""
-    if len(nv_bytes) < 0x40 or nv_bytes[0] != 0x70:
-        raise SystemExit(f"ERROR: unexpected CHRP nvram-proxy-data header ({len(nv_bytes)} B)")
-    nv = bytearray(nv_bytes)
-    off = 0
-    common_off = None
-    common_size = 0
-    while off + 16 <= len(nv) and nv[off] != 0xFF:
-        length_blocks = struct.unpack_from("<H", nv, off + 2)[0]
-        part_name = bytes(nv[off + 4 : off + 16]).split(b"\x00", 1)[0]
-        if length_blocks == 0:
-            break
-        if part_name == b"common":
-            common_off = off
-            common_size = length_blocks * 16 - 16
-            break
-        off += length_blocks * 16
-    if common_off is None or common_size < 128:
-        raise SystemExit("ERROR: CHRP NVRAM 'common' partition not found")
-
-    existing_raw = bytes(nv[common_off + 16 : common_off + 16 + common_size])
-    existing_items: list[tuple[str, bytes]] = []
-    for rec in existing_raw.split(b"\x00"):
-        if not rec:
-            break
-        if b"=" in rec:
-            k_b, v_b = rec.split(b"=", 1)
-            existing_items.append((k_b.decode("ascii", errors="ignore"), v_b))
-
-    new_keys = {k for k, _ in entries}
-    merged: list[tuple[str, bytes]] = [(k, v) for k, v in existing_items if k not in new_keys]
-    for k, raw_val in entries:
-        merged.append((k, _chrp_escape(raw_val)))
-
-    body = bytearray()
-    for k, escaped_val in merged:
-        body.extend(k.encode("ascii"))
-        body.append(ord("="))
-        body.extend(escaped_val)
-        body.append(0)
-    if len(body) > common_size:
-        raise SystemExit(f"ERROR: CHRP NVRAM 'common' overflow ({len(body)} > {common_size})")
-    body.extend(b"\x00" * (common_size - len(body)))
-    nv[common_off + 16 : common_off + 16 + common_size] = body
-    nv[common_off + 1] = _chrp_checksum(bytes(nv[common_off : common_off + 16]))
-
-    # Update root 'nvram' partition Adler-32 (offset 0x10 over bytes 0x14..end) and CHRP header checksum.
-    adler = zlib.adler32(bytes(nv[0x14:]), 1) & 0xFFFFFFFF
-    struct.pack_into("<I", nv, 0x10, adler)
-    nv[1] = _chrp_checksum(bytes(nv[0:16]))
-    return bytes(nv)
-
-
 def ensure_adt_appleid_props(adt_path: Path, work_dir: Path, wifi_mac_str: str = "fa:d4:2b:db:d1:91") -> Path:
     """Inject deterministic Apple ID / App Store platform properties into baldur.adt.
 
     Sets:
       - /serial-number (32B) & /mlb-serial-number (32B) derived from /chosen/unique-chip-id
-      - /chosen/mac-address-wifi0 (6B), /chosen/syscfg-v2-data (24x0xff), and CHRP NVRAM MLB/ROM
+      - /chosen/mac-address-wifi0 (6B) & /chosen/syscfg-v2-data (24x0xff)
       - /defaults/no-effaceable-storage = 1, /defaults/vmm-present = 0
-    Keeps /chosen/unique-device-id and /product/product-id out of the global ADT (handled
-    exclusively for FairPlayIOKit by BaldurFairPlayIdentity.cpp).
+    Leaves CHRP nvram-proxy-data untouched (4D1EDE05-...:MLB & :ROM are published natively
+    via IODTNVRAM in BaldurFairPlayIdentity.cpp so XNU does not double-prefix Apple's common
+    GUID onto custom GUID keys) and keeps /chosen/unique-device-id and /product/product-id
+    strictly scoped to FairPlayIOKit.
     """
     mac_parts = wifi_mac_str.split(":")
     if len(mac_parts) != 6:
@@ -364,16 +293,6 @@ def ensure_adt_appleid_props(adt_path: Path, work_dir: Path, wifi_mac_str: str =
     set_prop(chosen, "mac-address-wifi0", wifi_mac)
     if get_prop(chosen, "syscfg-v2-data") is None:
         set_prop(chosen, "syscfg-v2-data", b"\xff" * 24)
-    nv_raw = get_prop(chosen, "nvram-proxy-data")
-    if nv_raw is not None:
-        nv_patched = _patch_chrp_nvram(
-            nv_raw,
-            [
-                ("4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB", fp_mlb_str.encode("ascii")),
-                ("4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM", wifi_mac),
-            ],
-        )
-        set_prop(chosen, "nvram-proxy-data", nv_patched)
     set_prop(defaults, "no-effaceable-storage", struct.pack("<I", 1))
     set_prop(defaults, "vmm-present", struct.pack("<I", 0))
 
@@ -385,7 +304,7 @@ def ensure_adt_appleid_props(adt_path: Path, work_dir: Path, wifi_mac_str: str =
     out_adt.write_bytes(rebuilt)
     print(
         f"[*] Injected Apple ID ADT props ({len(data)} -> {len(rebuilt)} B): "
-        f"chip={chip8.hex()} mac={wifi_mac_str} no-effaceable=1 vmm-present=0 nvram=MLB+ROM"
+        "root=serial+mlb chosen=mac+syscfg defaults=no-effaceable+vmm0"
     )
     return out_adt
 
