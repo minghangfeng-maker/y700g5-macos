@@ -74,6 +74,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(opts)
+        NSLog("BaldurKeyboard: launched (axTrusted=%d)", trusted ? 1 : 0)
         setupKeyboardPanel()
         setupTriggerPill()
         setupStatusBar()
@@ -216,9 +219,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct BaldurKeyboardEntry {
+    static var keepAliveDelegate: AppDelegate?
     static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
+        keepAliveDelegate = delegate
         app.delegate = delegate
         app.run()
     }
