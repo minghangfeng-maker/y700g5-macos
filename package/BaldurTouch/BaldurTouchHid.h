@@ -375,4 +375,375 @@ inline void gestureTick(GestureMachine &g, uint64_t nowMs, GestureOut &out)
     }
 }
 
+// -----------------------------------------------------------------------------
+// Standard HID 1.11 Multi-Touch Touch Screen Digitizer (0x0D / 0x04)
+// Matches macOS 27.3 direct-touch stack (IOHIDEventDriver + WindowServer/BackBoard)
+// when paired with Built-In, DisplayIntegrated, DigitizerCollectionDispatch, and
+// displayUUID == internal IOMFBUUID.
+//
+// Report (ID 1, 49 bytes): eight 6-byte Finger logical collection slots:
+//   byte 0: bit 0 Tip Switch, bit 1 In Range, bit 2 Touch Valid, bit 3 Untouch
+//   byte 1: Contact Identifier (0 = empty, 1..8 = slot + 1)
+//   bytes 2..3: X (LE16, 0..32767)
+//   bytes 4..5: Y (LE16, 0..32767)
+// -----------------------------------------------------------------------------
+constexpr uint32_t kScreenVendorId = 0x1af4u;    // Non-Apple VID -> claimed by IOHIDEventDriver
+constexpr uint32_t kScreenProductId = 0x5453u;   // 'TS' (distinct from legacy 0x5054 pointer)
+constexpr uint32_t kScreenLocationId = 0x42445300u;
+constexpr unsigned kScreenSlots = 8u;
+constexpr unsigned kScreenSlotBytes = 6u;
+constexpr unsigned kScreenReportBytes = 1u + kScreenSlots * kScreenSlotBytes;  // 49
+constexpr uint8_t kScreenReportId = 1u;
+constexpr int32_t kScreenMax = 32767;
+// TB323FU 8.8-inch panel physical dimensions in 0.1 mm (portrait 119 x 190 mm).
+constexpr int32_t kPanelPhysPortraitW = 1190;
+constexpr int32_t kPanelPhysPortraitH = 1900;
+
+constexpr uint8_t kPageGenericDesktop = 0x01u;
+constexpr uint8_t kPageDigitizer = 0x0du;
+constexpr uint8_t kUsageX = 0x30u;
+constexpr uint8_t kUsageY = 0x31u;
+constexpr uint8_t kUsageTouchScreen = 0x04u;
+constexpr uint8_t kUsageFinger = 0x22u;
+constexpr uint8_t kUsageInRange = 0x32u;
+constexpr uint8_t kUsageUntouch = 0x34u;
+constexpr uint8_t kUsageTipSwitch = 0x42u;
+constexpr uint8_t kUsageTouchValid = 0x47u;
+constexpr uint8_t kUsageContactId = 0x51u;
+
+constexpr uint8_t kSlotTip = 0x01u;
+constexpr uint8_t kSlotInRange = 0x02u;
+constexpr uint8_t kSlotValid = 0x04u;
+constexpr uint8_t kSlotUntouch = 0x08u;
+
+struct ScreenDescriptor {
+    uint8_t bytes[768];
+    unsigned length;
+};
+
+constexpr ScreenDescriptor makeScreenDescriptor(int32_t physW, int32_t physH)
+{
+    ScreenDescriptor d = {};
+    unsigned n = 0;
+    auto item = [&](uint8_t tag, int32_t value, unsigned size) {
+        d.bytes[n++] = uint8_t(tag | size);
+        for (unsigned i = 0; i < size; ++i) {
+            d.bytes[n++] = uint8_t(uint32_t(value) >> (8u * i));
+        }
+    };
+    item(0x04u, kPageDigitizer, 1u);
+    item(0x08u, kUsageTouchScreen, 1u);   // Usage Page (Digitizer), Usage (Touch Screen)
+    item(0xa0u, 0x01, 1u);                // Collection (Application)
+    item(0x84u, kScreenReportId, 1u);     //   Report ID (1)
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        item(0x04u, kPageDigitizer, 1u);
+        item(0x08u, kUsageFinger, 1u);    //   Usage Page (Digitizer), Usage (Finger)
+        item(0xa0u, 0x02, 1u);            //   Collection (Logical)
+        item(0x64u, 0, 1u);
+        item(0x54u, 0, 1u);               //     Unit (none), Unit Exponent (0)
+        item(0x34u, 0, 1u);
+        item(0x44u, 0, 1u);               //     Physical 0..0 (= logical)
+        item(0x08u, kUsageTipSwitch, 1u);
+        item(0x08u, kUsageInRange, 1u);
+        item(0x08u, kUsageTouchValid, 1u);
+        item(0x08u, kUsageUntouch, 1u);
+        item(0x14u, 0, 1u);
+        item(0x24u, 1, 1u);               //     Logical 0..1
+        item(0x74u, 1, 1u);
+        item(0x94u, 4, 1u);
+        item(0x80u, 0x02, 1u);            //     1 bit x 4, Input (Data, Variable, Absolute)
+        item(0x94u, 4, 1u);
+        item(0x80u, 0x03, 1u);            //     1 bit x 4, Input (Constant, Variable)
+        item(0x08u, kUsageContactId, 1u); //     Usage (Contact Identifier)
+        item(0x24u, 255, 2u);             //     Logical 0..255
+        item(0x74u, 8, 1u);
+        item(0x94u, 1, 1u);
+        item(0x80u, 0x02, 1u);            //     8 bits, Input (Data, Variable, Absolute)
+        item(0x04u, kPageGenericDesktop, 1u);
+        item(0x24u, kScreenMax, 2u);      //     Logical 0..32767
+        item(0x64u, 0x11, 1u);
+        item(0x54u, 0x0e, 1u);            //     Unit (SI linear cm), Exponent (-2) = 0.1 mm
+        item(0x74u, 16, 1u);
+        item(0x94u, 1, 1u);               //     16 bits x 1
+        item(0x44u, physW, 2u);
+        item(0x08u, kUsageX, 1u);         //     Physical 0..physW, Usage (X)
+        item(0x80u, 0x02, 1u);
+        item(0x44u, physH, 2u);
+        item(0x08u, kUsageY, 1u);         //     Physical 0..physH, Usage (Y)
+        item(0x80u, 0x02, 1u);
+        d.bytes[n++] = 0xc0u;             //   End Collection
+    }
+    d.bytes[n++] = 0xc0u;                 // End Collection
+    d.length = n;
+    return d;
+}
+
+constexpr ScreenDescriptor kScreenDescriptorPortrait =
+    makeScreenDescriptor(kPanelPhysPortraitW, kPanelPhysPortraitH);
+constexpr ScreenDescriptor kScreenDescriptorLandscape =
+    makeScreenDescriptor(kPanelPhysPortraitH, kPanelPhysPortraitW);
+static_assert(kScreenDescriptorPortrait.length < sizeof(kScreenDescriptorPortrait.bytes),
+              "portrait digitizer descriptor fits");
+static_assert(kScreenDescriptorLandscape.length < sizeof(kScreenDescriptorLandscape.bytes),
+              "landscape digitizer descriptor fits");
+
+struct ScreenSlot {
+    uint8_t flags;
+    uint8_t contact;
+    uint16_t x;
+    uint16_t y;
+};
+
+inline uint16_t screenScale(int32_t v, int32_t size)
+{
+    if (size < 2) {
+        return 0u;
+    }
+    if (v < 0) {
+        v = 0;
+    }
+    if (v > size - 1) {
+        v = size - 1;
+    }
+    return uint16_t((int64_t(v) * kScreenMax) / (size - 1));
+}
+
+inline bool screenUuidValid(const char *u)
+{
+    if (!u) {
+        return false;
+    }
+    for (unsigned i = 0; i < 36u; ++i) {
+        const char c = u[i];
+        if (i == 8u || i == 13u || i == 18u || i == 23u) {
+            if (c != '-') {
+                return false;
+            }
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return u[36] == '\0';
+}
+
+inline unsigned encodeScreenReport(const ScreenSlot slots[kScreenSlots], uint8_t out[kScreenReportBytes])
+{
+    out[0] = kScreenReportId;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        uint8_t *p = out + 1u + s * kScreenSlotBytes;
+        p[0] = uint8_t(slots[s].flags & 0x0fu);
+        p[1] = slots[s].contact;
+        p[2] = uint8_t(slots[s].x);
+        p[3] = uint8_t(slots[s].x >> 8);
+        p[4] = uint8_t(slots[s].y);
+        p[5] = uint8_t(slots[s].y >> 8);
+    }
+    return kScreenReportBytes;
+}
+
+struct NativeContact {
+    uint8_t id;
+    bool palm;
+    int32_t x;
+    int32_t y;
+};
+
+enum class NativeSlotState : uint8_t { Free, Touching, Lifting };
+
+struct NativeSlotRec {
+    NativeSlotState state = NativeSlotState::Free;
+    uint8_t track = 0u;
+    uint16_t x = 0u;
+    uint16_t y = 0u;
+};
+
+struct NativeRouter {
+    NativeSlotRec slot[kScreenSlots];
+    bool blocked = false;
+    uint32_t reports = 0u;
+    uint32_t downs = 0u;
+    uint32_t ups = 0u;
+    uint32_t cancels = 0u;
+    uint32_t palms = 0u;
+    uint32_t maxFingers = 0u;
+};
+
+constexpr unsigned kNativeMaxReports = 2u;
+
+struct NativeOut {
+    unsigned count = 0u;
+    bool stateChanged = false;   // true on down/up/cancel/palm (bypass move throttle)
+    bool moved = false;          // true if any active slot coordinate changed
+    uint8_t report[kNativeMaxReports][kScreenReportBytes];
+};
+
+inline void nativeReset(NativeRouter &r)
+{
+    r = NativeRouter{};
+}
+
+inline bool nativeHasActive(const NativeRouter &r)
+{
+    if (r.blocked) {
+        return true;
+    }
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        if (r.slot[s].state == NativeSlotState::Touching) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void nativeEmit(NativeRouter &r, NativeOut &o, const ScreenSlot slots[kScreenSlots])
+{
+    if (o.count >= kNativeMaxReports) {
+        return;
+    }
+    encodeScreenReport(slots, o.report[o.count++]);
+    ++r.reports;
+}
+
+inline void nativeCancelAll(NativeRouter &r, NativeOut &o)
+{
+    ScreenSlot a[kScreenSlots] = {};
+    ScreenSlot b[kScreenSlots] = {};
+    bool any = false;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        NativeSlotRec &k = r.slot[s];
+        if (k.state != NativeSlotState::Touching) {
+            continue;
+        }
+        any = true;
+        a[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch),
+                          uint8_t(s + 1u), k.x, k.y};
+        b[s] = ScreenSlot{kSlotValid, uint8_t(s + 1u), k.x, k.y};
+    }
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        r.slot[s] = NativeSlotRec{};
+    }
+    if (!any) {
+        return;
+    }
+    ++r.cancels;
+    o.stateChanged = true;
+    nativeEmit(r, o, a);
+    nativeEmit(r, o, b);
+}
+
+inline void nativeCancel(NativeRouter &r, NativeOut &o)
+{
+    o = NativeOut{};
+    nativeCancelAll(r, o);
+    r.blocked = false;
+}
+
+inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n,
+                         int32_t logicalW, int32_t logicalH, NativeOut &o)
+{
+    o = NativeOut{};
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        if (r.slot[s].state == NativeSlotState::Lifting) {
+            r.slot[s] = NativeSlotRec{};
+        }
+    }
+    if (r.blocked) {
+        if (n == 0u) {
+            r.blocked = false;
+        }
+        return;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        if (!c[i].palm) {
+            continue;
+        }
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            if (r.slot[s].state == NativeSlotState::Touching && r.slot[s].track == c[i].id) {
+                ++r.palms;
+                nativeCancelAll(r, o);
+                r.blocked = (n > 0u);
+                return;
+            }
+        }
+    }
+
+    ScreenSlot out[kScreenSlots] = {};
+    bool send = false;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        NativeSlotRec &k = r.slot[s];
+        if (k.state != NativeSlotState::Touching) {
+            continue;
+        }
+        const NativeContact *found = nullptr;
+        for (unsigned i = 0; i < n && !found; ++i) {
+            if (!c[i].palm && c[i].id == k.track) {
+                found = &c[i];
+            }
+        }
+        send = true;
+        if (found) {
+            const uint16_t nx = screenScale(found->x, logicalW);
+            const uint16_t ny = screenScale(found->y, logicalH);
+            if (nx != k.x || ny != k.y) {
+                o.moved = true;
+                k.x = nx;
+                k.y = ny;
+            }
+            out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid),
+                                uint8_t(s + 1u), k.x, k.y};
+        } else {
+            out[s] = ScreenSlot{kSlotValid, uint8_t(s + 1u), k.x, k.y};
+            k.state = NativeSlotState::Lifting;
+            ++r.ups;
+            o.stateChanged = true;
+        }
+    }
+
+    for (unsigned i = 0; i < n; ++i) {
+        if (c[i].palm) {
+            continue;
+        }
+        bool known = false;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            if (r.slot[s].state != NativeSlotState::Free && r.slot[s].track == c[i].id) {
+                known = true;
+                break;
+            }
+        }
+        if (known) {
+            continue;
+        }
+        unsigned s = 0;
+        while (s < kScreenSlots && r.slot[s].state != NativeSlotState::Free) {
+            ++s;
+        }
+        if (s == kScreenSlots) {
+            continue;
+        }
+        NativeSlotRec &k = r.slot[s];
+        k.state = NativeSlotState::Touching;
+        k.track = c[i].id;
+        k.x = screenScale(c[i].x, logicalW);
+        k.y = screenScale(c[i].y, logicalH);
+        out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid),
+                            uint8_t(s + 1u), k.x, k.y};
+        send = true;
+        ++r.downs;
+        o.stateChanged = true;
+    }
+
+    unsigned touching = 0u;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        if (r.slot[s].state == NativeSlotState::Touching) {
+            ++touching;
+        }
+    }
+    if (touching > r.maxFingers) {
+        r.maxFingers = touching;
+    }
+    if (send) {
+        nativeEmit(r, o, out);
+    }
+}
+
 }  // namespace baldurtouch

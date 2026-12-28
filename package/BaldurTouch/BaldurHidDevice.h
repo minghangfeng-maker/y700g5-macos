@@ -18,6 +18,8 @@ struct BaldurHidConfig {
     const uint8_t *reportDescriptor;
     uint32_t reportDescriptorLen;
     bool digitizer;
+    bool builtIn;
+    const char *displayUuid;
 };
 
 extern "C" bool baldur_hid_ensure_ready(void);

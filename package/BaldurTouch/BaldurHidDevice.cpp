@@ -294,7 +294,8 @@ extern "C" bool baldur_hid_register_event_driver_match(uint32_t vendorId, uint32
               setU32(d, "IOProbeScore", 3000u);
     if (ok && digitizer) {
         ok = d->setObject("DigitizerCollectionDispatch", kOSBooleanTrue) &&
-             d->setObject("DisplayIntegrated", kOSBooleanTrue);
+             d->setObject("DisplayIntegrated", kOSBooleanTrue) &&
+             d->setObject("Built-In", kOSBooleanTrue);
     }
     if (ok) {
         arr->setObject(d);
@@ -305,6 +306,47 @@ extern "C" bool baldur_hid_register_event_driver_match(uint32_t vendorId, uint32
     printf("BALDUR HidDevice: IOCatalogue IOHIDEventDriver match vid=%u pid=%u dig=%u -> %s\n",
            vendorId, productId, digitizer ? 1u : 0u, ok ? "OK" : "FAILED");
     return ok;
+}
+
+static bool hidEventDriverPublished(void *target, void *, IOService *service, IONotifier *)
+{
+    IOService *owner = static_cast<IOService *>(target);
+    if (!owner || !service) {
+        return true;
+    }
+    bool match = false;
+    for (IOService *p = service->getProvider(); p; p = p->getProvider()) {
+        if (p == owner) {
+            match = true;
+            break;
+        }
+    }
+    if (!match) {
+        return true;
+    }
+    const char *uuidStr = "none";
+    if (OSString *uuid = OSDynamicCast(OSString, owner->getProperty("displayUUID"))) {
+        service->setProperty("displayUUID", uuid);
+        service->setProperty("kUSBContainerID", uuid);
+        uuidStr = uuid->getCStringNoCopy();
+    }
+    if (owner->getProperty("Built-In") == kOSBooleanTrue) {
+        service->setProperty("Built-In", kOSBooleanTrue);
+    }
+    if (owner->getProperty("DisplayIntegrated") == kOSBooleanTrue) {
+        service->setProperty("DisplayIntegrated", kOSBooleanTrue);
+    }
+    const OSObject *dispInt = service->getProperty("DisplayIntegrated");
+    const OSObject *builtIn = service->getProperty("Built-In");
+    const OSDictionary *dig = OSDynamicCast(OSDictionary, service->getProperty("Digitizer"));
+    const OSObject *cd = dig ? dig->getObject("collectionDispatch") : nullptr;
+    printf("BALDUR HidDevice: event service %s displayUUID=%s DisplayIntegrated=%d Built-In=%d collectionDispatch=%d\n",
+           service->getMetaClass()->getClassName(),
+           uuidStr ? uuidStr : "none",
+           dispInt == kOSBooleanTrue ? 1 : 0,
+           builtIn == kOSBooleanTrue ? 1 : 0,
+           cd == kOSBooleanTrue ? 1 : 0);
+    return true;
 }
 
 extern "C" IOService *baldur_hid_create_device(IOService *provider, const BaldurHidConfig *cfg)
@@ -335,12 +377,36 @@ extern "C" IOService *baldur_hid_create_device(IOService *provider, const Baldur
     memcpy(mem, &signedVptr, sizeof(signedVptr));
 
     IOService *svc = reinterpret_cast<IOService *>(mem);
-    if (!svc->init() || !svc->attach(provider) || !svc->start(provider)) {
-        printf("BALDUR HidDevice: init/attach/start failed for %s\n",
+    if (!svc->init()) {
+        printf("BALDUR HidDevice: init failed for %s\n", cfg->product ? cfg->product : "HID");
+        svc->release();
+        return nullptr;
+    }
+    if (cfg->builtIn || cfg->digitizer) {
+        svc->setProperty("Built-In", kOSBooleanTrue);
+    }
+    if (cfg->digitizer) {
+        svc->setProperty("DisplayIntegrated", kOSBooleanTrue);
+        svc->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+    }
+    if (cfg->displayUuid && cfg->displayUuid[0]) {
+        svc->setProperty("displayUUID", cfg->displayUuid);
+        svc->setProperty("kUSBContainerID", cfg->displayUuid);
+    }
+    if (!svc->attach(provider) || !svc->start(provider)) {
+        printf("BALDUR HidDevice: attach/start failed for %s\n",
                cfg->product ? cfg->product : "HID");
         svc->detach(provider);
         svc->release();
         return nullptr;
+    }
+    if (cfg->digitizer) {
+        OSDictionary *match = IOService::serviceMatching("IOHIDEventService");
+        if (match) {
+            (void)IOService::addMatchingNotification(
+                gIOFirstPublishNotification, match, hidEventDriverPublished, svc, nullptr);
+            match->release();
+        }
     }
     svc->registerService();
     return svc; /* retained */

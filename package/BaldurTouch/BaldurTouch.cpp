@@ -16,6 +16,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -443,8 +447,15 @@ int gpiWaitDone(uint32_t wantMask)
     const uint32_t evBaseLo = uint32_t(gGpiDmaPa) + kGpiEvOff;
     for (unsigned us = 0; us < 150000u; ++us) {
         const uint32_t hw = rd32(gGpi.va + kGpiEv + 0x10u);
+        if (hw < evBaseLo || hw >= evBaseLo + 16u * kGpiEvRingLen || ((hw - evBaseLo) & 15u) != 0u) {
+            gTouchErr = hw;
+            IOLog("BALDUR Touch: GPI bad ev rp hw=%#x base=%#x\n", hw, evBaseLo);
+            return -5;
+        }
         bool bad = false;
-        while (hw != evBaseLo + 16u * gGpiEvRp) {
+        unsigned drained = 0u;
+        while (hw != evBaseLo + 16u * gGpiEvRp && drained < kGpiEvRingLen) {
+            ++drained;
             const uint32_t off = kGpiEvOff + 16u * gGpiEvRp;
             gpiCacheFlush(gGpiDmaVa + off, 16u);
             volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(gGpiDmaVa + off);
@@ -1319,18 +1330,26 @@ uint32_t detectIrqActiveLevel(uint32_t polArg)
 
 extern "C" void baldur_input_boost(uint32_t ms) __attribute__((weak_import));
 
+void noteTouchBoost(void)
+{
+    if (!baldur_input_boost) {
+        return;
+    }
+    static uint64_t lastBoostNs = 0;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (nowNs - lastBoostNs >= 80000000ULL) {
+        lastBoostNs = nowNs;
+        baldur_input_boost(200u);
+    }
+}
+
 void emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
                         uint8_t *reportBytes, const baldurtouch::GestureOut &out,
                         uint64_t &totalReports)
 {
-    if (out.count > 0 && baldur_input_boost) {
-        static uint64_t lastBoostNs = 0;
-        uint64_t nowNs = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        if (nowNs - lastBoostNs >= 80000000ULL) {
-            lastBoostNs = nowNs;
-            baldur_input_boost(200u);
-        }
+    if (out.count > 0) {
+        noteTouchBoost();
     }
     for (unsigned r = 0; r < out.count; ++r) {
         uint8_t buf[baldurtouch::kPointerBytes] = {};
@@ -1339,6 +1358,59 @@ void emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
         (void)baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
         ++totalReports;
     }
+}
+
+void emitNativeReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+                       uint8_t *reportBytes, const baldurtouch::NativeOut &out,
+                       uint64_t &totalReports)
+{
+    if (out.count > 0) {
+        noteTouchBoost();
+    }
+    for (unsigned r = 0; r < out.count; ++r) {
+        memcpy(reportBytes, out.report[r], baldurtouch::kScreenReportBytes);
+        (void)baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        ++totalReports;
+    }
+}
+
+bool findInternalDisplayUuid(char *out, size_t outSize)
+{
+    if (!out || outSize < 37u) {
+        return false;
+    }
+    out[0] = '\0';
+    static const char *const kClasses[] = {"IOMobileFramebuffer", "IOMobileFramebufferLegacy"};
+    for (unsigned ci = 0; ci < 2u; ++ci) {
+        OSDictionary *match = IOService::serviceMatching(kClasses[ci]);
+        if (!match) {
+            continue;
+        }
+        bool found = false;
+        if (OSIterator *it = IOService::getMatchingServices(match)) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *svc = OSDynamicCast(IOService, o);
+                if (!svc) {
+                    continue;
+                }
+                if (svc->getProperty("external") == kOSBooleanTrue) {
+                    continue;
+                }
+                const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
+                if (u && baldurtouch::screenUuidValid(u->getCStringNoCopy())) {
+                    strlcpy(out, u->getCStringNoCopy(), outSize);
+                    found = true;
+                    break;
+                }
+            }
+            it->release();
+        }
+        match->release();
+        if (found) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void touchWorker(void *, wait_result_t)
@@ -1402,13 +1474,13 @@ void touchWorker(void *, wait_result_t)
         IOLog("BALDUR Touch: novatek_ts_fw.bin unavailable in BaldurAddonFw\n");
     }
 
-    if (ownedFw) {
-        cachedFw = nullptr;
-        IOFreeData(ownedFw, fwLen);
-        ownedFw = nullptr;
-    }
-
+    // Keep ownedFw resident for NT36536 ESD recovery frames if cachedFw points to it.
     if (!fwReady) {
+        if (ownedFw) {
+            cachedFw = nullptr;
+            IOFreeData(ownedFw, fwLen);
+            ownedFw = nullptr;
+        }
         if (strcmp(gTouchStep, "fw-upload") == 0) {
             gTouchStep = "fw-fail";
         }
@@ -1460,48 +1532,91 @@ void touchWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
-    (void)baldur_hid_register_event_driver_match(baldurtouch::kVendorId, baldurtouch::kProductId, false);
+    // baldur-touch=2 (default): pure-native 8-slot HID Digitizer (0x0D/0x04)
+    // baldur-touch=1: legacy absolute pointer + software gesture fallback (0x01/0x02)
+    const bool nativeDigitizer = (gTouchMode >= 2u);
+    char displayUuid[40] = {};
+    if (nativeDigitizer) {
+        for (unsigned tries = 0; tries < 60u; ++tries) {
+            if (findInternalDisplayUuid(displayUuid, sizeof(displayUuid))) {
+                IOLog("BALDUR Touch: bound internal displayUUID=%s (try=%u)\n",
+                      displayUuid, tries);
+                break;
+            }
+            IOSleep(250);
+        }
+        if (!displayUuid[0]) {
+            IOLog("BALDUR Touch: internal IOMFBUUID unavailable after 15s; publishing digitizer without displayUUID\n");
+        }
+    }
 
-    static constexpr baldurtouch::TouchDescriptor kDesc = baldurtouch::kTouchDescriptor;
+    const bool landscape = (rotateDeg == 90u || rotateDeg == 270u);
+    static constexpr baldurtouch::TouchDescriptor kLegacyDesc = baldurtouch::kTouchDescriptor;
+    static constexpr baldurtouch::ScreenDescriptor kDigPortrait = baldurtouch::kScreenDescriptorPortrait;
+    static constexpr baldurtouch::ScreenDescriptor kDigLandscape = baldurtouch::kScreenDescriptorLandscape;
+
     BaldurHidConfig cfg = {};
     cfg.transport = "SPI";
     cfg.manufacturer = "Novatek";
     cfg.product = "BALDUR Touchscreen";
-    cfg.vendorId = baldurtouch::kVendorId;
-    cfg.productId = baldurtouch::kProductId;
-    cfg.locationId = baldurtouch::kLocationId;
-    cfg.primaryUsagePage = 0x01u;  // Generic Desktop
-    cfg.primaryUsage = 0x02u;      // Mouse / Pointer
-    cfg.reportDescriptor = kDesc.bytes;
-    cfg.reportDescriptorLen = kDesc.length;
-    cfg.digitizer = false;
+    if (nativeDigitizer) {
+        cfg.vendorId = baldurtouch::kScreenVendorId;
+        cfg.productId = baldurtouch::kScreenProductId;
+        cfg.locationId = baldurtouch::kScreenLocationId;
+        cfg.primaryUsagePage = baldurtouch::kPageDigitizer;
+        cfg.primaryUsage = baldurtouch::kUsageTouchScreen;
+        cfg.reportDescriptor = landscape ? kDigLandscape.bytes : kDigPortrait.bytes;
+        cfg.reportDescriptorLen = landscape ? kDigLandscape.length : kDigPortrait.length;
+        cfg.digitizer = true;
+        cfg.builtIn = true;
+        cfg.displayUuid = displayUuid[0] ? displayUuid : nullptr;
+    } else {
+        cfg.vendorId = baldurtouch::kVendorId;
+        cfg.productId = baldurtouch::kProductId;
+        cfg.locationId = baldurtouch::kLocationId;
+        cfg.primaryUsagePage = 0x01u;
+        cfg.primaryUsage = 0x02u;
+        cfg.reportDescriptor = kLegacyDesc.bytes;
+        cfg.reportDescriptorLen = kLegacyDesc.length;
+        cfg.digitizer = false;
+        cfg.builtIn = true;
+        cfg.displayUuid = nullptr;
+    }
 
     IOService *hidDev = baldur_hid_create_device(platform, &cfg);
     if (!hidDev) {
         gTouchStep = "hid-pub-fail";
-        IOLog("BALDUR Touch: failed to publish IOHIDDevice\n");
+        IOLog("BALDUR Touch: failed to publish IOHIDDevice (native=%u)\n",
+              nativeDigitizer ? 1u : 0u);
         thread_terminate(current_thread());
         return;
     }
 
+    const uint32_t reportLen = nativeDigitizer ? baldurtouch::kScreenReportBytes
+                                               : baldurtouch::kPointerBytes;
     IOBufferMemoryDescriptor *reportDesc = IOBufferMemoryDescriptor::withCapacity(
-        baldurtouch::kPointerBytes, kIODirectionOut, false);
+        reportLen, kIODirectionOut, false);
     if (!reportDesc) {
-        IOLog("BALDUR Touch: failed to allocate HID report buffer\n");
+        IOLog("BALDUR Touch: failed to allocate HID report buffer (%u B)\n", reportLen);
         thread_terminate(current_thread());
         return;
     }
-    reportDesc->setLength(baldurtouch::kPointerBytes);
+    reportDesc->setLength(reportLen);
     uint8_t *reportBytes = static_cast<uint8_t *>(reportDesc->getBytesNoCopy());
 
-    const baldurtouch::LogicalPoint dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+    baldurtouch::LogicalPoint dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
     baldurtouch::GestureMachine gesture;
     baldurtouch::GestureConfig gcfg;
-    gcfg.gestures = (gTouchMode >= 2u);
+    gcfg.gestures = true;
     gcfg.slopPx = 28;
     gcfg.scrollPx = 14;
     gcfg.longPressMs = 550u;
     baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+
+    baldurtouch::NativeRouter nativeRouter;
+    baldurtouch::nativeReset(nativeRouter);
+    constexpr uint64_t kNativeMoveMinMs = 8u;  // 120 Hz pacing (8.33 ms/frame)
+    uint64_t lastNativeMoveMs = 0u;
 
     bool hadContacts = false;
     uint64_t lastPacketMs = 0;
@@ -1510,17 +1625,29 @@ void touchWorker(void *, wait_result_t)
 
     gTouchStep = "active";
     gTouchErr = irqActiveLevel;
-    IOLog("BALDUR Touch: active (mode=%u rot=%u logical=%dx%d irqActive=%u pollAlways=%u)\n",
-          gTouchMode, rotateDeg, dims.width, dims.height, irqActiveLevel, pollAlways ? 1u : 0u);
+    IOLog("BALDUR Touch: active (mode=%u native=%u rot=%u logical=%dx%d uuid=%s irqActive=%u pollAlways=%u)\n",
+          gTouchMode, nativeDigitizer ? 1u : 0u, rotateDeg, dims.width, dims.height,
+          displayUuid[0] ? displayUuid : "none", irqActiveLevel, pollAlways ? 1u : 0u);
 
     for (;;) {
         const uint32_t wantRot = __atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
         if (wantRot != rotateDeg) {
+            const uint64_t rotNow = nowMs();
+            if (nativeDigitizer) {
+                baldurtouch::NativeOut cout;
+                baldurtouch::nativeCancel(nativeRouter, cout);
+                emitNativeReports(hidDev, reportDesc, reportBytes, cout, totalReports);
+            } else if (hadContacts) {
+                baldurtouch::GestureOut gout;
+                baldurtouch::gestureUpdate(gesture, nullptr, 0u, rotNow, gout);
+                emitGestureReports(hidDev, reportDesc, reportBytes, gout, totalReports);
+            }
             rotateDeg = wantRot;
-            const baldurtouch::LogicalPoint ndims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
-            baldurtouch::gestureReset(gesture, gcfg, ndims.width, ndims.height);
+            dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
+            baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
             hadContacts = false;
-            IOLog("BALDUR Touch: applied rot=%u logical=%dx%d\n", rotateDeg, ndims.width, ndims.height);
+            gTouchReports = totalReports;
+            IOLog("BALDUR Touch: applied rot=%u logical=%dx%d\n", rotateDeg, dims.width, dims.height);
         }
         const uint32_t pinLevel = rd32(gPinMap[4].va + 4u) & 1u;
         const bool irqActive = (pinLevel == irqActiveLevel);
@@ -1531,12 +1658,18 @@ void touchWorker(void *, wait_result_t)
             gPointData[0] = 0;
             if (nvtSpiRead(gPointData, sizeof(gPointData)) == 0) {
                 if (isRecoveryFrame(gPointData)) {
-                    if (hadContacts) {
+                    if (nativeDigitizer) {
+                        baldurtouch::NativeOut cout;
+                        baldurtouch::nativeCancel(nativeRouter, cout);
+                        emitNativeReports(hidDev, reportDesc, reportBytes, cout, totalReports);
+                        hadContacts = false;
+                    } else if (hadContacts) {
                         hadContacts = false;
                         baldurtouch::GestureOut out;
                         baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
                         emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
                     }
+                    gTouchReports = totalReports;
                     if (cachedFw && fwLen && nvtUploadFirmware(cachedFw, fwLen)) {
                         (void)nvtSetPage(kNvtEventBuf);
                     }
@@ -1550,19 +1683,21 @@ void touchWorker(void *, wait_result_t)
                     lastPacketMs = now;
 
                     bool seenSlot[kNvtMaxTouches] = {};
-                    baldurtouch::GestureContact contacts[kNvtMaxTouches];
+                    baldurtouch::GestureContact legContacts[kNvtMaxTouches];
+                    baldurtouch::NativeContact natContacts[kNvtMaxTouches];
                     unsigned count = 0;
 
                     for (unsigned i = 0; i < kNvtMaxTouches; ++i) {
                         const unsigned off = 1u + kNvtTouchRecLen * i;
                         const uint8_t status = gPointData[off] & 0x7u;
                         const uint8_t rawId = uint8_t((gPointData[off] >> 3) - 1u);
-                        if (rawId >= kNvtMaxTouches || (status != 1u && status != 2u) || seenSlot[rawId]) {
+                        const bool isPalm = (status == 6u);
+                        if (rawId >= kNvtMaxTouches || (status != 1u && status != 2u && !isPalm) || seenSlot[rawId]) {
                             continue;
                         }
                         const uint32_t rx = (uint32_t(gPointData[off + 1u]) << 8) | gPointData[off + 2u];
                         const uint32_t ry = (uint32_t(gPointData[off + 3u]) << 8) | gPointData[off + 4u];
-                        if (rx > uint32_t(kRawMaxX) || ry > uint32_t(kRawMaxY)) {
+                        if (!isPalm && (rx > uint32_t(kRawMaxX) || ry > uint32_t(kRawMaxY))) {
                             continue;
                         }
                         seenSlot[rawId] = true;
@@ -1572,13 +1707,35 @@ void touchWorker(void *, wait_result_t)
                         const int32_t py = int32_t((uint64_t(ry) * uint64_t(baldurtouch::kPanelHeight - 1)) /
                                                    uint64_t(kRawMaxY));
                         const baldurtouch::LogicalPoint lp = baldurtouch::rotateTouchPoint(rotateDeg, px, py);
-                        contacts[count++] = baldurtouch::GestureContact{uint8_t(rawId + 1u), lp.x, lp.y};
+                        legContacts[count] = baldurtouch::GestureContact{uint8_t(rawId + 1u), lp.x, lp.y};
+                        natContacts[count] = baldurtouch::NativeContact{uint8_t(rawId + 1u), isPalm, lp.x, lp.y};
+                        ++count;
                     }
 
-                    if (count > 0u || hadContacts) {
+                    if (nativeDigitizer) {
+                        if (count > 0u || hadContacts) {
+                            baldurtouch::NativeOut nout;
+                            baldurtouch::nativeUpdate(nativeRouter, natContacts, count,
+                                                      dims.width, dims.height, nout);
+                            hadContacts = baldurtouch::nativeHasActive(nativeRouter);
+                            if (nout.count > 0u) {
+                                const bool sendNow = nout.stateChanged ||
+                                                     (nout.moved && (now - lastNativeMoveMs) >= kNativeMoveMinMs);
+                                if (sendNow) {
+                                    emitNativeReports(hidDev, reportDesc, reportBytes, nout, totalReports);
+                                    lastNativeMoveMs = now;
+                                    gTouchReports = totalReports;
+                                }
+                            }
+                            if (totalPackets == 1u && count > 0u) {
+                                IOLog("BALDUR Touch: first native contact (count=%u reports=%llu)\n",
+                                      count, (unsigned long long)totalReports);
+                            }
+                        }
+                    } else if (count > 0u || hadContacts) {
                         hadContacts = (count > 0u);
                         baldurtouch::GestureOut out;
-                        baldurtouch::gestureUpdate(gesture, contacts, count, now, out);
+                        baldurtouch::gestureUpdate(gesture, legContacts, count, now, out);
                         emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
                         gTouchReports = totalReports;
                         if (totalPackets == 1u && count > 0u) {
@@ -1597,13 +1754,21 @@ void touchWorker(void *, wait_result_t)
         if (hadContacts) {
             if ((now - lastPacketMs) >= 40u) {
                 hadContacts = false;
-                baldurtouch::GestureOut out;
-                baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
-                emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
-            } else {
+                if (nativeDigitizer) {
+                    baldurtouch::NativeOut nout;
+                    baldurtouch::nativeUpdate(nativeRouter, nullptr, 0u, dims.width, dims.height, nout);
+                    emitNativeReports(hidDev, reportDesc, reportBytes, nout, totalReports);
+                } else {
+                    baldurtouch::GestureOut out;
+                    baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
+                    emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                }
+                gTouchReports = totalReports;
+            } else if (!nativeDigitizer) {
                 baldurtouch::GestureOut out;
                 baldurtouch::gestureTick(gesture, now, out);
                 emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                gTouchReports = totalReports;
             }
         }
         const uint32_t idleMs = hadContacts ? 2u : (((now - lastPacketMs) >= 3000u) ? 16u : 4u);

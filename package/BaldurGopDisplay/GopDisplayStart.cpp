@@ -24,6 +24,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -750,6 +751,11 @@ extern "C" void native_baldur_gop_display_start(void)
     display->setProperty("IOClass", "IOMobileFramebuffer");
     display->setProperty("IOMatchCategory", "IOMobileFramebuffer");
     display->setProperty("IOProviderClass", provider->getMetaClass()->getClassName());
+    display->setProperty("IOMFBSupportsICC", kOSBooleanFalse);
+    display->setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
+    display->setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+    display->setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
+    display->setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
     display->setName("IOMobileFramebuffer");
     /* pl50: NativeLegacyDisplay's IODisplay attach reads this before it builds
      * the panel object; without it the post-start attach thread bails out. */
