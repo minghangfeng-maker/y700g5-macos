@@ -15,6 +15,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSObject.h>
+#include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <stddef.h>
@@ -98,7 +99,7 @@ IOReturn AppleSMC::openClient(task_t owningTask, void *securityID, UInt32 type, 
     const bool platform = owningTask && task_get_platform_binary(owningTask) != 0;
     const bool smc = platform && holdsEntitlement(owningTask, "com.apple.private.applesmc.user-access");
     const bool soc = platform && holdsEntitlement(owningTask, "com.apple.private.iokit.soc-limit");
-    if (!platform || (!smc && !soc)) {
+    if (!platform || !smc || !soc) {
         return kIOReturnNotPrivileged;
     }
     AppleSMCClient *client = OSTypeAlloc(AppleSMCClient);
@@ -180,7 +181,7 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 extern "C" void baldur_apple_smc_probe(void) {
     static volatile uint32_t gStarted = 0;
-    if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) return;
 
     unsigned enabled = 1u;
     (void)PE_parse_boot_argn("baldur-smc", &enabled, sizeof(enabled));
@@ -191,6 +192,17 @@ extern "C" void baldur_apple_smc_probe(void) {
     OSSafeReleaseNULL(match);
     if (existing) {
         existing->release();
+        return;
+    }
+
+    const OSSymbol *smcSym = OSSymbol::withCString("AppleSMC");
+    const OSSymbol *cliSym = OSSymbol::withCString("AppleSMCClient");
+    const bool dupMeta = (smcSym && OSMetaClass::getMetaClassWithName(smcSym) != nullptr) ||
+                         (cliSym && OSMetaClass::getMetaClassWithName(cliSym) != nullptr);
+    OSSafeReleaseNULL(smcSym);
+    OSSafeReleaseNULL(cliSym);
+    if (dupMeta) {
+        printf("BALDUR AppleSMC: metaclass already present, skipping\n");
         return;
     }
 
@@ -213,6 +225,7 @@ extern "C" void baldur_apple_smc_probe(void) {
         OSSafeReleaseNULL(smc);
         return;
     }
+    __atomic_store_n(&gStarted, 1u, __ATOMIC_RELEASE);
     smc->registerService();
     smc->release();
     printf("BALDUR AppleSMC: registered minimal AppleSMC endpoint\n");

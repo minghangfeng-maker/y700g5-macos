@@ -23,6 +23,7 @@ extern void baldur_gop_diag(uint32_t *outRot, uint64_t *outFrames,
                             uint64_t *outTransfers,
                             uint64_t *outRejected);
 extern bool baldur_dpu_ready(void);
+extern bool baldur_display_is_on(void);
 
 /* SOCCP is already booted by Qualcomm ABL; mode 2 attaches directly without PAS start. */
 int wuji_soccp_pas_start(void) { return -ENOTSUP; }
@@ -56,11 +57,10 @@ uint32_t boot_log_ask(void) { return 1; }
 int boot_log_landed(uint32_t) { return 1; }
 
 bool wuji_dpu_ready(void) { return baldur_dpu_ready(); }
-bool wuji_display_on(void) { return true; }
-void wuji_display_look(void) {
-    (void)wuji_mdp_change(true);
-    wuji_mdp_told(true);
-}
+bool wuji_display_on(void) { return baldur_display_is_on(); }
+/* Never fake still=true / wuji_mdp_told(true) without real panel-transfer pause/resume:
+ * leave >337 MHz requests to cleanly return EAGAIN while 1080p/1440p/4K60 run at 337 MHz. */
+void wuji_display_look(void) {}
 bool wuji_dark(int32_t) { return false; }
 void wuji_nap(int32_t, unsigned lit, unsigned) { IOSleep(lit); }
 void wuji_idle_look(void) {}

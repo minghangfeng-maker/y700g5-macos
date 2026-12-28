@@ -27,6 +27,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void IOSleep(unsigned int milliseconds);
+extern bool sm8850_apps_smmu_lock(void);
+extern void sm8850_apps_smmu_unlock(void);
 
 #define dpu_map(pa, len)  ml_io_map_unmappable((vm_offset_t)(pa), (vm_size_t)(len), VM_WIMG_IO)
 
@@ -59,8 +61,8 @@ extern void IOSleep(unsigned int milliseconds);
 #define INTF_AUTOREFRESH  0x2b4u
 #define AUTOREFRESH_EN    (1u << 31)
 
-/* SMMU & scanout constants */
-#define SC_SMMU_BYTES     0x200000u
+/* SMMU & scanout constants (TB323FU CanoeP v2 DTB: apps_smmu @ 0x15000000 size 0x100000) */
+#define SC_SMMU_BYTES     0x100000u
 #define SC_SMR_VALID      (1u << 31)
 #define SC_FSR_FAULT      (0x1feu | (1u << 30) | (1u << 31))
 #define SC_ACTLR          0x1u
@@ -304,6 +306,7 @@ struct sc_pipe {
 static struct {
 	bool ready;
 	bool on_panel;
+	bool panel_confirmed;
 	bool kick;
 	vm_offset_t smmu;
 	ArmSmmu4KMmio mmio;
@@ -552,12 +555,18 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const bool video = (dpu_rd(DPU_INTF(sc.intf) + INTF_TIMING_EN) & 1u) != 0u;
 	sc.kick = !video && (ar & AUTOREFRESH_EN) == 0u;
 
-	/* 3. Locate DPU SID 0x800 SMR/S2CR/bank on apps SMMU. */
+	/* 3. Locate DPU SID 0x800 SMR/S2CR/bank on apps SMMU under shared sm8850_apps_smmu_lock(). */
+	if (!sm8850_apps_smmu_lock()) {
+		printf("BALDUR DPU: scanout: apps SMMU lock alloc failed\n");
+		return ENOMEM;
+	}
 	const uint32_t id0 = sc_rd(0x20u), id1 = sc_rd(0x24u), id2 = sc_rd(0x28u), nsmr = id0 & 0xffu;
 	const uint32_t nbanks = id1 & 0xffu, s2banks = (id1 >> 16) & 0xffu;
 	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
 	const uint64_t numpage = 1ull << (((id1 >> 28) & 7u) + 1u);
 	bool bank_used[128] = { false };
+	uint8_t bank_refs[128] = { 0 };
+	unsigned smr_matches = 0;
 	sc.smr = ~0u;
 	for (unsigned i = 0; i < nsmr; i++) {
 		const uint32_t smr = sc_rd(0x800u + 4u * i), s2cr = sc_rd(0xc00u + 4u * i);
@@ -566,35 +575,43 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 		}
 		if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < nbanks && (s2cr & 0xffu) < 128u) {
 			bank_used[s2cr & 0xffu] = true;
+			if (bank_refs[s2cr & 0xffu] < 255u) bank_refs[s2cr & 0xffu]++;
 		}
 		if (((DPU_SID ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) {
 			continue;
 		}
-		if (sc.smr == ~0u || ((smr & 0x7fffu) == DPU_SID && ((smr >> 16) & 0x7fffu) == 0x2u)) {
+		smr_matches++;
+		if (sc.smr == ~0u) {
 			sc.smr = i;
 			sc.panel_s2cr = s2cr;
 		}
 	}
-	if (sc.smr == ~0u || ((sc.panel_s2cr >> 16) & 3u) != 0u) {
-		printf("BALDUR DPU: scanout: no translating SMR for SID %#x (smr %u s2cr %08x)\n",
-		       DPU_SID, sc.smr, sc.panel_s2cr);
+	if (smr_matches != 1u || sc.smr == ~0u || ((sc.panel_s2cr >> 16) & 3u) != 0u) {
+		sm8850_apps_smmu_unlock();
+		printf("BALDUR DPU: scanout: ambiguous/missing SMR for SID %#x (matches=%u smr=%u s2cr=%08x)\n",
+		       DPU_SID, smr_matches, sc.smr, sc.panel_s2cr);
 		return ENODEV;
 	}
 	sc.bank = sc.panel_s2cr & 0xffu;
 	sc.cb_off = (uint32_t)(numpage * page + sc.bank * page);
-	if (sc.bank < s2banks || sc.bank >= nbanks || sc.cb_off + 0x1000u > SC_SMMU_BYTES) {
+	if (sc.bank < s2banks || sc.bank >= nbanks || sc.bank >= 128u ||
+	    bank_refs[sc.bank] != 1u || sc.cb_off + 0x1000u > SC_SMMU_BYTES) {
+		sm8850_apps_smmu_unlock();
+		printf("BALDUR DPU: scanout: bank %u unusable (refs=%u s2=%u nb=%u)\n",
+		       sc.bank, sc.bank < 128u ? bank_refs[sc.bank] : 0u, s2banks, nbanks);
 		return ENODEV;
 	}
 	const uint32_t was_sctlr = sc_rd(sc.cb_off), was_actlr = sc_rd(sc.cb_off + 4u);
 	const uint32_t was_cbar = sc_rd((uint32_t)(page + 4u * sc.bank));
 	const uint32_t was_cba2r = sc_rd((uint32_t)(page + 0x800u + 4u * sc.bank));
 	if (was_sctlr & 1u) {
+		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: bank %u already translating (sctlr %08x)\n", sc.bank, was_sctlr);
 		return ENODEV;
 	}
 
-	/* Pick an unused ASID (1..255) by scanning ONLY active Stage-1 banks referenced by S2CR
-	 * (matching BaldurWifiHw.c; never read Stage-2 or Gunyah/TZ-reserved unused banks). */
+	/* Pick an unused ASID starting at 192..255 (disjoint from Wi-Fi/USB defaults),
+	 * falling back to 1..191 only if exhausted. Protected by sm8850_apps_smmu_lock(). */
 	uint64_t asid_used[4] = { 0, 0, 0, 0 };
 	for (unsigned b = s2banks; b < nbanks && b < 128u; b++) {
 		const uint64_t off = numpage * page + b * page;
@@ -609,8 +626,6 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 			asid_used[used / 64u] |= 1ull << (used % 64u);
 		}
 	}
-	/* Pick an unused ASID starting at 192..255 (disjoint from Wi-Fi 1..63 and USB Host bank 0..80),
-	 * falling back to 1..191 only if the upper range is exhausted. */
 	unsigned asid = 256u;
 	for (unsigned cand = 192u; cand < 256u; cand++) {
 		if (!((asid_used[cand / 64u] >> (cand % 64u)) & 1u)) {
@@ -627,6 +642,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 		}
 	}
 	if (asid == 256u) {
+		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: no free ASID\n");
 		return EBUSY;
 	}
@@ -635,6 +651,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	if (!sc.tva && kmem_alloc_contig(kernel_map, &sc.tva, SC_TABLE_PAGES * 0x1000u, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		sc.tva = 0;
+		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: table pool alloc failed\n");
 		return ENOMEM;
 	}
@@ -645,6 +662,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const ArmSmmu4KRange panel = { lo, lo, hi - lo, ArmSmmu4KRead, 0u, 2u };
 	ArmSmmu4KStatus st = ArmSmmu4KBuild(&sc.tcfg, &panel, 1u, (uint64_t *)sc.tva, SC_TABLE_PAGES, &sc.tables);
 	if (st != ArmSmmu4KSuccess) {
+		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: ArmSmmu4KBuild failed (%d)\n", (int)st);
 		return EINVAL;
 	}
@@ -653,6 +671,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	sc.mmio.mapping = (volatile unsigned char *)sc.smmu;
 	sc.mmio.bytes = SC_SMMU_BYTES;
 	if (ArmSmmu4KBindMmio(&sc.mmio, &sc.io) != ArmSmmu4KSuccess) {
+		sm8850_apps_smmu_unlock();
 		return EIO;
 	}
 	printf("BALDUR DPU: scanout init: %u ctl(s) ctl0=%u intf%u %u rects flush=%08x mode=%u panel=%#llx..%#llx bank=%u asid=%u\n",
@@ -684,6 +703,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	};
 	ArmSmmu4KProgramResult prog;
 	st = ArmSmmu4KProgramDisabledContext(&sc.io, sc.bank, &sc.ctx, 1000u, &prog);
+	sm8850_apps_smmu_unlock();
 	if (sc.kick) {
 		for (unsigned c = 0; c < sc.nctls; c++) {
 			dpu_wr(DPU_CTL(sc.ctls[c]) + CTL_START, 1u);
@@ -698,17 +718,21 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	printf("BALDUR DPU: bank %u 100ms: st=%d sctlr=%08x fsr=%08x f=%u->%u l=%u->%u\n",
 	       sc.bank, (int)st, prog.readback.sctlr, fsr, f0, f1, l0, l1);
 	if (st != ArmSmmu4KSuccess || (fsr & SC_FSR_FAULT) != 0u || !alive) {
-		sc_wr(sc.cb_off, was_sctlr);
-		sc_wr(sc.cb_off + 4u, was_actlr);
-		sc_wr((uint32_t)(page + 4u * sc.bank), was_cbar);
-		sc_wr((uint32_t)(page + 0x800u + 4u * sc.bank), was_cba2r);
-		if (fsr) {
-			sc_wr(sc.cb_off + 0x58u, fsr);
+		if (sm8850_apps_smmu_lock()) {
+			sc_wr(sc.cb_off, was_sctlr);
+			sc_wr(sc.cb_off + 4u, was_actlr);
+			sc_wr((uint32_t)(page + 4u * sc.bank), was_cbar);
+			sc_wr((uint32_t)(page + 0x800u + 4u * sc.bank), was_cba2r);
+			if (fsr) {
+				sc_wr(sc.cb_off + 0x58u, fsr);
+			}
+			sm8850_apps_smmu_unlock();
 		}
 		printf("BALDUR DPU: scanout rollback: bank %u restored (CPU copy stays)\n", sc.bank);
 		return EIO;
 	}
 	sc.on_panel = true;
+	sc.panel_confirmed = true;
 	sc.ready = true;
 	printf("BALDUR DPU: scanout READY on bank %u (%u rects, %u ctls)\n", sc.bank, sc.npipes, sc.nctls);
 	return 0;
@@ -737,15 +761,31 @@ baldur_dpu_map(const uint64_t *pages, uint32_t npages)
 	return 0;
 }
 
+static uint32_t
+sc_pipe_addr(unsigned p, uint32_t base_addr, uint32_t new_stride)
+{
+	const uint32_t old_stride = sc.pipes[p].orig_stride & 0xffffu;
+	if (!old_stride) return base_addr;
+	const uint32_t row = sc.pipes[p].addr_off / old_stride;
+	const uint32_t col = sc.pipes[p].addr_off % old_stride;
+	const uint64_t off = (uint64_t)row * (uint64_t)new_stride + (uint64_t)col;
+	if ((uint64_t)base_addr + off >= 0x100000000ull) return 0u;
+	return (uint32_t)((uint64_t)base_addr + off);
+}
+
+static uint32_t sc_last_stride;
+
 void
 baldur_dpu_unmap(uint32_t iova, uint32_t npages)
 {
 	if (!sc.smmu || !sc.tva || iova < SC_SLOT_BASE || iova >= SC_SLOT_BASE + SC_SLOTS * SC_SLOT_BYTES) {
 		return;
 	}
-	if (sc.ready) {
-		sc_unmap(iova, npages);
+	if (!sc.ready && !sc.panel_confirmed) {
+		/* Never unmap or recycle a slot unless hardware is confirmed off all slots. */
+		return;
 	}
+	sc_unmap(iova, npages);
 	sc.slot_used[(iova - SC_SLOT_BASE) / SC_SLOT_BYTES] = false;
 }
 
@@ -755,12 +795,19 @@ baldur_dpu_show(uint32_t addr, uint32_t stride)
 	if (!sc.ready || addr < SC_SLOT_BASE || stride < 4u || stride >= 0x10000u || !sc_flush_idle()) {
 		return false;
 	}
+	uint32_t addrs[SC_MAX_PIPES];
 	for (unsigned p = 0; p < sc.npipes; p++) {
-		dpu_wr(sc.pipes[p].rec + SC_SRC0_ADDR, addr + sc.pipes[p].addr_off);
+		addrs[p] = sc_pipe_addr(p, addr, stride);
+		if (!addrs[p]) return false;
+	}
+	for (unsigned p = 0; p < sc.npipes; p++) {
+		dpu_wr(sc.pipes[p].rec + SC_SRC0_ADDR, addrs[p]);
 		dpu_wr(sc.pipes[p].rec + SC_YSTRIDE0, (sc.pipes[p].orig_stride & ~0xffffu) | (stride & 0xffffu));
 	}
+	sc_last_stride = stride;
 	sc_commit();
 	sc.on_panel = false;
+	sc.panel_confirmed = false;
 	sc.shows++;
 	return true;
 }
@@ -787,19 +834,34 @@ sc_pipes_at(uint32_t addr)
 		}
 	}
 	for (unsigned p = 0; p < sc.npipes; p++) {
-		const uint32_t want = addr ? (addr + sc.pipes[p].addr_off) : sc.pipes[p].orig_addr;
-		if (dpu_rd(sc.pipes[p].rec + SC_CURRENT0) != want) {
+		const uint32_t want = addr ? sc_pipe_addr(p, addr, sc_last_stride) : sc.pipes[p].orig_addr;
+		if (!want || dpu_rd(sc.pipes[p].rec + SC_CURRENT0) != want) {
 			return false;
 		}
 	}
 	return true;
 }
 
+static bool
+sc_confirm_panel_latched(void)
+{
+	sc_restore_panel_pipes();
+	for (unsigned step = 0; step < 240u; step++) {
+		if (sc_pipes_at(0u)) {
+			sc.panel_confirmed = true;
+			return true;
+		}
+		delay(step < 40u ? 50 : 250);
+	}
+	sc.panel_confirmed = false;
+	return false;
+}
+
 bool
 baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 {
 	if (!sc.ready) {
-		return addr == 0u;
+		return addr == 0u && sc.panel_confirmed;
 	}
 	const uint64_t t0 = mach_absolute_time();
 	for (unsigned step = 0; step < 40u + 4u * limit_ms; step++) {
@@ -810,7 +872,7 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			       fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u),
 			       sc_rd(sc.cb_off + 0x68u), (unsigned long long)sc.shows);
 			sc_wr(sc.cb_off + 0x58u, fsr);
-			sc_restore_panel_pipes();
+			(void)sc_confirm_panel_latched();
 			sc.ready = false;
 			return false;
 		}
@@ -823,20 +885,23 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			if (us > sc.latch_max_us) {
 				sc.latch_max_us = us;
 			}
+			if (addr == 0u) {
+				sc.panel_confirmed = true;
+			}
 			return true;
 		}
 		delay(step < 40u ? 50 : 250);
 	}
 	sc.timeouts++;
 	if (sc.timeouts <= 4u) {
-		const uint32_t want0 = addr ? (addr + sc.pipes[0].addr_off) : sc.pipes[0].orig_addr;
+		const uint32_t want0 = addr ? sc_pipe_addr(0u, addr, sc_last_stride) : sc.pipes[0].orig_addr;
 		printf("BALDUR DPU: wait timeout #%llu want=%08x cur0=%08x fl0=%08x shows=%llu\n",
 		       (unsigned long long)sc.timeouts, want0, dpu_rd(sc.pipes[0].rec + SC_CURRENT0),
 		       dpu_rd(DPU_CTL(sc.ctls[0]) + CTL_FLUSH), (unsigned long long)sc.shows);
 	}
 	if (addr != 0u && sc.shows <= 2u) {
 		printf("BALDUR DPU: first flip did not latch -> scanout off\n");
-		sc_restore_panel_pipes();
+		(void)sc_confirm_panel_latched();
 		sc.ready = false;
 	}
 	return false;
@@ -852,6 +917,23 @@ bool
 baldur_dpu_on_panel(void)
 {
 	return !sc.ready || sc.on_panel;
+}
+
+bool
+baldur_dpu_confirm_panel(void)
+{
+	if (!sc.smmu || !sc.npipes) return true;
+	return sc.panel_confirmed || sc_pipes_at(0u);
+}
+
+bool
+baldur_dpu_is_active_iova(uint32_t addr)
+{
+	if (!sc.ready || addr < SC_SLOT_BASE || addr >= SC_SLOT_BASE + SC_SLOTS * SC_SLOT_BYTES) {
+		return false;
+	}
+	const unsigned idx = (addr - SC_SLOT_BASE) / SC_SLOT_BYTES;
+	return idx < SC_SLOTS && sc.slot_used[idx];
 }
 
 void

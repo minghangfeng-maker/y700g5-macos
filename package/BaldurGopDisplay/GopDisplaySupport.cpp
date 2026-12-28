@@ -550,6 +550,17 @@ extern "C" __attribute__((weak)) bool baldur_backlight_power(bool on)
     return false;
 }
 extern "C" void baldur_dpu_power(bool on);
+extern "C" int wuji_dpout_quiesce(uint32_t ms);
+extern "C" void wuji_dpout_resume(void);
+
+namespace {
+volatile uint32_t gDisplayPowerOn = 1u;
+}
+
+extern "C" bool baldur_display_is_on(void)
+{
+    return __atomic_load_n(&gDisplayPowerOn, __ATOMIC_ACQUIRE) != 0u;
+}
 
 namespace {
 volatile uintptr_t gBootScanoutVa = 0;
@@ -587,19 +598,20 @@ extern "C" void baldur_gop_blank_now(void)
 
 extern "C" void native_legacy_power_transition(bool on)
 {
-    static int lastState = -1;
-    const int next = on ? 1 : 0;
-    if (lastState == next) {
+    const uint32_t next = on ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gDisplayPowerOn, next, __ATOMIC_ACQ_REL);
+    if (prev == next) {
         return;
     }
-    lastState = next;
     printf("BALDUR GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
     if (!on) {
+        (void)wuji_dpout_quiesce(0u);
         baldur_dpu_power(false);
-    }
-    (void)baldur_backlight_power(on);
-    if (on) {
+        (void)baldur_backlight_power(false);
+    } else {
         baldur_dpu_power(true);
+        (void)baldur_backlight_power(true);
+        wuji_dpout_resume();
     }
 }
 

@@ -1953,7 +1953,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
     memcpy (&entriesLba, buffer + 72, 8);
     memcpy (&count, buffer + 80, 4);
     memcpy (&size, buffer + 84, 4);
-    if (size != 128 || count > 512) continue;
+    if (size < 128 || size > 4096 || (4096 % size) != 0 || count > 512) continue;
     for (uint32_t i = 0; i < count && !found; ++i) {
       const uint64_t at = static_cast<uint64_t> (i) * size;
       if (i == 0 || at % 4096 < size) {
@@ -2036,47 +2036,176 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
 }
 
 // ---- Strictly bounded LUN 4 boot_a (rw) & boot_b (ro) access for Android/macOS dual-boot ----
+static uint64_t gBootARoFirst = 0, gBootARoBlocks = 0;
+static bool gBootARoOpen = false;
 static uint64_t gBootBFirst = 0, gBootBBlocks = 0;
 static bool gBootBOpen = false;
 
-extern "C" int baldur_ufs_boota_init (uint64_t *outFirst, uint64_t *outBlocks)
+/* Full Primary + Backup GPT integrity, CRC32, non-overlap, and strict active-slot verifier for LUN 4. */
+static bool verifyLun4GptPartition (const char *targetName, bool requireActiveBootA,
+                                    uint64_t *outFirst, uint64_t *outBlocks, const char **why)
+{
+  auto fail = [&](const char *reason) {
+    if (why) *why = reason;
+    return false;
+  };
+  if (!gHost.ready || gLuns[4].blockBytes != 4096U || gLuns[4].last < 6U || gLuns[4].last >= 0xffffffffULL) {
+    return fail ("LUN 4 capacity/blockBytes");
+  }
+  const uint64_t lastLba = gLuns[4].last;
+  uint8_t *scratch = static_cast<uint8_t *> (IOMalloc (kBaldurVerifyScratchBytes));
+  if (!scratch) return fail ("scratch alloc");
+  uint8_t *pri = scratch;
+  uint8_t *bak = scratch + kBaldurGptMaxArrayBlocks * kBaldurDataBlockBytes;
+
+  bool ok = false;
+  do {
+    if (hostRead4k (4U, 1ULL, 1U, pri) != kIOReturnSuccess) { fail ("primary GPT header read"); break; }
+    if (baldurLe32 (pri) != 0x20494645U || baldurLe32 (pri + 4) != 0x54524150U) { fail ("primary GPT magic"); break; }
+    if (baldurLe32 (pri + 8) != 0x00010000U || baldurLe32 (pri + 12) != kBaldurGptHeaderSize || baldurLe32 (pri + 20) != 0U) {
+      fail ("primary GPT revision/size"); break;
+    }
+    const uint32_t priHdrCrc = baldurLe32 (pri + 16);
+    if (baldurCrc32 (pri, kBaldurGptHeaderSize, true) != priHdrCrc) { fail ("primary GPT header CRC"); break; }
+    if (baldurLe64 (pri + 24) != 1ULL || baldurLe64 (pri + 32) != lastLba) { fail ("primary GPT LBA links"); break; }
+
+    const uint64_t priFirstUsable = baldurLe64 (pri + 40);
+    const uint64_t priLastUsable = baldurLe64 (pri + 48);
+    const uint64_t priEntriesLba = baldurLe64 (pri + 72);
+    const uint32_t priCount = baldurLe32 (pri + 80);
+    const uint32_t priEntrySize = baldurLe32 (pri + 84);
+    const uint32_t priEntriesCrc = baldurLe32 (pri + 88);
+    if (priEntrySize != kBaldurGptEntrySize || !priCount || priCount > kBaldurGptMaxEntries ||
+        priEntriesLba < 2ULL || priEntriesLba > 64ULL) {
+      fail ("primary GPT geometry"); break;
+    }
+    const uint32_t entryBytes = priCount * kBaldurGptEntrySize;
+    const uint32_t entryBlocks = (entryBytes + 4095U) / 4096U;
+    if (priFirstUsable < priEntriesLba + entryBlocks || priLastUsable < priFirstUsable ||
+        priLastUsable >= lastLba || lastLba - priLastUsable <= entryBlocks) {
+      fail ("primary GPT usable range"); break;
+    }
+
+    if (hostRead4k (4U, lastLba, 1U, bak) != kIOReturnSuccess) { fail ("backup GPT header read"); break; }
+    if (baldurLe32 (bak) != 0x20494645U || baldurLe32 (bak + 4) != 0x54524150U ||
+        baldurLe32 (bak + 8) != 0x00010000U || baldurLe32 (bak + 12) != kBaldurGptHeaderSize || baldurLe32 (bak + 20) != 0U ||
+        baldurCrc32 (bak, kBaldurGptHeaderSize, true) != baldurLe32 (bak + 16) ||
+        baldurLe64 (bak + 24) != lastLba || baldurLe64 (bak + 32) != 1ULL ||
+        baldurLe64 (bak + 40) != priFirstUsable || baldurLe64 (bak + 48) != priLastUsable ||
+        !baldurBytesEqual (pri + 56, bak + 56, 16) ||
+        baldurLe32 (bak + 80) != priCount || baldurLe32 (bak + 84) != priEntrySize ||
+        baldurLe32 (bak + 88) != priEntriesCrc) {
+      fail ("backup GPT header mismatch/CRC"); break;
+    }
+    const uint64_t bakEntriesLba = baldurLe64 (bak + 72);
+    if (bakEntriesLba <= priLastUsable || bakEntriesLba >= lastLba || entryBlocks > lastLba - bakEntriesLba) {
+      fail ("backup GPT entries LBA"); break;
+    }
+
+    if (hostRead4k (4U, priEntriesLba, entryBlocks, pri) != kIOReturnSuccess ||
+        baldurCrc32 (pri, entryBytes) != priEntriesCrc) {
+      fail ("primary GPT entries read/CRC"); break;
+    }
+    if (hostRead4k (4U, bakEntriesLba, entryBlocks, bak) != kIOReturnSuccess ||
+        baldurCrc32 (bak, entryBytes) != priEntriesCrc ||
+        !baldurBytesEqual (pri, bak, entryBytes)) {
+      fail ("backup GPT entries mismatch/CRC"); break;
+    }
+
+    bool found = false, overlap = false;
+    bool seenA = false, activeA = false, seenB = false, activeB = false;
+    uint64_t matchedFirst = 0, matchedBlocks = 0;
+    for (uint32_t i = 0; i < priCount; ++i) {
+      const uint8_t *e = pri + size_t (i) * kBaldurGptEntrySize;
+      if (!baldurGptEntryUsed (e)) continue;
+      const uint64_t eFirst = baldurLe64 (e + 32);
+      const uint64_t eLast = baldurLe64 (e + 40);
+      if (eFirst < priFirstUsable || eLast < eFirst || eLast > priLastUsable) {
+        fail ("GPT entry out of usable range"); overlap = true; break;
+      }
+      for (uint32_t j = 0; j < i; ++j) {
+        const uint8_t *o = pri + size_t (j) * kBaldurGptEntrySize;
+        if (baldurGptEntryUsed (o) && eFirst <= baldurLe64 (o + 40) && baldurLe64 (o + 32) <= eLast) {
+          fail ("GPT partition overlap"); overlap = true; break;
+        }
+      }
+      if (overlap) break;
+      if (baldurAbGptNameEquals (e, "boot_a")) {
+        seenA = true;
+        activeA = (e[54] & kBaldurAbSlotActiveBit) != 0U;
+      } else if (baldurAbGptNameEquals (e, "boot_b")) {
+        seenB = true;
+        activeB = (e[54] & kBaldurAbSlotActiveBit) != 0U;
+      }
+      if (baldurAbGptNameEquals (e, targetName)) {
+        if (found) { fail ("duplicate target partition"); overlap = true; break; }
+        found = true;
+        matchedFirst = eFirst;
+        matchedBlocks = eLast - eFirst + 1ULL;
+      }
+    }
+    if (overlap) break;
+    if (!found || matchedBlocks != 24576ULL) {
+      fail ("target missing or != 96 MiB"); break;
+    }
+    if (requireActiveBootA && (!seenA || !activeA || (seenB && activeB))) {
+      fail ("active slot is not exclusively boot_a"); break;
+    }
+    *outFirst = matchedFirst;
+    *outBlocks = matchedBlocks;
+    ok = true;
+  } while (false);
+
+  IOFree (scratch, kBaldurVerifyScratchBytes);
+  return ok;
+}
+
+extern "C" int baldur_ufs_boota_init (int allowWrite, uint64_t *outFirst, uint64_t *outBlocks)
 {
   if (!gHost.ready) return -1;
-  if (!gBootAOpen) {
-    uint32_t lun = 0;
-    uint64_t first = 0, blocks = 0;
-    if (!native_ufs_part_find ("boot_a", &lun, &first, &blocks)) return -2;
-    if (lun != 4U || blocks != 24576ULL ||
-        gLuns[4].blockBytes != 4096U || first + blocks - 1ULL > gLuns[4].last) {
-      printf ("BALDUR-UFS: boot_a geometry mismatch lun=%u first=%llu blocks=%llu blk=%u last=%u\n",
-              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks),
-              gLuns[4].blockBytes, gLuns[4].last);
-      return -3;
-    }
+  uint64_t first = 0, blocks = 0;
+  const char *why = "unknown";
+  if (!verifyLun4GptPartition ("boot_a", allowWrite != 0, &first, &blocks, &why)) {
+    printf ("BALDUR-UFS: boot_a GPT verification rejected (rw=%d): %s\n", allowWrite, why);
+    return -3;
+  }
+  gBootARoFirst = first;
+  gBootARoBlocks = blocks;
+  gBootARoOpen = true;
+  if (allowWrite) {
     if (!hostBootAOpen (first, blocks)) return -4;
-    printf ("BALDUR-UFS: verified LUN4 boot_a lba=%llu..%llu (%llu blocks, 96 MiB)\n",
+    printf ("BALDUR-UFS: verified LUN4 boot_a (RW, dual-GPT CRC OK, active=a) lba=%llu..%llu (%llu blocks)\n",
             static_cast<unsigned long long> (first),
             static_cast<unsigned long long> (first + blocks - 1ULL),
             static_cast<unsigned long long> (blocks));
   }
-  if (outFirst) *outFirst = gBootAFirst;
-  if (outBlocks) *outBlocks = gBootABlocks;
+  if (outFirst) *outFirst = first;
+  if (outBlocks) *outBlocks = blocks;
   return 0;
+}
+
+extern "C" void baldur_ufs_boota_close (void)
+{
+  hostBootAClose ();
+  gBootARoOpen = false;
+  gBootARoFirst = 0;
+  gBootARoBlocks = 0;
 }
 
 extern "C" int baldur_ufs_boota_read (uint64_t relLba, uint32_t sectors, void *dst)
 {
-  if (!gBootAOpen || !dst || !sectors || relLba >= gBootABlocks || sectors > gBootABlocks - relLba) return -1;
-  return native_ufs_part_read (4U, gBootAFirst + relLba, sectors, dst) ? 0 : -2;
+  if (!gBootARoOpen || !dst || !sectors || relLba >= gBootARoBlocks || sectors > gBootARoBlocks - relLba) return -1;
+  return native_ufs_part_read (4U, gBootARoFirst + relLba, sectors, dst) ? 0 : -2;
 }
 
 extern "C" int baldur_ufs_boota_write (uint64_t relLba, uint32_t sectors, const void *src, int fua)
 {
-  if (!gBootAOpen || !src || !sectors || relLba >= gBootABlocks || sectors > gBootABlocks - relLba) return -1;
+  if (!__atomic_load_n (&gBootAOpen, __ATOMIC_ACQUIRE) || !src || !sectors ||
+      relLba >= gBootABlocks || sectors > gBootABlocks - relLba || !fua) return -1;
   const uint8_t *p = static_cast<const uint8_t *> (src);
   while (sectors) {
     const uint32_t chunk = sectors > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : sectors;
-    if (hostWrite4kLun4BootA (gBootAFirst + relLba, chunk, p, fua != 0) != kIOReturnSuccess) return -2;
+    if (hostWrite4kLun4BootA (gBootAFirst + relLba, chunk, p, true) != kIOReturnSuccess) return -2;
     p += static_cast<uint64_t> (chunk) * 4096ULL;
     relLba += chunk;
     sectors -= chunk;
@@ -2086,30 +2215,22 @@ extern "C" int baldur_ufs_boota_write (uint64_t relLba, uint32_t sectors, const 
 
 extern "C" int baldur_ufs_boota_sync (void)
 {
-  if (!gBootAOpen) return -1;
+  if (!__atomic_load_n (&gBootAOpen, __ATOMIC_ACQUIRE)) return -1;
   return hostSyncCacheLun4 () == kIOReturnSuccess ? 0 : -2;
 }
 
 extern "C" int baldur_ufs_bootb_init (uint64_t *outFirst, uint64_t *outBlocks)
 {
   if (!gHost.ready) return -1;
-  if (!gBootBOpen) {
-    uint32_t lun = 0;
-    uint64_t first = 0, blocks = 0;
-    if (!native_ufs_part_find ("boot_b", &lun, &first, &blocks)) return -2;
-    if (lun != 4U || blocks != 24576ULL) {
-      printf ("BALDUR-UFS: boot_b geometry mismatch lun=%u first=%llu blocks=%llu\n",
-              lun, static_cast<unsigned long long> (first), static_cast<unsigned long long> (blocks));
-      return -3;
-    }
-    gBootBFirst = first;
-    gBootBBlocks = blocks;
-    gBootBOpen = true;
-    printf ("BALDUR-UFS: verified LUN4 boot_b (RO) lba=%llu..%llu (%llu blocks, 96 MiB)\n",
-            static_cast<unsigned long long> (first),
-            static_cast<unsigned long long> (first + blocks - 1ULL),
-            static_cast<unsigned long long> (blocks));
+  uint64_t first = 0, blocks = 0;
+  const char *why = "unknown";
+  if (!verifyLun4GptPartition ("boot_b", false, &first, &blocks, &why)) {
+    printf ("BALDUR-UFS: boot_b GPT verification rejected: %s\n", why);
+    return -3;
   }
+  gBootBFirst = first;
+  gBootBBlocks = blocks;
+  gBootBOpen = true;
   if (outFirst) *outFirst = gBootBFirst;
   if (outBlocks) *outBlocks = gBootBBlocks;
   return 0;

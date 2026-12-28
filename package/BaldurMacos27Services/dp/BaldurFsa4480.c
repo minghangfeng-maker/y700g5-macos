@@ -1,17 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * BALDUR (Lenovo TB323FU, SM8850P / Kaanapali) FSA4480 USB-C SBU/AUX switch.
+ * BALDUR (Lenovo TB323FU, SM8850P / Kaanapali) FSA4480 USB-C SBU/AUX switch
+ * over native QUPv3 GENI I2C5 (0x00a94000).
  *
- * Verified against TB323FU stock vendor_boot DTB (Canoe v2 / QUP1 SE5 i2c@a94000):
- *   - FSA4480 main @ 7-bit I2C addr 0x43, sub @ 0x42
- *   - Bus pins: TLMM GPIO 52 (SDA, qup1_se5_l0) and GPIO 53 (SCL, qup1_se5_l1)
- *   - QUP1 SE5 (0x00a94000) is marked qcom,shared + ac_fw_config_0 (acvmid=0x3c),
- *     so direct HLOS MMIO to 0x00a94000 triggers an XPU bus stall/violation.
- *   - Instead, drive GPIO 52 / GPIO 53 directly via TLMM open-drain bit-bang I2C
- *     (matching BaldurBacklight.cpp on GPIO 110/111), saving and restoring the
- *     original TLMM pinmux around every transaction.
+ * Verified against TB323FU stock CanoeP v2 DTB & mainline kaanapali:
+ *   - Controller: i2c5 = QUPv3 wrapper 1 SE5 @ 0x00a94000 (0x4000 bytes)
+ *   - GCC vote:   0x00152008 bits 18..21 (wrapper 1 core/m_axi/s_ahb) | BIT(27) (SE5)
+ *   - GCC branch: 0x00118508 (gcc_qupv3_wrap1_s5_clk), wrapper branches 0x00123140..0x0012315c
+ *   - GCC RCG:    0x00118518 (gcc_qupv3_wrap1_s5_clk_src cmd_rcgr)
+ *   - TLMM pins:  GPIO 52 (SDA) and GPIO 53 (SCL), function 1 (qup1_se5), pull-up, 2 mA
+ *   - Chip:       fsa4480_i2c@43 ONLY (UCSI connector port 0 / DP Alt-Mode main port;
+ *                 never touches fsa4480_sub_i2c@42 on port 1 or touchscreen GPIO 66).
  *
- * NEVER touches TLMM GPIO 66 (NT36536 touchscreen RESET on TB323FU).
+ * Bus setup mirrors WujiAudioI2c.c (proven SM8850P wrapper 1 GENI I2C FIFO path),
+ * using the formal Sm8850GeniUart.h sm8850_gcc_update32(volatile uint32_t *, clear, set).
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -22,24 +24,44 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include "BaldurFsa4480.h"
+#include "GeniI2c.h"
+#include "WujiAudio.h"
+#include "Sm8850Platform/Sm8850GeniUart.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
 
-/* TLMM GPIO 52 (SDA) and GPIO 53 (SCL) */
-#define FSA_TLMM_BASE     0x0f100000ull
-#define FSA_PIN_SDA       52u
-#define FSA_PIN_SCL       53u
-#define FSA_TLMM_PA       (FSA_TLMM_BASE + (uint64_t)FSA_PIN_SDA * 0x1000ull)
-#define FSA_TLMM_LEN      0x2000u
-#define FSA_PIN_OFF(p)    (((p) - FSA_PIN_SDA) * 0x1000u)
-#define FSA_CTL_OFF       0x0u
-#define FSA_IO_OFF        0x4u
-#define FSA_CTL_PULL_UP   3u
-#define FSA_CTL_OE        (1u << 9)
-#define FSA_CTL_EGPIO_PR  (1u << 11)
-#define FSA_CTL_EGPIO_EN  (1u << 12)
+#define FSA_MAP(pa, len)  ml_io_map_unmappable((vm_offset_t)(pa), (vm_size_t)(len), VM_WIMG_IO)
 
-/* FSA4480 register map (Linux drivers/usb/typec/mux/fsa4480.c) */
+/* QUPv3 wrapper 1 SE5 (i2c5) clocks & MMIO */
+#define FSA_GCC_VOTE_PA   0x00152000u
+#define FSA_GCC_VOTE_OFF  0x008u
+#define FSA_VOTE_BITS     ((0xfu << 18) | (1u << 27))
+#define FSA_GCC_BR_PA     0x00123000u
+#define FSA_GCC_SE_PA     0x00118000u
+#define FSA_SE5_CBCR      0x508u
+#define FSA_SE5_RCG       0x518u
+#define FSA_RCG_CFG       0x4u
+#define FSA_RCG_DFSR      0x14u
+#define FSA_RCG_PERF(l)   (0x1cu + 4u * (l))
+#define FSA_SE_PA         0x00a94000u
+#define FSA_SE_LEN        0x4000u
+#define FSA_SDA_GPIO      52u
+#define FSA_SCL_GPIO      53u
+
+/* GENI I2C 400 kHz from 19.2 MHz TCXO (matching WujiAudioI2c.c) */
+#define FSA_CLK_CFG       ((2u << 4) | 1u)
+#define FSA_SCL_COUNTERS  ((5u << 20) | (11u << 10) | 22u)
+#define FSA_FORCE_DEFAULT 0x20u
+#define FSA_OUTPUT_CTRL   0x24u
+#define FSA_CGC_CTRL      0x28u
+#define FSA_GENI_STATUS   0x40u
+#define FSA_CLK_SEL       0x7cu
+#define FSA_GSI_EVENT_EN  0xe18u
+#define FSA_DMA_GEN_CFG   0xe30u
+
+/* FSA4480 main DP-port address & register map (Linux drivers/usb/typec/mux/fsa4480.c) */
+#define FSA_MAIN_ADDR     0x43u
 #define FSA_REG_DEV_ID    0x00u
 #define FSA_REG_SW_EN     0x04u
 #define FSA_REG_SW_SEL    0x05u
@@ -51,171 +73,48 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 
 static struct {
 	IOLock *lock;
-	vm_offset_t tlmm;
+	GeniI2c bus;
+	vm_offset_t vote;
+	vm_offset_t gcc18;
+	vm_offset_t se;
+	uint32_t vote_before;
+	bool open;
 	uint8_t addr;
 	uint8_t dev_id;
 	uint8_t cur_en;
 	uint8_t cur_sel;
 } g_fsa;
 
-static inline volatile uint32_t *
-pin_ctl(uint32_t pin)
+static inline uint32_t
+fsa_rd(vm_offset_t b, uint32_t o)
 {
-	return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(pin) + FSA_CTL_OFF);
-}
-
-static inline volatile uint32_t *
-pin_io(uint32_t pin)
-{
-	return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(pin) + FSA_IO_OFF);
+	uint32_t v = *(volatile uint32_t *)(b + o);
+	__asm__ volatile ("dsb ld" ::: "memory");
+	return v;
 }
 
 static inline void
-fsa_bar(void)
+fsa_wr(vm_offset_t b, uint32_t o, uint32_t v)
 {
+	__asm__ volatile ("dsb st" ::: "memory");
+	*(volatile uint32_t *)(b + o) = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
-static inline void
-qwait(void)
+static uint32_t
+fsa_geni_rd(void *ctx, uint32_t reg)
 {
-	delay(3); /* ~80 kHz open-drain I2C */
-}
-
-static inline void
-drive_line(uint32_t pin, bool high)
-{
-	volatile uint32_t *ctl = pin_ctl(pin);
-	uint32_t v = *ctl;
-	*ctl = high ? (v & ~FSA_CTL_OE) : (v | FSA_CTL_OE);
-	(void)*ctl;
-}
-
-static inline bool
-read_line(uint32_t pin)
-{
-	return (*pin_io(pin) & 1u) != 0u;
-}
-
-static bool
-scl_high(void)
-{
-	drive_line(FSA_PIN_SCL, true);
-	for (unsigned i = 0; i < 200u; i++) {
-		if (read_line(FSA_PIN_SCL)) {
-			qwait();
-			return true;
-		}
-		delay(5);
-	}
-	return false;
+	return fsa_rd((vm_offset_t)ctx, reg);
 }
 
 static void
-bus_acquire_pins(uint32_t saved[2])
+fsa_geni_wr(void *ctx, uint32_t reg, uint32_t val)
 {
-	const uint32_t pins[2] = { FSA_PIN_SDA, FSA_PIN_SCL };
-	for (unsigned i = 0; i < 2u; i++) {
-		uint32_t cur = *pin_ctl(pins[i]);
-		saved[i] = cur;
-		*pin_io(pins[i]) = 0u;
-		uint32_t v = (cur & ~0x3ffu) | FSA_CTL_PULL_UP;
-		if (v & FSA_CTL_EGPIO_PR) v |= FSA_CTL_EGPIO_EN;
-		*pin_ctl(pins[i]) = v;
-	}
-	fsa_bar();
-	qwait();
-	/* 9-clock I2C bus recovery if a slave or prior interrupted transaction holds SDA low. */
-	if (!read_line(FSA_PIN_SDA)) {
-		for (unsigned k = 0; k < 9u && !read_line(FSA_PIN_SDA); k++) {
-			drive_line(FSA_PIN_SCL, false);
-			qwait();
-			(void)scl_high();
-		}
-		drive_line(FSA_PIN_SDA, false);
-		qwait();
-		(void)scl_high();
-		drive_line(FSA_PIN_SDA, true);
-		qwait();
-	}
-}
-
-static void
-bus_release_pins(const uint32_t saved[2])
-{
-	drive_line(FSA_PIN_SDA, true);
-	drive_line(FSA_PIN_SCL, true);
-	qwait();
-	*pin_ctl(FSA_PIN_SDA) = saved[0];
-	*pin_ctl(FSA_PIN_SCL) = saved[1];
-	fsa_bar();
-}
-
-static bool
-i2c_start(void)
-{
-	drive_line(FSA_PIN_SDA, true);
-	if (!scl_high()) return false;
-	drive_line(FSA_PIN_SDA, false);
-	qwait();
-	drive_line(FSA_PIN_SCL, false);
-	qwait();
-	return true;
-}
-
-static void
-i2c_stop(void)
-{
-	drive_line(FSA_PIN_SDA, false);
-	qwait();
-	(void)scl_high();
-	drive_line(FSA_PIN_SDA, true);
-	qwait();
-}
-
-static bool
-i2c_out(uint8_t byte)
-{
-	for (int bit = 7; bit >= 0; --bit) {
-		drive_line(FSA_PIN_SDA, ((byte >> bit) & 1u) != 0u);
-		qwait();
-		if (!scl_high()) return false;
-		drive_line(FSA_PIN_SCL, false);
-		qwait();
-	}
-	drive_line(FSA_PIN_SDA, true);
-	qwait();
-	if (!scl_high()) return false;
-	const bool ack = !read_line(FSA_PIN_SDA);
-	drive_line(FSA_PIN_SCL, false);
-	qwait();
-	return ack;
-}
-
-static bool
-i2c_in(bool ack, uint8_t *out)
-{
-	uint8_t byte = 0;
-	drive_line(FSA_PIN_SDA, true);
-	for (int bit = 7; bit >= 0; --bit) {
-		qwait();
-		if (!scl_high()) return false;
-		byte = (uint8_t)((byte << 1) | (read_line(FSA_PIN_SDA) ? 1u : 0u));
-		drive_line(FSA_PIN_SCL, false);
-		qwait();
-	}
-	drive_line(FSA_PIN_SDA, !ack);
-	qwait();
-	if (!scl_high()) return false;
-	drive_line(FSA_PIN_SCL, false);
-	qwait();
-	drive_line(FSA_PIN_SDA, true);
-	if (out) *out = byte;
-	return true;
+	fsa_wr((vm_offset_t)ctx, reg, val);
 }
 
 static int
-fsa_ensure_init(void)
+fsa_ensure_lock(void)
 {
 	if (!__atomic_load_n(&g_fsa.lock, __ATOMIC_ACQUIRE)) {
 		IOLock *l = IOLockAlloc();
@@ -225,71 +124,228 @@ fsa_ensure_init(void)
 			IOLockFree(l);
 		}
 	}
-	if (!g_fsa.lock) return ENOMEM;
-	IOLockLock(g_fsa.lock);
-	if (!g_fsa.tlmm) {
-		g_fsa.tlmm = ml_io_map_unmappable((vm_offset_t)FSA_TLMM_PA, FSA_TLMM_LEN, VM_WIMG_IO);
+	return g_fsa.lock ? 0 : ENOMEM;
+}
+
+static bool
+fsa_branch_on(vm_offset_t page, uint32_t off)
+{
+	for (unsigned t = 0; t < 10000u && (fsa_rd(page, off) & 0x80000000u); t++) {
+		delay(1);
 	}
-	const bool ok = (g_fsa.tlmm != 0);
-	IOLockUnlock(g_fsa.lock);
-	return ok ? 0 : ENOMEM;
+	return (fsa_rd(page, off) & 0x80000000u) == 0u;
+}
+
+static bool
+fsa_branches_on(void)
+{
+	static const uint32_t br[4] = { 0x15cu, 0x148u, 0x140u, 0x144u };
+	vm_offset_t b = FSA_MAP(FSA_GCC_BR_PA, 0x1000u);
+	if (!b) return false;
+	bool on = true;
+	for (unsigned i = 0; i < 4u && on; i++) {
+		on = fsa_branch_on(b, br[i]);
+	}
+	ml_io_unmap(b, 0x1000u);
+	if (!on) return false;
+	if (!g_fsa.gcc18 && !(g_fsa.gcc18 = FSA_MAP(FSA_GCC_SE_PA, 0x1000u))) {
+		return false;
+	}
+	return fsa_branch_on(g_fsa.gcc18, FSA_SE5_CBCR);
+}
+
+static bool
+fsa_rcg_is_xo(uint32_t cfg)
+{
+	return (cfg & 0x3700u) == 0u && (cfg & 0x1fu) <= 1u;
+}
+
+static int
+fsa_se5_xo_level(uint32_t *cfg, uint32_t *dfsr)
+{
+	const vm_offset_t g = g_fsa.gcc18;
+	*cfg = fsa_rd(g, FSA_SE5_RCG + FSA_RCG_CFG);
+	*dfsr = fsa_rd(g, FSA_SE5_RCG + FSA_RCG_DFSR);
+	if (!(*dfsr & 1u)) {
+		return fsa_rcg_is_xo(*cfg) ? 0 : -1;
+	}
+	for (int l = 0; l < 8; l++) {
+		if (fsa_rcg_is_xo(fsa_rd(g, FSA_SE5_RCG + FSA_RCG_PERF((unsigned)l)))) {
+			return l;
+		}
+	}
+	return -1;
+}
+
+static bool
+fsa_se5_rcg_to_xo(void)
+{
+	const vm_offset_t g = g_fsa.gcc18;
+	const uint32_t r = FSA_SE5_RCG;
+	fsa_wr(g, r + FSA_RCG_CFG, (fsa_rd(g, r + FSA_RCG_CFG) & ~(0x371fu | (1u << 20))) | 1u);
+	fsa_wr(g, r, fsa_rd(g, r) | 1u);
+	for (unsigned t = 0; t < 5000u && (fsa_rd(g, r) & 1u); t++) {
+		delay(1);
+	}
+	const uint32_t cmd = fsa_rd(g, r), cfg = fsa_rd(g, r + FSA_RCG_CFG);
+	return !(cmd & 1u) && fsa_rcg_is_xo(cfg);
+}
+
+static void
+fsa_se5_io_init(vm_offset_t se)
+{
+	fsa_wr(se, FSA_CGC_CTRL, fsa_rd(se, FSA_CGC_CTRL) | 0x7fu);
+	fsa_wr(se, FSA_DMA_GEN_CFG, fsa_rd(se, FSA_DMA_GEN_CFG) | 0xfu);
+	fsa_wr(se, FSA_OUTPUT_CTRL, 0x7fu);
+	fsa_wr(se, FSA_FORCE_DEFAULT, 1u);
+}
+
+static void
+fsa_release_vote(void)
+{
+	if (g_fsa.vote) {
+		const uint32_t added = FSA_VOTE_BITS & ~g_fsa.vote_before;
+		if (added) {
+			(void)sm8850_gcc_update32((volatile uint32_t *)(g_fsa.vote + FSA_GCC_VOTE_OFF), added, 0u);
+		}
+	}
+}
+
+static int
+fsa_open_bus(void)
+{
+	if (g_fsa.open) {
+		return 0;
+	}
+	/* 1. Ensure GPIO 52 (SDA) and GPIO 53 (SCL) are muxed to qup1_se5 (func 1). */
+	const uint32_t sda = wuji_audio_gpio_read(FSA_SDA_GPIO, NULL);
+	const uint32_t scl = wuji_audio_gpio_read(FSA_SCL_GPIO, NULL);
+	if (((sda >> 2) & 0xfu) == 0u) wuji_audio_gpio(FSA_SDA_GPIO, 1, 3, 2, -1);
+	if (((scl >> 2) & 0xfu) == 0u) wuji_audio_gpio(FSA_SCL_GPIO, 1, 3, 2, -1);
+
+	/* 2. Vote wrapper 1 bus + SE5 branch via formal Sm8850Gcc mapped register API. */
+	if (!g_fsa.vote && !(g_fsa.vote = FSA_MAP(FSA_GCC_VOTE_PA, 0x1000u))) {
+		return ENOMEM;
+	}
+	g_fsa.vote_before = fsa_rd(g_fsa.vote, FSA_GCC_VOTE_OFF);
+	if (!sm8850_gcc_update32((volatile uint32_t *)(g_fsa.vote + FSA_GCC_VOTE_OFF), 0u, FSA_VOTE_BITS)) {
+		printf("BALDUR FSA4480: GCC vote failed (%#x)\n", fsa_rd(g_fsa.vote, FSA_GCC_VOTE_OFF));
+		return EIO;
+	}
+	if (!fsa_branches_on()) {
+		printf("BALDUR FSA4480: GCC wrapper1/SE5 branches stayed off\n");
+		fsa_release_vote();
+		return EIO;
+	}
+
+	/* 3. Inspect SE5 firmware, busy status, and FIFO capability before touching any SE register. */
+	uint32_t cfg = 0, dfsr = 0;
+	int level = fsa_se5_xo_level(&cfg, &dfsr);
+	if (!g_fsa.se && !(g_fsa.se = FSA_MAP(FSA_SE_PA, FSA_SE_LEN))) {
+		fsa_release_vote();
+		return ENOMEM;
+	}
+	const vm_offset_t se = g_fsa.se;
+	const uint32_t fw = fsa_rd(se, GENI_FW_REVISION);
+	const uint32_t ifdis = fsa_rd(se, GENI_IF_DISABLE);
+	const uint32_t status = fsa_rd(se, FSA_GENI_STATUS);
+	printf("BALDUR FSA4480: SE5 fw=%#x if_dis=%#x st=%#x dma=%#x gsi=%#x clk=%#x scl=%#x rcg=%#x/%#x lvl=%d\n",
+	       fw, ifdis, status, fsa_rd(se, GENI_DMA_MODE), fsa_rd(se, FSA_GSI_EVENT_EN),
+	       fsa_rd(se, GENI_CLK_CFG), fsa_rd(se, GENI_SCL_COUNTERS), cfg, dfsr, level);
+
+	int err = 0;
+	if (((fw >> 8) & 0xffu) != GENI_PROTO_I2C) {
+		err = ENODEV;
+	} else if (status & 1u) {
+		err = EBUSY;
+	} else if (ifdis & 1u) {
+		err = ENOTSUP;
+	} else {
+		const uint32_t clk = fsa_rd(se, GENI_CLK_CFG);
+		const uint32_t scl_cnt = fsa_rd(se, GENI_SCL_COUNTERS);
+		if (!((clk & 1u) && scl_cnt)) {
+			if (level < 0 && !(dfsr & 1u) && fsa_se5_rcg_to_xo()) {
+				level = 0;
+			}
+			if (level < 0) {
+				err = EIO;
+			} else {
+				fsa_se5_io_init(se);
+				fsa_wr(se, FSA_GSI_EVENT_EN, 0u);
+				fsa_wr(se, FSA_CLK_SEL, (uint32_t)level);
+				fsa_wr(se, GENI_CLK_CFG, FSA_CLK_CFG);
+				fsa_wr(se, GENI_SCL_COUNTERS, FSA_SCL_COUNTERS);
+			}
+		} else if (fsa_rd(se, FSA_GSI_EVENT_EN) & 0xfu) {
+			fsa_wr(se, FSA_GSI_EVENT_EN, 0u);
+		}
+	}
+
+	uint32_t gcfg = 0;
+	if (!err) {
+		const GeniIo gio = { fsa_geni_rd, fsa_geni_wr, (void *)se };
+		if (geni_i2c_prepare(&g_fsa.bus, &gio, 0u, &gcfg) != 0) {
+			err = EIO;
+		}
+	}
+	if (err) {
+		printf("BALDUR FSA4480: SE5 unavailable (rc=%d gcfg=%#x)\n", err, gcfg);
+		fsa_release_vote();
+		return err;
+	}
+	g_fsa.open = true;
+	return 0;
 }
 
 static int
 fsa_read_reg(uint8_t addr, uint8_t reg, uint8_t *val)
 {
-	bool ok = i2c_start() && i2c_out((uint8_t)(addr << 1)) && i2c_out(reg);
-	if (ok) {
-		ok = i2c_start() && i2c_out((uint8_t)((addr << 1) | 1u)) && i2c_in(false, val);
+	uint8_t out = 0;
+	const uint32_t m_irq = geni_i2c_read(&g_fsa.bus, addr, reg, &out, 1u);
+	if (m_irq != 0u) {
+		return EIO;
 	}
-	i2c_stop();
-	return ok ? 0 : EIO;
+	if (val) *val = out;
+	return 0;
 }
 
 static int
 fsa_write_reg(uint8_t addr, uint8_t reg, uint8_t val)
 {
-	bool ok = i2c_start() && i2c_out((uint8_t)(addr << 1)) && i2c_out(reg) && i2c_out(val);
-	i2c_stop();
-	return ok ? 0 : EIO;
+	const uint32_t m_irq = geni_i2c_write(&g_fsa.bus, addr, reg, &val, 1u);
+	return (m_irq == 0u) ? 0 : EIO;
 }
 
 int
 baldur_fsa4480_probe(uint8_t *out_id, uint8_t *out_en, uint8_t *out_sel)
 {
-	int rc = fsa_ensure_init();
+	int rc = fsa_ensure_lock();
 	if (rc != 0) return rc;
 	IOLockLock(g_fsa.lock);
-	uint32_t saved[2];
-	bus_acquire_pins(saved);
-
-	static const uint8_t addrs[2] = { 0x43u, 0x42u };
-	rc = ENODEV;
-	for (unsigned i = 0; i < 2u; i++) {
-		const uint8_t a = g_fsa.addr ? g_fsa.addr : addrs[i];
-		uint8_t id = 0, en = 0, sel = 0;
-		if (fsa_read_reg(a, FSA_REG_DEV_ID, &id) == 0 &&
-		    fsa_read_reg(a, FSA_REG_SW_EN, &en) == 0 &&
-		    fsa_read_reg(a, FSA_REG_SW_SEL, &sel) == 0) {
-			g_fsa.addr = a;
-			g_fsa.dev_id = id;
-			g_fsa.cur_en = en;
-			g_fsa.cur_sel = sel;
-			if (out_id) *out_id = id;
-			if (out_en) *out_en = en;
-			if (out_sel) *out_sel = sel;
-			rc = 0;
-			printf("BALDUR FSA4480: gpio52/53@0x%02x id=0x%02x en=0x%02x sel=0x%02x\n",
-			       a, id, en, sel);
-			break;
-		}
-		if (g_fsa.addr) break;
-	}
+	rc = fsa_open_bus();
 	if (rc != 0) {
-		printf("BALDUR FSA4480: probe failed on gpio52/53 (saved=%#x/%#x rc=%d)\n",
-		       saved[0], saved[1], rc);
+		IOLockUnlock(g_fsa.lock);
+		return rc;
 	}
-	bus_release_pins(saved);
+	uint8_t id = 0, en = 0, sel = 0;
+	/* Only probe main DP-port switch @ 0x43 (never touch secondary port @ 0x42). */
+	if (fsa_read_reg(FSA_MAIN_ADDR, FSA_REG_DEV_ID, &id) == 0 &&
+	    fsa_read_reg(FSA_MAIN_ADDR, FSA_REG_SW_EN, &en) == 0 &&
+	    fsa_read_reg(FSA_MAIN_ADDR, FSA_REG_SW_SEL, &sel) == 0) {
+		g_fsa.addr = FSA_MAIN_ADDR;
+		g_fsa.dev_id = id;
+		g_fsa.cur_en = en;
+		g_fsa.cur_sel = sel;
+		if (out_id) *out_id = id;
+		if (out_en) *out_en = en;
+		if (out_sel) *out_sel = sel;
+		printf("BALDUR FSA4480: geni-i2c5@0x%02x id=0x%02x en=0x%02x sel=0x%02x\n",
+		       FSA_MAIN_ADDR, id, en, sel);
+		rc = 0;
+	} else {
+		printf("BALDUR FSA4480: probe failed on geni-i2c5@0x%02x\n", FSA_MAIN_ADDR);
+		rc = ENODEV;
+	}
 	IOLockUnlock(g_fsa.lock);
 	return rc;
 }
@@ -305,11 +361,14 @@ baldur_fsa4480_set_sbu(bool enable, bool reverse)
 		int prc = baldur_fsa4480_probe(NULL, NULL, NULL);
 		if (prc != 0) return prc;
 	}
-	int rc = fsa_ensure_init();
+	int rc = fsa_ensure_lock();
 	if (rc != 0) return rc;
 	IOLockLock(g_fsa.lock);
-	uint32_t saved[2];
-	bus_acquire_pins(saved);
+	rc = fsa_open_bus();
+	if (rc != 0) {
+		IOLockUnlock(g_fsa.lock);
+		return rc;
+	}
 
 	const uint8_t base_en = FSA_EN_DEV | FSA_EN_USB;
 	const uint8_t target_en = enable ? (base_en | FSA_EN_SBU) : base_en;
@@ -325,18 +384,29 @@ baldur_fsa4480_set_sbu(bool enable, bool reverse)
 	}
 	if (rc == 0) {
 		rc = fsa_write_reg(g_fsa.addr, FSA_REG_SW_SEL, target_sel);
-		if (rc == 0) g_fsa.cur_sel = target_sel;
 	}
 	if (rc == 0) {
 		rc = fsa_write_reg(g_fsa.addr, FSA_REG_SW_EN, target_en);
-		if (rc == 0) {
-			g_fsa.cur_en = target_en;
-			if (target_en & FSA_EN_SBU) delay(50);
+		if (rc == 0 && (target_en & FSA_EN_SBU)) {
+			delay(50);
+		}
+	}
+	/* Readback-verify hardware state. */
+	if (rc == 0) {
+		uint8_t rb_en = 0, rb_sel = 0;
+		if (fsa_read_reg(g_fsa.addr, FSA_REG_SW_EN, &rb_en) == 0 &&
+		    fsa_read_reg(g_fsa.addr, FSA_REG_SW_SEL, &rb_sel) == 0) {
+			g_fsa.cur_en = rb_en;
+			g_fsa.cur_sel = rb_sel;
+			if (rb_en != target_en || rb_sel != target_sel) {
+				rc = EIO;
+			}
+		} else {
+			rc = EIO;
 		}
 	}
 	printf("BALDUR FSA4480: set_sbu(en=%u rev=%u swap=%u) -> rc=%d (en=0x%02x sel=0x%02x)\n",
 	       enable ? 1u : 0u, reverse ? 1u : 0u, swap ? 1u : 0u, rc, g_fsa.cur_en, g_fsa.cur_sel);
-	bus_release_pins(saved);
 	IOLockUnlock(g_fsa.lock);
 	return rc;
 }

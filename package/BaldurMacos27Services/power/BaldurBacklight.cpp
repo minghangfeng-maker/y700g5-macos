@@ -85,6 +85,8 @@ volatile uint32_t gWriteCount = 0;
 volatile uint32_t gWriteErrors = 0;
 volatile uint64_t gRequest = 0;
 volatile uint32_t gCurrentLevel = kDefaultLevel;
+volatile uint32_t gPowerStateReq = 0;  // 0=none, 1=OFF, 2=ON
+IOTimerEventSource *gReqTimer = nullptr;
 
 inline volatile uint32_t *pinCtl(uint32_t pin) {
     return reinterpret_cast<volatile uint32_t *>(gTlmmVa + (uintptr_t)pin * kPinStride + kPinCtlOff);
@@ -269,27 +271,55 @@ class BaldurBacklight : public IOService {
     uint32_t level = kDefaultLevel, from = kDefaultLevel, to = kDefaultLevel;
     uint64_t startAbs = 0, periodAbs = 0;
     uint32_t setCount = 0;
+    bool displayOn = true;
 
     static inline const OSMetaClass *gAppleClass = nullptr;
     static inline bool gImpersonating = false;
 
     static uint64_t nowAbs() { return mach_absolute_time(); }
 
-    void applyCurrent(bool force = false) {
+    bool applyCurrent(bool force = false) {
         __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
-        (void)applyHardwareLevel(level, force);
+        if (!displayOn) return true;
+        return applyHardwareLevel(level, force, false);
+    }
+
+    void handlePower(bool on) {
+        fade->cancelTimeout();
+        if (!on) {
+            displayOn = false;
+            if (!applyHardwareLevel(0u, true, true)) {
+                /* Retry asynchronously if bit-bang I2C NACKed; never advance state on failure. */
+                __atomic_store_n(&gPowerStateReq, 1u, __ATOMIC_RELEASE);
+                if (reqTimer) reqTimer->setTimeoutMS(20);
+            }
+            return;
+        }
+        displayOn = true;
+        const uint32_t target = (level > 0u) ? level : (gInitLevel > 0 ? (uint32_t)gInitLevel : kDefaultLevel);
+        level = from = to = target;
+        if (!applyCurrent(true)) {
+            __atomic_store_n(&gPowerStateReq, 2u, __ATOMIC_RELEASE);
+            if (reqTimer) reqTimer->setTimeoutMS(20);
+        }
     }
 
     static void reqFired(OSObject *owner, IOTimerEventSource *) {
         BaldurBacklight *self = static_cast<BaldurBacklight *>(owner);
         if (!self) return;
+        const uint32_t p = __atomic_exchange_n(&gPowerStateReq, 0u, __ATOMIC_ACQ_REL);
+        if (p == 1u) {
+            self->handlePower(false);
+        } else if (p == 2u) {
+            self->handlePower(true);
+        }
         uint64_t r = __atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
         if (r >> 63) self->beginFade((uint32_t)((r >> 16) & 0xffffu), (uint32_t)(r & 0xffffu));
     }
 
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         BaldurBacklight *self = static_cast<BaldurBacklight *>(owner);
-        if (!self) return;
+        if (!self || !self->displayOn) return;
         const uint64_t elapsed = nowAbs() - self->startAbs;
         uint32_t next = self->to;
         if (elapsed < self->periodAbs) {
@@ -298,16 +328,22 @@ class BaldurBacklight : public IOService {
         }
         if (next != self->level) {
             self->level = next;
-            self->applyCurrent(false);
+            (void)self->applyCurrent(false);
         }
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
 
     void beginFade(uint32_t goal, uint32_t ms) {
         fade->cancelTimeout();
+        if (!displayOn) {
+            /* Display is OFF: remember latest requested target without lighting STR_EN. */
+            level = from = to = goal;
+            __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
+            return;
+        }
         if (ms == 0u) {
             level = from = to = goal;
-            applyCurrent(false);
+            (void)applyCurrent(false);
             return;
         }
         from = level;
@@ -409,6 +445,7 @@ public:
             __atomic_store_n(&gStage, -2, __ATOMIC_RELEASE);
             return false;
         }
+        __atomic_store_n(&gReqTimer, reqTimer, __ATOMIC_RELEASE);
         __atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
 
         setupBusPins();
@@ -482,15 +519,15 @@ OSMetaClassConstructorInit(BaldurBacklight, IOService, )
 OSDefineDefaultStructors(BaldurBacklight, IOService)
 
 extern "C" void baldur_backlight_sleep(bool dark) {
-    static uint32_t savedLevel = kDefaultLevel;
     if (!gTlmmVa || !gBusLock) return;
-    if (dark) {
-        const uint32_t cur = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
-        if (cur > 0u) savedLevel = cur;
-        (void)applyHardwareLevel(0u, true, true);
-    } else {
-        (void)applyHardwareLevel(savedLevel ? savedLevel : kDefaultLevel, true, false);
+    IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);
+    if (timer) {
+        __atomic_store_n(&gPowerStateReq, dark ? 1u : 2u, __ATOMIC_RELEASE);
+        timer->setTimeoutUS(1);
+        return;
     }
+    (void)applyHardwareLevel(dark ? 0u : (gInitLevel > 0 ? (uint32_t)gInitLevel : kDefaultLevel),
+                             true, dark);
 }
 
 extern "C" bool baldur_backlight_power(bool on) {

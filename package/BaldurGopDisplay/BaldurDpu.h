@@ -29,6 +29,8 @@ bool baldur_dpu_panel(void);
 bool baldur_dpu_wait(uint32_t iova, uint32_t limit_ms);
 bool baldur_dpu_ready(void);
 bool baldur_dpu_on_panel(void);
+bool baldur_dpu_confirm_panel(void);
+bool baldur_dpu_is_active_iova(uint32_t addr);
 void baldur_dpu_counts(uint64_t out[8]);
 
 void baldur_dpu_start(void);

@@ -608,14 +608,14 @@ static bool hostBaldurDataCommand (uint8_t lun, const uint8_t *cdb, unsigned len
           gStoreFirst, gStoreBlocks, lun, cdb, length, direction, bytes)) {
     return true;
   }
-  /* Strictly bounded LUN 4 boot_a write & cache sync for dual-boot / self-update. */
-  if (gBootAOpen && lun == 4u && cdb && length == 10u) {
+  /* Strictly bounded LUN 4 boot_a write (FUA=1 mandatory) & cache sync for dual-boot / self-update. */
+  if (__atomic_load_n (&gBootAOpen, __ATOMIC_ACQUIRE) && lun == 4u && cdb && length == 10u) {
     if (cdb[0] == 0x35u && direction == 0u && bytes == 0u &&
         !(cdb[1] | cdb[2] | cdb[3] | cdb[4] | cdb[5] | cdb[6] | cdb[7] | cdb[8] | cdb[9])) {
       return true;
     }
     if (cdb[0] == 0x2au && direction == 1u &&
-        (cdb[1] == 0x00u || cdb[1] == 0x08u) && cdb[6] == 0u && cdb[9] == 0u) {
+        cdb[1] == 0x08u && cdb[6] == 0u && cdb[9] == 0u) {
       const uint64_t lba = (uint64_t(cdb[2]) << 24) | (uint64_t(cdb[3]) << 16) |
                            (uint64_t(cdb[4]) << 8) | uint64_t(cdb[5]);
       const uint32_t blocks = (uint32_t(cdb[7]) << 8) | uint32_t(cdb[8]);
@@ -720,11 +720,19 @@ static IOReturn hostSyncCache (void)
 
 static bool hostBootAOpen (uint64_t first, uint64_t blocks)
 {
-  if (gBootAOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+  if (__atomic_load_n (&gBootAOpen, __ATOMIC_ACQUIRE) ||
+      !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   gBootAFirst = first;
   gBootABlocks = blocks;
   __atomic_store_n (&gBootAOpen, true, __ATOMIC_RELEASE);
   return true;
+}
+
+static void hostBootAClose (void)
+{
+  __atomic_store_n (&gBootAOpen, false, __ATOMIC_RELEASE);
+  gBootAFirst = 0;
+  gBootABlocks = 0;
 }
 
 static IOReturn hostWrite4kLun4BootA (uint64_t lba, uint32_t blocks, const void *src, bool fua)

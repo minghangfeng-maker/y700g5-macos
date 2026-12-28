@@ -12,6 +12,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOReturn.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
@@ -27,6 +28,7 @@ extern "C" {
 void native_legacy_gpu_complete(void *display, int status);
 uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
+boolean_t preemption_enabled(void);
 }
 
 namespace {
@@ -57,6 +59,7 @@ struct Slot {
 struct State {
     IOLock *lock;
     bool on, pending, presenting;
+    uint32_t powered;
     Frame frame;
     uint64_t prepareSeq, offeredSeq, restoredSeq, prepareAt;
     uint64_t *pages;
@@ -91,6 +94,7 @@ static void dpuActivate(uint32_t mode, bool explicitSysctl) {
     if (mode >= 2u && !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
         g.shown = g.previous = -1;
         g.mode = mode;
+        __atomic_store_n(&g.powered, 1u, __ATOMIC_RELEASE);
         g.panelW = (uint32_t)video.v_width;
         g.panelH = (uint32_t)video.v_height;
         if (!g.lock) g.lock = IOLockAlloc();
@@ -209,6 +213,8 @@ void toPanel() {
 }
 
 void releaseAll() {
+    /* Only release mapped IOSurface pages once hardware is confirmed back on GOP. */
+    if (!baldur_dpu_confirm_panel()) return;
     for (unsigned k = 0; k < kSlots; ++k) releaseSlot(g.slots[k]);
     g.previous = g.shown = -1;
 }
@@ -238,7 +244,11 @@ void present(const Frame &f) {
         g.stats[3]++;
         g.stats[4] += ns / 1000u;
         if (ns / 1000u > g.stats[5]) g.stats[5] = ns / 1000u;
-        if (rc) g.stats[6]++;
+        if (rc) {
+            g.stats[6]++;
+            fallback(f);
+            return;
+        }
     }
     const uint32_t iova = g.slots[slot].iova;
     if (!baldur_dpu_show(iova, (uint32_t)f.stride)) {
@@ -246,12 +256,12 @@ void present(const Frame &f) {
         return;
     }
     const bool latched = baldur_dpu_wait(iova, kLatchMs);
-    if (!latched && !baldur_dpu_ready()) {
-        releaseAll();
+    if (!latched) {
+        if (!baldur_dpu_ready()) releaseAll();
         fallback(f);
         return;
     }
-    g.previous = latched ? -1 : g.shown;
+    g.previous = -1;
     g.shown = slot;
     g.stats[1]++;
     native_legacy_gpu_complete(f.display, 0);
@@ -273,6 +283,28 @@ void present(const Frame &f) {
 void worker(void *, wait_result_t) {
     IOLockLock(g.lock);
     for (;;) {
+        if (!__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE)) {
+            Frame dropped = {};
+            bool hadPending = false;
+            if (g.pending) {
+                dropped = g.frame;
+                g.pending = false;
+                hadPending = true;
+            }
+            IOLockUnlock(g.lock);
+            if (!baldur_dpu_on_panel()) {
+                toPanel();
+            }
+            if (hadPending) {
+                native_legacy_gpu_complete(dropped.display, kIOReturnUnsupported);
+                if (dropped.memory) dropped.memory->release();
+            }
+            IOLockLock(g.lock);
+            if (!__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE)) {
+                IOLockSleep(g.lock, &g.frame, THREAD_UNINT);
+            }
+            continue;
+        }
         if (g.pending) {
             const Frame f = g.frame;
             g.pending = false;
@@ -340,7 +372,8 @@ extern "C" void baldur_dpu_start(void) {
 
 extern "C" void baldur_dpu_note_prepare(void) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        ml_at_interrupt_context() || !ml_get_interrupts_enabled()) {
+        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
+        ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
         return;
     }
     IOLockLock(g.lock);
@@ -351,28 +384,21 @@ extern "C" void baldur_dpu_note_prepare(void) {
 }
 
 extern "C" void baldur_dpu_power(bool on) {
-    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || !g.lock) return;
-    if (!on) {
-        Frame dropped = {};
-        bool hadPending = false;
-        IOLockLock(g.lock);
-        if (g.pending) {
-            dropped = g.frame;
-            g.pending = false;
-            hadPending = true;
-        }
-        IOLockUnlock(g.lock);
-        toPanel();
-        if (hadPending) {
-            native_legacy_gpu_complete(dropped.display, kIOReturnUnsupported);
-            if (dropped.memory) dropped.memory->release();
-        }
+    __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+        /* Worker exclusively owns all DPU registers/slots; wake without taking g.lock in PM context. */
+        thread_wakeup(&g.frame);
     }
 }
 
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                  uint32_t width, uint32_t height, uint32_t format) {
-    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || !display || !memory) return false;
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
+        !display || !memory ||
+        ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
+        return false;
+    }
     if ((format != kBgrx8888 || width != g.panelW || height != g.panelH || !baldur_dpu_ready()) &&
         baldur_dpu_on_panel()) {
         static uint32_t rejectLogged = 0;

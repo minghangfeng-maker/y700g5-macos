@@ -25,12 +25,11 @@ static const char policy_head[] =
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
 static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
-/* Idle CPU spin & dead-daemon suppressions (matching upstream UniXNU wuji BootWatchdogPolicy.c):
- * PerfPowerServices spins at 100% CPU in -[PLSMCMetricsAgent getAllKeys] when AppleSMC is absent;
- * coreduetd holds a big core; fskitd respawns every 10s; cameracaptured holds a GPU client. */
+/* Dead-daemon suppressions: PerfPowerServices is now served natively by BaldurAppleSmc.cpp
+ * (returning 0xb8 on GET_KEY_FROM_INDEX so Battery usage history works at 0% CPU); only suppress
+ * non-applicable daemons that respawn/spin on bare-metal SM8850P without camera/FSKit/duet. */
 static const char policy_idle_fix_jobs[] =
-    "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,"
-    "com.apple.perfpowermetricd,com.apple.coreduetd,"
+    "com.apple.coreduetd,"
     "com.apple.filesystems.fskitd,com.apple.cameracaptured";
 static const char policy_sshd_enabled[] = "<key>com.openssh.sshd</key><false/>";
 static const char policy_tail[] = "</dict></plist>\n";
@@ -101,13 +100,11 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     unsigned enabled = 0;
     unsigned idle_fix = 1;
     unsigned ssh_keep = 1;
-    unsigned force_write = 0;
     char jobs[256] = { 0 };
     char enable_jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_argn("baldur-idle-fix", &idle_fix, sizeof(idle_fix));
     PE_parse_boot_argn("baldur-ssh", &ssh_keep, sizeof(ssh_keep));
-    PE_parse_boot_argn("baldur-policy-force", &force_write, sizeof(force_write));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
     PE_parse_boot_arg_str("enable-jobs", enable_jobs, sizeof(enable_jobs));
 
@@ -171,15 +168,10 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     }
     struct open_args op = {
         .path = scratch,
-        .flags = O_WRONLY | O_CREAT | (force_write ? O_TRUNC : O_EXCL) | O_NOFOLLOW,
+        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
         .mode = 0644,
     };
-    error = open(p, &op, &result);
-    if (error == EEXIST && !force_write) {
-        error = 0;
-        goto clear_migrated;
-    }
-    if (error != 0) {
+    if ((error = open(p, &op, &result)) != 0) {
         goto done;
     }
     fd = result;
@@ -229,14 +221,22 @@ done:
             error = e;
         }
     }
-clear_migrated:
     if (!error) {
-        /* macOS 27.3 launchd ignores disabled.plist while disabled.migrated exists;
-         * remove any stale marker from older boots instead of creating one. */
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
-        if (copyout(marker, scratch, strlen(marker) + 1) == 0) {
-            struct unlink_args ua = { .path = scratch };
-            (void)unlink(p, &ua, &result);
+        error = copyout(marker, scratch, strlen(marker) + 1);
+        if (!error) {
+            struct open_args mark = {
+                .path = scratch,
+                .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+                .mode = 0644,
+            };
+            error = open(p, &mark, &result);
+            if (!error) {
+                struct close_args cl = { .fd = result };
+                error = sys_close(p, &cl, &result);
+            } else if (error == EEXIST) {
+                error = 0;
+            }
         }
     }
     baldur_watchdog_policy_status = error;

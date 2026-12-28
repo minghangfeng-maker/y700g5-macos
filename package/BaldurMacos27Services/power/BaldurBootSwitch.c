@@ -30,7 +30,8 @@
 
 extern kern_return_t thread_terminate(thread_t);
 
-extern int baldur_ufs_boota_init(uint64_t *out_first_lba, uint64_t *out_blocks) __attribute__((weak_import));
+extern int baldur_ufs_boota_init(int allow_write, uint64_t *out_first_lba, uint64_t *out_blocks) __attribute__((weak_import));
+extern void baldur_ufs_boota_close(void) __attribute__((weak_import));
 extern int baldur_ufs_boota_read(uint64_t rel_lba, uint32_t sectors, void *dst) __attribute__((weak_import));
 extern int baldur_ufs_boota_write(uint64_t rel_lba, uint32_t sectors, const void *src, int fua) __attribute__((weak_import));
 extern int baldur_ufs_boota_sync(void) __attribute__((weak_import));
@@ -96,11 +97,12 @@ boot_open(dev_t dev, int flags, int devtype __unused, struct proc *p __unused)
 		lck_mtx_unlock(&g_boot_lock);
 		return EBUSY;
 	}
+	const int allow_write = (flags & FWRITE) != 0 ? 1 : 0;
 	uint64_t first = 0, blocks = 0;
-	int rc = baldur_ufs_boota_init(&first, &blocks);
+	int rc = baldur_ufs_boota_init(allow_write, &first, &blocks);
 	if (rc != 0 || blocks == 0) {
 		lck_mtx_unlock(&g_boot_lock);
-		printf("[bootswitch] boot_a open rejected: GPT verification failed (rc=%d)\n", rc);
+		printf("[bootswitch] boot_a open rejected: dual-GPT verification failed (rw=%d rc=%d)\n", allow_write, rc);
 		return ENXIO;
 	}
 	g_boota_first_lba = first;
@@ -129,6 +131,9 @@ boot_close(dev_t dev, int flags __unused, int devtype __unused, struct proc *p _
 		if (src != 0) {
 			err = EIO;
 		}
+	}
+	if (baldur_ufs_boota_close) {
+		baldur_ufs_boota_close();
 	}
 	g_boota_header_ok = 0;
 	g_boota_dirty = 0;
@@ -232,7 +237,6 @@ boot_write(dev_t dev, struct uio *uio, int ioflag __unused)
 				err = EINVAL;
 				break;
 			}
-			g_boota_header_ok = 1;
 		}
 		int wrc = baldur_ufs_boota_write(rel_lba, secs, g_boot_buf, 1);
 		if (wrc != 0) {
@@ -240,6 +244,9 @@ boot_write(dev_t dev, struct uio *uio, int ioflag __unused)
 			       (unsigned long long)rel_lba, secs, wrc);
 			err = EIO;
 			break;
+		}
+		if (uoff == 0) {
+			g_boota_header_ok = 1;
 		}
 		g_boota_dirty = 1;
 		g_boota_written_bytes += chunk;

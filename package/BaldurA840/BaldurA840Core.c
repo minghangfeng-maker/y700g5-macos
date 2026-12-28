@@ -3271,10 +3271,12 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		gpu_clients[client].submits++;
 		gpu_clients[client].fence = (uint32_t)*fence;
 		gpu_clients[client].reset = false;
-		uint64_t gap;
-		absolutetime_to_nanoseconds(t0 - gpu_last_submit_abs, &gap);
-		if (gpu_last_submit_abs && gap >= 50ull * NSEC_PER_MSEC) {
-			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELAXED);
+		uint64_t gap = 0;
+		if (gpu_last_submit_abs) {
+			absolutetime_to_nanoseconds(t0 - gpu_last_submit_abs, &gap);
+		}
+		if (!gpu_last_submit_abs || gap >= 50ull * NSEC_PER_MSEC) {
+			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELEASE);
 			thread_wakeup(&gpu_dcvs_chan);
 		}
 		gpu_last_submit_abs = t0;
@@ -4001,10 +4003,17 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
 	bool deep_idle = false;
 	for (;;) {
+		const bool fast_wait = !deep_idle || __atomic_load_n(&gpu_dcvs_kick, __ATOMIC_ACQUIRE) != 0 ||
+		                       (int32_t)(gpu_seqno - gpu_retired()) > 0;
 		uint64_t deadline;
-		clock_interval_to_deadline(deep_idle ? 80u : DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(fast_wait ? DCVS_TICK_MS : 80u, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
-		thread_block(THREAD_CONTINUE_NULL);
+		if (!fast_wait && (__atomic_load_n(&gpu_dcvs_kick, __ATOMIC_ACQUIRE) != 0 ||
+		                   (int32_t)(gpu_seqno - gpu_retired()) > 0)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 		gpu_fault_check();
 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
 		uint64_t ns, since;

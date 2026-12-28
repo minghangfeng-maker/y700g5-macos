@@ -86,6 +86,7 @@ int boot_log_landed(uint32_t);
 boolean_t pmap_valid_page(ppnum_t);                                   // also memory adopted from below the span
 uint64_t arm_vm_dp_low(uint64_t *);
 bool wuji_dpu_ready(void);
+bool baldur_dpu_is_active_iova(uint32_t);
 int wuji_mdp_clock(enum wuji_mdp_user, uint32_t);
 int wuji_gpu_blocks(const uint64_t [2], uint64_t, const char **);
 int wuji_gpu_words(const uint64_t *, const uint32_t *, uint32_t);
@@ -427,7 +428,7 @@ int memory() {
     uint32_t outside = 0;                        // VIG_0 and 1, both rectangles, what they are told to fetch and what they do
     for (unsigned i = 0; i < 8; ++i) {
         const uint32_t fetched = rd(Mdss, Out::Vig0 + (i & 1) * 0x9000 + 0x1000 + (i >> 1 & 1) * 0x2000 + (i >> 2 ? 0x64 : 0x4c));
-        const bool inDpuSlot = tables && fetched >= 0x80000000u && fetched < 0x90000000u;
+        const bool inDpuSlot = tables && baldur_dpu_is_active_iova(fetched);
         outside += fetched && !inDpuSlot && (fetched < kSplash || fetched >= kTail);
     }
     WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes%s the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", gOut->block[0].at, gOut->block[0].bytes,
