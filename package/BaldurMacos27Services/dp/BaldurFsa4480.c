@@ -298,22 +298,56 @@ fsa_open_bus(void)
 }
 
 static int
+fsa_geni_xfer(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr)
+{
+	GeniI2c *g = &g_fsa.bus;
+	g->address = addr;
+	if (nr ? geni_i2c_start_read_bytes(g, w, nw, nr) : geni_i2c_start_write_bytes(g, w, nw)) {
+		return EBUSY;
+	}
+	int res = GeniPending;
+	for (unsigned stage = 0; stage < 3u && res == GeniPending; stage++) {
+		for (unsigned i = 0; i < 1000u && res == GeniPending; i++) {
+			res = geni_i2c_poll(g);
+			if (res == GeniPending) {
+				delay(20);
+			}
+		}
+		if (res == GeniPending) {
+			res = geni_i2c_timeout(g);
+		}
+	}
+	if (res == GeniDone) {
+		for (unsigned i = 0; i < nr; i++) {
+			r[i] = (uint8_t)(g->rx >> (8u * i));
+		}
+		return 0;
+	}
+	uint32_t late = fsa_rd(g_fsa.se, GENI_M_IRQ_STATUS);
+	for (unsigned t = 0; t < 50u && !((late | g->error_status) & GENI_M_CMD_DONE); t++) {
+		delay(20);
+		late |= fsa_rd(g_fsa.se, GENI_M_IRQ_STATUS);
+	}
+	fsa_wr(g_fsa.se, GENI_M_IRQ_CLEAR, 0xffffffffu);
+	printf("BALDUR FSA4480: geni-i2c5@0x%02x xfer failed: err=%u irq=%#x late=%#x\n",
+	       addr, g->error, g->error_status, late);
+	return (g->error == GeniErrTimeout) ? ETIMEDOUT : EIO;
+}
+
+static int
 fsa_read_reg(uint8_t addr, uint8_t reg, uint8_t *val)
 {
 	uint8_t out = 0;
-	const uint32_t m_irq = geni_i2c_read(&g_fsa.bus, addr, reg, &out, 1u);
-	if (m_irq != 0u) {
-		return EIO;
-	}
-	if (val) *val = out;
-	return 0;
+	int rc = fsa_geni_xfer(addr, &reg, 1u, &out, 1u);
+	if (rc == 0 && val) *val = out;
+	return rc;
 }
 
 static int
 fsa_write_reg(uint8_t addr, uint8_t reg, uint8_t val)
 {
-	const uint32_t m_irq = geni_i2c_write(&g_fsa.bus, addr, reg, &val, 1u);
-	return (m_irq == 0u) ? 0 : EIO;
+	const uint8_t buf[2] = { reg, val };
+	return fsa_geni_xfer(addr, buf, 2u, NULL, 0u);
 }
 
 int
