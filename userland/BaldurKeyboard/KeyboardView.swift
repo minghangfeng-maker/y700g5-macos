@@ -154,6 +154,14 @@ final class KeyboardContentView: NSVisualEffectView {
     private var candidates: [MecabraCandidateItem] = []
 
     // UI containers
+    private let axBanner = KeyButton(
+        title: "⚠️ 点此开启「辅助功能」权限，开启后即可输入到备忘录并自动弹出 →",
+        fontSize: 13,
+        functionKey: false,
+        accent: true
+    )
+    private var axBannerHeight: NSLayoutConstraint!
+    private var axPollTimer: Timer?
     private let headerBar = NSView()
     private let compositionLabel = NSTextField(labelWithString: "")
     private let candidateScroll = NSScrollView()
@@ -178,11 +186,41 @@ final class KeyboardContentView: NSVisualEffectView {
 
         setupLayout()
         rebuildBody()
+        startAccessibilityWatcher()
+    }
+
+    deinit {
+        axPollTimer?.invalidate()
+    }
+
+    private func startAccessibilityWatcher() {
+        axBanner.onTap = {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        updateAccessibilityBanner()
+        axPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.updateAccessibilityBanner()
+        }
+    }
+
+    private func updateAccessibilityBanner() {
+        let trusted = AXIsProcessTrusted()
+        axBanner.isHidden = trusted
+        axBannerHeight.constant = trusted ? 0 : 34
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     private func setupLayout() {
+        axBanner.translatesAutoresizingMaskIntoConstraints = false
+        axBanner.layer?.cornerRadius = 10
+        axBanner.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        addSubview(axBanner)
+
         // Top bar: drag pill + composition preview + candidate bar + quick dismiss
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(headerBar)
@@ -223,8 +261,14 @@ final class KeyboardContentView: NSVisualEffectView {
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bodyContainer)
 
+        axBannerHeight = axBanner.heightAnchor.constraint(equalToConstant: AXIsProcessTrusted() ? 0 : 34)
         NSLayoutConstraint.activate([
-            headerBar.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            axBanner.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            axBanner.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            axBanner.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            axBannerHeight,
+
+            headerBar.topAnchor.constraint(equalTo: axBanner.bottomAnchor, constant: 4),
             headerBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             headerBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             headerBar.heightAnchor.constraint(equalToConstant: 56),

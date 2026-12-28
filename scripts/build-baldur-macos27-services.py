@@ -30,11 +30,9 @@ def main() -> None:
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     c_record = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
 
-    aks_dir = framework / "drivers/AppleKeyStoreState"
     aes_dir = framework / "drivers/SoftwareAES"
-    for d in (aks_dir, aes_dir):
-        if not d.is_dir():
-            raise SystemExit(f"Initialize framework submodule before build: {d}")
+    if not aes_dir.is_dir():
+        raise SystemExit(f"Initialize framework submodule before build: {aes_dir}")
 
     output = tree / "build/baldur-macos27-services"
     output.mkdir(parents=True, exist_ok=True)
@@ -145,11 +143,11 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     audio_dir = svc_dir / "audio"
     wifi_vendor = device / "package/BaldurWifi/vendor"
     touch_dir = device / "package/BaldurTouch"
-    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, dp_dir, audio_dir, wifi_vendor, touch_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, dp_dir, audio_dir, wifi_vendor, touch_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
-        (aks_dir / "NativeKeyStoreEvents.cpp", [], False),
+        (svc_dir / "BaldurKeyStore.cpp", [], False),
+        (svc_dir / "BaldurFairPlayIdentity.cpp", [], False),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"], False),
-        (svc_dir / "AppleKeyStoreHooks.cpp", [], False),
         (svc_dir / "BaldurEthernet.cpp", [], False),
         (svc_dir / "BaldurAddonFw.cpp", [], False),
         (svc_dir / "BaldurSysCfg.cpp", [], False),
@@ -197,7 +195,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (svc_dir / "Macos27Services.cpp", [], False),
     ]
     deferred_names = {
-        "NativeKeyStoreEvents.cpp",
+        "BaldurKeyStore.cpp",
         "NativeAES.cpp",
         "NativeSoftGpu.cpp",
         "BaldurSysCfg.cpp",

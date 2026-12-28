@@ -18,12 +18,13 @@
 #include "BaldurAddonFw.h"
 
 extern kmod_info_t g_kernel_kmod_info;
-extern "C" void baldur_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
+extern "C" void baldur_aks_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurKeyStore.cpp");
 extern "C" void baldur_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
 extern "C" void baldur_soft_gpu_meta_init(void) __asm__("__GLOBAL__sub_I_NativeSoftGpu.cpp") __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" IOService *native_soft_gpu_allocate(void) __attribute__((weak_import));
+extern "C" void baldur_fp_publish_platform_properties(void);
 extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void baldur_syscfg_probe(void);
 extern "C" void minimal_appleacm_probe(void);
@@ -296,6 +297,9 @@ extern "C" void native_baldur_services_start(void)
     /* Pre-cache A840v2 firmware blobs from NGPUADD2 synchronously before launchd
      * invokes native_gpu_addon_release() and frees /chosen/memory-map/GpuAddon. */
     (void)baldur_addon_fw_precache_a840();
+
+    /* Publish deterministic root serial-number / mlb-serial-number for apsd/akd/App Store. */
+    baldur_fp_publish_platform_properties();
 
     /* 1. Load IOCryptoAcceleratorFamily so IOAESAccelerator metaclass is live. */
     OSReturn aesLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");

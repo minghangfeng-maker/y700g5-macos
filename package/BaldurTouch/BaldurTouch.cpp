@@ -1616,7 +1616,11 @@ void touchWorker(void *, wait_result_t)
     baldurtouch::NativeRouter nativeRouter;
     baldurtouch::nativeReset(nativeRouter);
     constexpr uint64_t kNativeMoveMinMs = 8u;  // 120 Hz pacing (8.33 ms/frame)
+    constexpr unsigned kNoiseFloodThreshold = 7u;  // >=7 simultaneous contacts = charger/ESD noise flood
+    constexpr uint64_t kNoiseCooldownMs = 120u;
     uint64_t lastNativeMoveMs = 0u;
+    uint64_t noiseSuppressUntilMs = 0u;
+    uint32_t noiseFloodCount = 0u;
 
     bool hadContacts = false;
     uint64_t lastPacketMs = 0;
@@ -1710,6 +1714,34 @@ void touchWorker(void *, wait_result_t)
                         legContacts[count] = baldurtouch::GestureContact{uint8_t(rawId + 1u), lp.x, lp.y};
                         natContacts[count] = baldurtouch::NativeContact{uint8_t(rawId + 1u), isPalm, lp.x, lp.y};
                         ++count;
+                    }
+
+                    // Suppress charger/ESD ghost-touch floods (>=7 simultaneous touches)
+                    // so plugging a power bank or noisy adapter never injects phantom clicks.
+                    if (count >= kNoiseFloodThreshold) {
+                        noiseSuppressUntilMs = now + kNoiseCooldownMs;
+                        ++noiseFloodCount;
+                        if (noiseFloodCount <= 8u || (noiseFloodCount % 64u) == 0u) {
+                            IOLog("BALDUR Touch: noise flood suppressed (count=%u total=%u)\n",
+                                  count, noiseFloodCount);
+                        }
+                        if (hadContacts) {
+                            hadContacts = false;
+                            if (nativeDigitizer) {
+                                baldurtouch::NativeOut cout;
+                                baldurtouch::nativeCancel(nativeRouter, cout);
+                                emitNativeReports(hidDev, reportDesc, reportBytes, cout, totalReports);
+                            } else {
+                                baldurtouch::GestureOut gout;
+                                baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, gout);
+                                emitGestureReports(hidDev, reportDesc, reportBytes, gout, totalReports);
+                            }
+                            gTouchReports = totalReports;
+                        }
+                        continue;
+                    }
+                    if (now < noiseSuppressUntilMs) {
+                        continue;
                     }
 
                     if (nativeDigitizer) {

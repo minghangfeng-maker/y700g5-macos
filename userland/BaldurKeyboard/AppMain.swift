@@ -95,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func keyboardSizeForScreen(_ screen: NSScreen) -> NSSize {
         let vf = screen.visibleFrame
         let w = min(max(vf.width * 0.72, 640), 960)
-        let h = min(max(vf.height * 0.34, 286), 340)
+        let h = min(max(vf.height * 0.36, 310), 368)
         return NSSize(width: floor(w), height: floor(h))
     }
 
