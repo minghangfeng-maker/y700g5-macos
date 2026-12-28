@@ -1,0 +1,43 @@
+name: Baldur Touch Keyboard (arm64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+
+      - name: Compile BaldurKeyboard.app (arm64)
+        run: |
+          set -euo pipefail
+          APP="out/BaldurKeyboard.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp userland/BaldurKeyboard/Info.plist "${APP}/Contents/Info.plist"
+          swiftc -O \
+            -target arm64-apple-macos15.0 \
+            -framework Cocoa \
+            -framework ApplicationServices \
+            userland/BaldurKeyboard/T9Engine.swift \
+            userland/BaldurKeyboard/MecabraBridge.swift \
+            userland/BaldurKeyboard/KeySender.swift \
+            userland/BaldurKeyboard/KeyboardView.swift \
+            userland/BaldurKeyboard/AppMain.swift \
+            -o "${APP}/Contents/MacOS/BaldurKeyboard"
+          codesign --force --sign - --identifier org.baldur.keyboard "${APP}"
+          file "${APP}/Contents/MacOS/BaldurKeyboard"
+          tar -czf out/baldur-keyboard-arm64.tar.gz -C out BaldurKeyboard.app
+          shasum -a 256 out/baldur-keyboard-arm64.tar.gz
+
+      - name: Upload BaldurKeyboard.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-keyboard-arm64
+          path: out/baldur-keyboard-arm64.tar.gz
+          retention-days: 14
