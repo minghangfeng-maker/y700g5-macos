@@ -999,13 +999,7 @@ extern "C" void baldur_gop_display_report(void)
            native_legacy_direct[9], native_legacy_direct[10], native_legacy_direct[11],
            native_legacy_direct[12], native_legacy_direct[13],
            native_legacy_surfaces[0], native_legacy_surfaces[1]);
-    /* Whether prepare_scanout() is actually pacing the copy. counters holds the two INTF frame
-     * values it last saw: if they never differ, the window it reads is not the one this display
-     * advances, and the wait has switched itself off (disabled=1). */
-    printf("BALDUR GopDisplay: scanoutwait counters=%u/%u valid=%u disabled=%u misses=%u\n",
-           (unsigned)gScanoutCounter[0], (unsigned)gScanoutCounter[1],
-           (unsigned)gScanoutCounterValid, (unsigned)gScanoutDisabled,
-           (unsigned)gScanoutMisses);
+    /* Legacy 0x0ae01000 INTF scanout-wait path removed on TB323FU (SM8850P). */
     {
         uint64_t lastNs = 0, maxNs = 0, sumNs = 0;
         const uint64_t cnt = gCopyCount;
