@@ -286,7 +286,8 @@ class BaldurBacklight : public IOService {
     bool applyCurrent(bool force = false) {
         __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
         if (!displayOn) return true;
-        return applyHardwareLevel(level, force, false);
+        /* Cut STR_EN when macOS Display Sleep explicitly requests brightness == 0. */
+        return applyHardwareLevel(level, force, level == 0u);
     }
 
     void schedulePowerRetry(uint32_t reqCode, uint32_t reqGen) {
@@ -526,7 +527,12 @@ public:
             return kIOReturnSuccess;
         }
         setCount++;
-        if (setCount <= 12u || (setCount % 100u) == 0u) {
+        if (goal == 0u) {
+            printf("BALDUR Backlight: display sleep goal=0 ms=%u (writes=%u errs=%u)\n",
+                   ms,
+                   __atomic_load_n(&gWriteCount, __ATOMIC_RELAXED),
+                   __atomic_load_n(&gWriteErrors, __ATOMIC_RELAXED));
+        } else if (setCount <= 12u || (setCount % 100u) == 0u) {
             printf("BALDUR Backlight: set #%u goal=%u ms=%u (writes=%u errs=%u)\n",
                    setCount, goal, ms,
                    __atomic_load_n(&gWriteCount, __ATOMIC_RELAXED),

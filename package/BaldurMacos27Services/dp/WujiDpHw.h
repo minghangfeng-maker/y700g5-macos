@@ -237,8 +237,7 @@ struct Out {
         }
         if (!clockOn(Dispcc, kCcDptx0AuxCbcr)) return fail("AUX clock", rd(Dispcc, kCcDptx0AuxCbcr));
 
-        const uint32_t resets[3] = {rd(GccPhy, 0x0), rd(GccPhy, 0x4), rd(GccPhy, 0x8)};   // USB3_PHY, USB3PHY_PHY, USB3_DP_PHY
-        if ((resets[0] | resets[1] | resets[2]) & 1) return fail("the PHY is held in reset", resets[0], resets[1], resets[2]);
+        /* Power on GCC_USB3_PHY_GDSC BEFORE releasing QMP combo PHY resets (matches Linux phy-qcom-qmp-combo). */
         const uint32_t at = kGccUsb3PhyGdsc & 0xfff, gdscr = rd(GccPhy, at), cfg = rd(GccPhy, at + 4);
         const pmic::Block domain = pmic::domain(gdscr, cfg);
         if ((domain && domain != pmic::BlockDomain) || (gdscr & 2)) return fail("PHY domain is not ours to hold", gdscr, cfg);
@@ -246,6 +245,17 @@ struct Out {
             set(GccPhy, at, 1, 0);
             if (!wait(GccPhy, at + 4, 1u << 16, 1u << 16, 2000, 10) || !wait(GccPhy, at, kGdscPwrOnBit, kGdscPwrOnBit, 2000, 10))
                 return fail("PHY domain", rd(GccPhy, at), rd(GccPhy, at + 4));
+        }
+        /* TB323FU bootloader leaves GCC_USB3_PHY_PRIM_BCR (0x0) asserted when USB3 is unused;
+         * journaled set() releases PHY/common BCRs and automatically restores them on undo(). */
+        const uint32_t resets[3] = {rd(GccPhy, 0x0), rd(GccPhy, 0x4), rd(GccPhy, 0x8)};   // USB3_PHY, USB3PHY_PHY, USB3_DP_PHY
+        if (resets[1] & 1u) return fail("USB3PHY_PHY is held in reset", resets[0], resets[1], resets[2]);
+        if (resets[0] & 1u) set(GccPhy, 0x0, 1u, 0u);
+        if (resets[2] & 1u) set(GccPhy, 0x8, 1u, 0u);
+        if ((resets[0] | resets[2]) & 1u) {
+            delay(20);
+            const uint32_t after0 = rd(GccPhy, 0x0), after2 = rd(GccPhy, 0x8);
+            if ((after0 | after2) & 1u) return fail("PHY reset did not release", after0, resets[1], after2);
         }
         set(Tcsr, kTcsrUsb3Clkref & 0xfff, 1, 1);
         if (!clockOn(GccUsb, kGccUsb3AuxCbcr & 0xfff)) return fail("PHY AUX clock", rd(GccUsb, kGccUsb3AuxCbcr & 0xfff));

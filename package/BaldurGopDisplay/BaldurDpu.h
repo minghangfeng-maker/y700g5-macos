@@ -3,9 +3,9 @@
  * Zero-copy hardware scanout (ported from UniXNU/wuji WujiDpu.{h,c} + WujiDpuPresent.cpp,
  * extended for TB323FU dual-DSI video mode INTF_1 + INTF_2 and optional split-CTL).
  *
- * Boot-arg: baldur-dpu=<0|1|2|3> (default 2)
+ * Boot-arg: baldur-dpu=<0|1|2|3> (default 1)
  *   0 = disabled
- *   1 = read-only DPU v13.0 + apps SMMU SID 0x800 survey only
+ *   1 = read-only DPU v13.0 survey only (safe default; activate scanout via sysctl kern.baldur_dpu=2)
  *   2 = survey + zero-copy DPU hardware scanout (automatic fallback to CPU copy)
  *   3 = diagnostic: scanout without waiting for GPU fence
  */

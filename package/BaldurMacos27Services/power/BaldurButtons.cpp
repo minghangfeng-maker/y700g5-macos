@@ -14,8 +14,8 @@
 // Read-only polling (20 ms active / 50 ms idle) avoids shared SPMI/PDC interrupt storms.
 // Publishes a standard HID 1.11 Consumer Control device (Usage Page 0x0C, Usage 0x01) via
 // BaldurHidDevice so macOS IOHIDEventDriver handles Volume Up (0xE9) & Volume Down (0xEA) natively.
-// Power key (0x30) HID reporting is gated behind baldur-buttons-power=1 (default 0 until system
-// sleep is implemented, while still logging hardware presses).
+// Power key (0x30) HID reporting defaults ON (baldur-buttons-power=1, with ADT sleep-disabled=1
+// preventing unsafe system suspend; pass baldur-buttons-power=0 to gate HID power events).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -246,7 +246,7 @@ void buttonsWorker(void *, wait_result_t) {
         return;
     }
 
-    unsigned reportPower = 0u;
+    unsigned reportPower = 1u;
     (void)PE_parse_boot_argn("baldur-buttons-power", &reportPower, sizeof(reportPower));
 
     uint8_t lastPon = 0;

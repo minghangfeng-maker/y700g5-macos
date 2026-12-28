@@ -65,7 +65,6 @@ extern void sm8850_apps_smmu_unlock(void);
 #define SC_SMMU_BYTES     0x100000u
 #define SC_SMR_VALID      (1u << 31)
 #define SC_FSR_FAULT      (0x1feu | (1u << 30) | (1u << 31))
-#define SC_ACTLR          0x1u
 #define SC_TABLE_PAGES    256u
 #define SC_SLOT_BASE      0x80000000u
 #define SC_SLOT_BYTES     (32u << 20)
@@ -112,7 +111,7 @@ static vm_offset_t dpu_va;
 uint32_t
 baldur_dpu_mode(void)
 {
-	uint32_t mode = 2u; /* Default ON: survey + zero-copy scanout (safe auto-fallback) */
+	uint32_t mode = 1u; /* Safe default: read-only DPU survey (opt in via baldur-dpu=2 or sysctl kern.baldur_dpu=2) */
 	PE_parse_boot_argn("baldur-dpu", &mode, sizeof(mode));
 	return mode;
 }
@@ -129,12 +128,6 @@ dpu_wr(uint32_t off, uint32_t v)
 	*(volatile uint32_t *)(dpu_va + off) = v;
 }
 
-static inline uint32_t
-io_rd(vm_offset_t va, uint32_t off)
-{
-	return *(volatile uint32_t *)(va + off);
-}
-
 static bool
 dpu_mapped(void)
 {
@@ -142,95 +135,6 @@ dpu_mapped(void)
 		dpu_va = dpu_map(DPU_MDSS_PA, DPU_MDSS_LEN);
 	}
 	return dpu_va != 0;
-}
-
-static uint64_t
-phys_rd64(uint64_t pa)
-{
-	vm_offset_t va = dpu_map(pa & ~0xfffull, 0x1000u);
-	if (!va) {
-		return 0;
-	}
-	const uint64_t v = *(volatile uint64_t *)(va + (pa & 0xff8u));
-	ml_io_unmap(va & ~(vm_offset_t)PAGE_MASK, PAGE_SIZE);
-	return v;
-}
-
-static uint64_t
-dpu_walk(uint64_t ttbr, uint32_t tcr, uint64_t iova)
-{
-	const unsigned t0sz = tcr & 0x3fu, bits = 64u - t0sz;
-	unsigned level = bits > 39u ? 0u : bits > 30u ? 1u : 2u;
-	uint64_t table = ttbr & 0x0000fffffffff000ull;
-	if (((tcr >> 14) & 3u) != 0u) {
-		return ~0ull;
-	}
-	for (; level <= 3u; level++) {
-		const unsigned shift = 12u + 9u * (3u - level);
-		const uint64_t d = phys_rd64(table + 8u * ((iova >> shift) & 0x1ffu));
-		if ((d & 1u) == 0u) {
-			return ~0ull;
-		}
-		if (level < 3u && (d & 2u) == 0u) {
-			return (d & 0x0000fffffffff000ull & ~((1ull << shift) - 1ull)) |
-			       (iova & ((1ull << shift) - 1ull));
-		}
-		if (level == 3u) {
-			return (d & 0x0000fffffffff000ull) | (iova & 0xfffu);
-		}
-		table = d & 0x0000fffffffff000ull;
-	}
-	return ~0ull;
-}
-
-static void
-dpu_smmu_dump(uint64_t fetch, uint64_t fb)
-{
-	vm_offset_t smmu = dpu_map(DPU_SMMU_PA, SC_SMMU_BYTES);
-	if (!smmu) {
-		printf("BALDUR DPU: apps SMMU not mapped\n");
-		return;
-	}
-	const uint32_t id0 = io_rd(smmu, 0x20u), id1 = io_rd(smmu, 0x24u), nsmr = id0 & 0xffu;
-	const uint32_t s2banks = (id1 >> 16) & 0xffu, nbanks = id1 & 0xffu;
-	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
-	const uint64_t numpage = 1ull << (((id1 >> 28) & 7u) + 1u);
-	printf("BALDUR DPU: SMMU id0=%08x id1=%08x nsmr=%u nbanks=%u s2banks=%u\n",
-	       id0, id1, nsmr, nbanks, s2banks);
-	bool any = false;
-	for (unsigned i = 0; i < nsmr; i++) {
-		const uint32_t smr = io_rd(smmu, 0x800u + 4u * i);
-		if (!(smr & SC_SMR_VALID) || ((DPU_SID ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) {
-			continue;
-		}
-		any = true;
-		const uint32_t s2cr = io_rd(smmu, 0xc00u + 4u * i);
-		const uint32_t type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
-		printf("BALDUR DPU: SMMU SMR %u %08x (id %#x mask %#x) S2CR %08x (type %u bank %u)\n",
-		       i, smr, smr & 0x7fffu, (smr >> 16) & 0x7fffu, s2cr, type, cb);
-		const uint64_t cb_off = numpage * page + cb * page;
-		if (type != 0u || cb < s2banks || cb >= nbanks || cb_off + 0x1000u > SC_SMMU_BYTES) {
-			continue;
-		}
-		const uint32_t cbar = io_rd(smmu, (uint32_t)(page + 4u * cb));
-		const uint32_t cba2r = io_rd(smmu, (uint32_t)(page + 0x800u + 4u * cb));
-		const uint32_t sctlr = io_rd(smmu, (uint32_t)cb_off);
-		const uint32_t tcr = io_rd(smmu, (uint32_t)cb_off + 0x30u);
-		const uint64_t ttbr0 = io_rd(smmu, (uint32_t)cb_off + 0x20u) |
-		                       ((uint64_t)io_rd(smmu, (uint32_t)cb_off + 0x24u) << 32);
-		printf("BALDUR DPU: SMMU bank %u: cbar %08x cba2r %08x sctlr %08x actlr %08x tcr %08x ttbr0 %#llx fsr %08x\n",
-		       cb, cbar, cba2r, sctlr, io_rd(smmu, (uint32_t)cb_off + 4u), tcr,
-		       (unsigned long long)ttbr0, io_rd(smmu, (uint32_t)cb_off + 0x58u));
-		if ((sctlr & 1u) && fetch) {
-			const uint64_t pa = dpu_walk(ttbr0, tcr, fetch);
-			printf("BALDUR DPU: SMMU walk %#llx -> %#llx (fb %#llx)\n",
-			       (unsigned long long)fetch, (unsigned long long)pa, (unsigned long long)fb);
-		}
-	}
-	if (!any) {
-		printf("BALDUR DPU: no SMMU SMR match for SID %#x (of %u)\n", DPU_SID, nsmr);
-	}
-	ml_io_unmap(smmu, SC_SMMU_BYTES);
 }
 
 void
@@ -287,9 +191,8 @@ baldur_dpu_probe(uint64_t fb)
 		       n, dpu_rd(i + INTF_TIMING_EN), dpu_rd(i + INTF_FRAME_COUNT),
 		       dpu_rd(i + INTF_LINE_COUNT), dpu_rd(i + INTF_AUTOREFRESH));
 	}
-	if (baldur_dpu_mode() >= 2u) {
-		dpu_smmu_dump(fetch_addr, fb);
-	}
+	(void)fb;
+	(void)fetch_addr;
 }
 
 /* ---------------- Zero-copy hardware scanout ---------------- */
@@ -564,7 +467,12 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const uint32_t nbanks = id1 & 0xffu, s2banks = (id1 >> 16) & 0xffu;
 	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
 	const uint64_t numpage = 1ull << (((id1 >> 28) & 7u) + 1u);
-	bool bank_used[128] = { false };
+	if (!nbanks || nbanks > 128u || nsmr > 128u || (id1 & (1u << 31)) != 0u ||
+	    numpage > 128ull || (numpage + nbanks) * page > SC_SMMU_BYTES) {
+		sm8850_apps_smmu_unlock();
+		printf("BALDUR DPU: scanout: unsupported SMMU geometry id0=%08x id1=%08x\n", id0, id1);
+		return ENODEV;
+	}
 	uint8_t bank_refs[128] = { 0 };
 	unsigned smr_matches = 0;
 	sc.smr = ~0u;
@@ -574,7 +482,6 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 			continue;
 		}
 		if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < nbanks && (s2cr & 0xffu) < 128u) {
-			bank_used[s2cr & 0xffu] = true;
 			if (bank_refs[s2cr & 0xffu] < 255u) bank_refs[s2cr & 0xffu]++;
 		}
 		if (((DPU_SID ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) {
@@ -604,48 +511,24 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const uint32_t was_sctlr = sc_rd(sc.cb_off), was_actlr = sc_rd(sc.cb_off + 4u);
 	const uint32_t was_cbar = sc_rd((uint32_t)(page + 4u * sc.bank));
 	const uint32_t was_cba2r = sc_rd((uint32_t)(page + 0x800u + 4u * sc.bank));
+	printf("BALDUR DPU: scanout SMMU bank %u: smr=%u s2cr=%08x cbar=%08x cba2r=%08x sctlr=%08x actlr=%08x\n",
+	       sc.bank, sc.smr, sc.panel_s2cr, was_cbar, was_cba2r, was_sctlr, was_actlr);
+	if (((was_cbar >> 16) & 3u) != 1u || (was_cba2r & 1u) == 0u) {
+		sm8850_apps_smmu_unlock();
+		printf("BALDUR DPU: scanout: bank %u not stage-1 AArch64 (cbar=%08x cba2r=%08x)\n",
+		       sc.bank, was_cbar, was_cba2r);
+		return ENODEV;
+	}
 	if (was_sctlr & 1u) {
 		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: bank %u already translating (sctlr %08x)\n", sc.bank, was_sctlr);
 		return ENODEV;
 	}
 
-	/* Pick an unused ASID starting at 192..255 (disjoint from Wi-Fi/USB defaults),
-	 * falling back to 1..191 only if exhausted. Protected by sm8850_apps_smmu_lock(). */
-	uint64_t asid_used[4] = { 0, 0, 0, 0 };
-	for (unsigned b = s2banks; b < nbanks && b < 128u; b++) {
-		const uint64_t off = numpage * page + b * page;
-		if (b == sc.bank || !bank_used[b] || off + 0x1000u > SC_SMMU_BYTES) {
-			continue;
-		}
-		if (!(sc_rd((uint32_t)off) & 1u)) {
-			continue;
-		}
-		const uint32_t used = sc_rd((uint32_t)off + 0x24u) >> 16;
-		if (used < 256u) {
-			asid_used[used / 64u] |= 1ull << (used % 64u);
-		}
-	}
-	unsigned asid = 256u;
-	for (unsigned cand = 192u; cand < 256u; cand++) {
-		if (!((asid_used[cand / 64u] >> (cand % 64u)) & 1u)) {
-			asid = cand;
-			break;
-		}
-	}
-	if (asid == 256u) {
-		for (unsigned cand = 1u; cand < 192u; cand++) {
-			if (!((asid_used[cand / 64u] >> (cand % 64u)) & 1u)) {
-				asid = cand;
-				break;
-			}
-		}
-	}
-	if (asid == 256u) {
-		sm8850_apps_smmu_unlock();
-		printf("BALDUR DPU: scanout: no free ASID\n");
-		return EBUSY;
-	}
+	/* Never scan other unowned/Gunyah context banks! Reuse this bank's existing
+	 * ASID if already non-zero, otherwise assign reserved DPU ASID 240 (192..255). */
+	const uint32_t existing_asid = (sc_rd(sc.cb_off + 0x24u) >> 16) & 0xffu;
+	const unsigned asid = (existing_asid >= 192u && existing_asid <= 255u) ? existing_asid : 240u;
 
 	/* 4. Allocate 1 MiB contiguous page-table pool and identity-map panel framebuffer. */
 	if (!sc.tva && kmem_alloc_contig(kernel_map, &sc.tva, SC_TABLE_PAGES * 0x1000u, PAGE_MASK, 0, 0,
@@ -688,7 +571,7 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const uint32_t f0 = dpu_rd(intf_base + INTF_FRAME_COUNT);
 	const uint32_t l0 = dpu_rd(intf_base + INTF_LINE_COUNT);
 	const uint32_t tear0 = dpu_rd(intf_base + INTF_TEAR_LINE);
-	sc_wr(sc.cb_off + 4u, SC_ACTLR);
+	/* Preserve bootloader ACTLR (do not force CPRE bit 0 on MMU-500). */
 	sc.ctx = (ArmSmmu4KContextConfig){
 		.lower = &sc.tcfg,
 		.upper = NULL,

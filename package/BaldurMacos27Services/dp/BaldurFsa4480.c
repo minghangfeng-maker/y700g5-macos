@@ -60,6 +60,18 @@ extern void ml_io_unmap(vm_offset_t, vm_size_t);
 #define FSA_GSI_EVENT_EN  0xe18u
 #define FSA_DMA_GEN_CFG   0xe30u
 
+/* Opt-in TLMM GPIO 52/53 fallback (baldur-fsa-bb=1, default 0) used ONLY when SE5
+ * hardware reports GENI_IF_DISABLE_RO=1 (GSI-only mode, pending M7.13 GPI DMA I2C). */
+#define FSA_TLMM_PA       0x0f100000u
+#define FSA_TLMM_LEN      0x00036000u
+#define FSA_PIN_OFF(p)    ((uint32_t)(p) * 0x1000u)
+#define FSA_CTL_OFF       0x0u
+#define FSA_IO_OFF        0x4u
+#define FSA_CTL_PULL_UP   3u
+#define FSA_CTL_OE        (1u << 9)
+#define FSA_CTL_EGPIO_PR  (1u << 11)
+#define FSA_CTL_EGPIO_EN  (1u << 12)
+
 /* FSA4480 main DP-port address & register map (Linux drivers/usb/typec/mux/fsa4480.c) */
 #define FSA_MAIN_ADDR     0x43u
 #define FSA_REG_DEV_ID    0x00u
@@ -77,8 +89,10 @@ static struct {
 	vm_offset_t vote;
 	vm_offset_t gcc18;
 	vm_offset_t se;
+	vm_offset_t tlmm;
 	uint32_t vote_before;
 	bool open;
+	bool use_bb;
 	uint8_t addr;
 	uint8_t dev_id;
 	uint8_t cur_en;
@@ -211,6 +225,114 @@ fsa_release_vote(void)
 	}
 }
 
+static inline volatile uint32_t *bb_ctl(uint32_t p) { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_CTL_OFF); }
+static inline volatile uint32_t *bb_io(uint32_t p)  { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_IO_OFF); }
+static inline void bb_bar(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
+static inline void bb_qwait(void) { delay(3); }
+static inline void bb_drive(uint32_t p, bool hi) {
+	volatile uint32_t *c = bb_ctl(p);
+	uint32_t v = *c;
+	*c = hi ? (v & ~FSA_CTL_OE) : (v | FSA_CTL_OE);
+	(void)*c;
+}
+static inline bool bb_read(uint32_t p) { return (*bb_io(p) & 1u) != 0u; }
+static bool bb_scl_high(void) {
+	bb_drive(FSA_SCL_GPIO, true);
+	for (unsigned i = 0; i < 200u; i++) {
+		if (bb_read(FSA_SCL_GPIO)) { bb_qwait(); return true; }
+		delay(5);
+	}
+	return false;
+}
+static void bb_acquire(uint32_t saved_ctl[2], uint32_t saved_io[2]) {
+	const uint32_t pins[2] = { FSA_SDA_GPIO, FSA_SCL_GPIO };
+	for (unsigned i = 0; i < 2u; i++) {
+		saved_ctl[i] = *bb_ctl(pins[i]);
+		saved_io[i] = *bb_io(pins[i]);
+		*bb_io(pins[i]) = 0u;
+		uint32_t v = (saved_ctl[i] & ~0x3ffu) | FSA_CTL_PULL_UP;
+		if (v & FSA_CTL_EGPIO_PR) v |= FSA_CTL_EGPIO_EN;
+		*bb_ctl(pins[i]) = v;
+	}
+	bb_bar();
+	bb_qwait();
+	/* 9-clock bus recovery if a slave held SDA low. */
+	if (!bb_read(FSA_SDA_GPIO)) {
+		for (unsigned c = 0; c < 9u && !bb_read(FSA_SDA_GPIO); c++) {
+			bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+			(void)bb_scl_high();
+		}
+		bb_drive(FSA_SDA_GPIO, false); bb_qwait();
+		(void)bb_scl_high();
+		bb_drive(FSA_SDA_GPIO, true); bb_qwait();
+	}
+}
+static void bb_release(const uint32_t saved_ctl[2], const uint32_t saved_io[2]) {
+	bb_drive(FSA_SDA_GPIO, true);
+	bb_drive(FSA_SCL_GPIO, true);
+	bb_qwait();
+	*bb_io(FSA_SDA_GPIO) = saved_io[0];
+	*bb_io(FSA_SCL_GPIO) = saved_io[1];
+	*bb_ctl(FSA_SDA_GPIO) = saved_ctl[0];
+	*bb_ctl(FSA_SCL_GPIO) = saved_ctl[1];
+	bb_bar();
+}
+static bool bb_start(void) {
+	bb_drive(FSA_SDA_GPIO, true);
+	if (!bb_scl_high()) return false;
+	bb_drive(FSA_SDA_GPIO, false); bb_qwait();
+	bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+	return true;
+}
+static void bb_stop(void) {
+	bb_drive(FSA_SDA_GPIO, false); bb_qwait();
+	(void)bb_scl_high();
+	bb_drive(FSA_SDA_GPIO, true); bb_qwait();
+}
+static bool bb_out(uint8_t byte) {
+	for (int b = 7; b >= 0; --b) {
+		bb_drive(FSA_SDA_GPIO, ((byte >> b) & 1u) != 0u);
+		bb_qwait();
+		if (!bb_scl_high()) return false;
+		bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+	}
+	bb_drive(FSA_SDA_GPIO, true); bb_qwait();
+	if (!bb_scl_high()) return false;
+	const bool ack = !bb_read(FSA_SDA_GPIO);
+	bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+	return ack;
+}
+static bool bb_in(bool ack, uint8_t *out) {
+	uint8_t byte = 0;
+	bb_drive(FSA_SDA_GPIO, true);
+	for (int b = 7; b >= 0; --b) {
+		bb_qwait();
+		if (!bb_scl_high()) return false;
+		byte = (uint8_t)((byte << 1) | (bb_read(FSA_SDA_GPIO) ? 1u : 0u));
+		bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+	}
+	bb_drive(FSA_SDA_GPIO, !ack); bb_qwait();
+	if (!bb_scl_high()) return false;
+	bb_drive(FSA_SCL_GPIO, false); bb_qwait();
+	bb_drive(FSA_SDA_GPIO, true);
+	*out = byte;
+	return true;
+}
+static int fsa_bb_xfer(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned nr) {
+	if (!g_fsa.tlmm) return ENODEV;
+	uint32_t saved_ctl[2] = { 0, 0 }, saved_io[2] = { 0, 0 };
+	bb_acquire(saved_ctl, saved_io);
+	bool ok = bb_start() && bb_out((uint8_t)(addr << 1));
+	for (unsigned i = 0; ok && i < nw; i++) ok = bb_out(w[i]);
+	if (ok && nr) {
+		ok = bb_start() && bb_out((uint8_t)((addr << 1) | 1u));
+		for (unsigned i = 0; ok && i < nr; i++) ok = bb_in(i + 1u < nr, &r[i]);
+	}
+	bb_stop();
+	bb_release(saved_ctl, saved_io);
+	return ok ? 0 : EIO;
+}
+
 static int
 fsa_open_bus(void)
 {
@@ -259,7 +381,23 @@ fsa_open_bus(void)
 	} else if (status & 1u) {
 		err = EBUSY;
 	} else if (ifdis & 1u) {
-		err = ENOTSUP;
+		uint32_t allow_bb = 0u;
+		PE_parse_boot_argn("baldur-fsa-bb", &allow_bb, sizeof(allow_bb));
+		if (allow_bb == 1u) {
+			if (!g_fsa.tlmm) {
+				g_fsa.tlmm = FSA_MAP(FSA_TLMM_PA, FSA_TLMM_LEN);
+			}
+			if (g_fsa.tlmm) {
+				fsa_release_vote();
+				g_fsa.use_bb = true;
+				g_fsa.open = true;
+				printf("BALDUR FSA4480: SE5 is GSI-only (if_dis=1); using opt-in baldur-fsa-bb=1 GPIO 52/53 fallback\n");
+				return 0;
+			}
+			err = ENOMEM;
+		} else {
+			err = ENOTSUP;
+		}
 	} else {
 		const uint32_t clk = fsa_rd(se, GENI_CLK_CFG);
 		const uint32_t scl_cnt = fsa_rd(se, GENI_SCL_COUNTERS);
@@ -338,7 +476,8 @@ static int
 fsa_read_reg(uint8_t addr, uint8_t reg, uint8_t *val)
 {
 	uint8_t out = 0;
-	int rc = fsa_geni_xfer(addr, &reg, 1u, &out, 1u);
+	int rc = g_fsa.use_bb ? fsa_bb_xfer(addr, &reg, 1u, &out, 1u)
+	                      : fsa_geni_xfer(addr, &reg, 1u, &out, 1u);
 	if (rc == 0 && val) *val = out;
 	return rc;
 }
@@ -347,7 +486,8 @@ static int
 fsa_write_reg(uint8_t addr, uint8_t reg, uint8_t val)
 {
 	const uint8_t buf[2] = { reg, val };
-	return fsa_geni_xfer(addr, buf, 2u, NULL, 0u);
+	return g_fsa.use_bb ? fsa_bb_xfer(addr, buf, 2u, NULL, 0u)
+	                    : fsa_geni_xfer(addr, buf, 2u, NULL, 0u);
 }
 
 int
