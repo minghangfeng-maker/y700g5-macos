@@ -48,7 +48,7 @@ static constexpr BaldurA840PipeReg kA840NonCtxt[] = {
     {0x08E04u, 0x00020000u, 0x06u}, /* REG_A6XX_RB_DBG_ECO_CNTL */
     {0x08E06u, 0x00002200u, 0x02u}, /* REG_A7XX_RB_CCU_DBG_ECO_CNTL */
     {0x08F01u, 0x00000007u, 0x02u}, /* REG_A8XX_RB_RESOLVE_PREFETCH_CNTL */
-    {0x08E28u, 0x00004000u, 0x02u}, /* REG_A8XX_RB_CMP_DBG_ECO_CNTL */
+    {0x08F02u, 0x00004000u, 0x02u}, /* REG_A8XX_RB_CMP_DBG_ECO_CNTL */
     {0x00440u, 0x00000001u, 0x01u}, /* REG_A8XX_RBBM_NC_MODE_CNTL */
     {0x00500u, 0x00000001u, 0x01u}, /* REG_A8XX_RBBM_SLICE_PERFCTR_CNTL */
     {0x005ECu, 0x00000001u, 0x01u}, /* REG_A8XX_RBBM_SLICE_NC_MODE_CNTL */
@@ -222,7 +222,7 @@ static constexpr BaldurA840DynReg kA840DynPwrupRegs[] = {
     {0x08E01u, 0x06u}, /* REG_A6XX_RB_RBP_CNTL */
     {0x08F01u, 0x02u}, /* REG_A8XX_RB_RESOLVE_PREFETCH_CNTL */
     {0x08E04u, 0x06u}, /* REG_A6XX_RB_DBG_ECO_CNTL */
-    {0x08E28u, 0x02u}, /* REG_A8XX_RB_CMP_DBG_ECO_CNTL */
+    {0x08F02u, 0x02u}, /* REG_A8XX_RB_CMP_DBG_ECO_CNTL */
     {0x0A600u, 0x06u}, /* REG_A7XX_VFD_DBG_ECO_CNTL */
     {0x0A639u, 0x06u}, /* REG_A8XX_VFD_CB_BV_THRESHOLD */
     {0x0A63Au, 0x06u}, /* REG_A8XX_VFD_CB_BR_THRESHOLD */
@@ -343,4 +343,3 @@ static inline bool baldurA840BuildPwrupReglist(void *page, size_t pageBytes,
     }
     return true;
 }
-

@@ -1910,10 +1910,15 @@ void captureDiagSnapshotApertureLocked(DiagSnapshot *dst)
 int baldurTurnipGpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     DiagSnapshot boot{}, live{};
+    uint32_t pwrupPatched = 0u, pwrupHeader = 0u, pwrupBytes = 0u, pwrupGmemProtect = 0u;
     if (gDiagLock) {
         IOLockLock(gDiagLock);
         boot = gBootSnap;
         live = gLiveSnap;
+        pwrupPatched = gPwrupPatched ? 1u : 0u;
+        pwrupHeader = gPwrupHeader;
+        pwrupBytes = gPwrupBytes;
+        pwrupGmemProtect = gPwrupGmemProtect;
         IOLockUnlock(gDiagLock);
     }
     const DiagSnapshot &cur = live.valid ? live : boot;
@@ -1934,10 +1939,10 @@ int baldurTurnipGpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
         gSingleRing ? 1u : 0u,
         __atomic_load_n(&gLost, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gRecoveryCount, __ATOMIC_RELAXED),
-        gPwrupPatched ? 1u : 0u,
-        gPwrupHeader,
-        gPwrupBytes,
-        gPwrupGmemProtect,
+        pwrupPatched,
+        pwrupHeader,
+        pwrupBytes,
+        pwrupGmemProtect,
         boot.gmemProtect, boot.ucheGmemMin, boot.spGmemMin, boot.ucheMode,
         boot.rbCcuCntl, boot.rbCsGmemSr, boot.rbRbpCntl, boot.rbDbgEco, boot.spReadSel, boot.ttbr0Match,
         cur.gen, cur.gmemProtect, cur.ucheGmemMin, cur.spGmemMin, cur.ucheMode,
@@ -1965,7 +1970,7 @@ int baldurTurnipGpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
         static_cast<unsigned long long>(__atomic_load_n(&gFaultTotalCount, __ATOMIC_RELAXED)));
     if (n < 0) n = 0;
     if (static_cast<size_t>(n) >= sizeof(text)) n = static_cast<int>(sizeof(text) - 1u);
-    return SYSCTL_OUT(req, text, static_cast<size_t>(n));
+    return SYSCTL_OUT(req, text, static_cast<size_t>(n) + 1u);
 }
 
 void registerTurnipGpuSysctl(void)
@@ -1987,10 +1992,14 @@ void registerTurnipGpuSysctl(void)
 
 bool patchPwrupReglistApertureLocked(void)
 {
-    gPwrupPatched = false;
-    gPwrupBytes = 0u;
-    gPwrupHeader = 0u;
-    gPwrupGmemProtect = 0u;
+    if (gDiagLock) {
+        IOLockLock(gDiagLock);
+        gPwrupPatched = false;
+        gPwrupBytes = 0u;
+        gPwrupHeader = 0u;
+        gPwrupGmemProtect = 0u;
+        IOLockUnlock(gDiagLock);
+    }
 
     gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
     size_t written = 0u;
@@ -2025,10 +2034,14 @@ bool patchPwrupReglistApertureLocked(void)
                hdr[3], kA840PwrupHeaderWord3, capturedGmemProtect, A840_RB_GC_GMEM_PROTECT_VALUE);
         return false;
     }
-    gPwrupBytes = static_cast<uint32_t>(written);
-    gPwrupHeader = hdr[3];
-    gPwrupGmemProtect = capturedGmemProtect;
-    gPwrupPatched = true;
+    if (gDiagLock) {
+        IOLockLock(gDiagLock);
+        gPwrupBytes = static_cast<uint32_t>(written);
+        gPwrupHeader = hdr[3];
+        gPwrupGmemProtect = capturedGmemProtect;
+        gPwrupPatched = true;
+        IOLockUnlock(gDiagLock);
+    }
     return true;
 }
 
@@ -2039,7 +2052,11 @@ bool initCpAndHw(void)
     IOLockLock(gApertureLock);
     /* Reset gZapOk and pwrup state on every cold start / recovery before bring-up. */
     gZapOk = false;
-    gPwrupPatched = false;
+    if (gDiagLock) {
+        IOLockLock(gDiagLock);
+        gPwrupPatched = false;
+        IOLockUnlock(gDiagLock);
+    }
 
     /* 1. Clear aperture, GBIF/RBBM halts (with posting reads), and SECVID TSB. */
     gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
@@ -2697,7 +2714,7 @@ void checkSmmuFaults(void)
     const uint64_t far = (uint64_t(farHi) << 32) | farLo;
     mmioWr(gSmmuVa, gGpuCbOff + A840_SMMU_CB_FSR, fsr);
 
-    ++gFaultTotalCount;
+    __atomic_fetch_add(&gFaultTotalCount, 1u, __ATOMIC_RELAXED);
     const uint64_t now = GpuNow();
     if (gFaultBurstCount == 0u || GpuAbsToNs(now - gFaultBurstStart) > 200000000ull) {
         gFaultBurstStart = now;
@@ -3066,7 +3083,7 @@ extern "C" int baldur_turnip_hw_irq(void)
     const uint32_t st = gr(A8XX_RBBM_INT_0_STATUS);
     const uint32_t prog = gRings.completedSum();
     const uint64_t now = GpuNow();
-    ++gIrqCount;
+    __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELAXED);
 
     if (st != 0u) {
         if (st & A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS) __atomic_fetch_add(&gIrqIntCacheFlush, 1u, __ATOMIC_RELAXED);

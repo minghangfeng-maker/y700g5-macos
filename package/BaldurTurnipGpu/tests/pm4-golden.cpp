@@ -295,9 +295,10 @@ void testWaitSurfaceMemoryContract()
 void testPwrupTablesAndBuilder()
 {
     /* 1. Verify kA840NonCtxt never embeds RB_GC_GMEM_PROTECT (0x08e09) and matches A840 table. */
-    bool sawRbp = false, sawDbgEco = false;
+    bool sawRbp = false, sawDbgEco = false, sawCmpDbgEco = false;
     for (const BaldurA840PipeReg &pr : kA840NonCtxt) {
         CHECK(pr.off != A8XX_RB_GC_GMEM_PROTECT);
+        CHECK(pr.off != 0x08E28u); /* A6XX-A7XX RB_CMP_DBG_ECO_CNTL must never appear on A8XX */
         if (pr.off == A8XX_RB_RBP_CNTL) {
             CHECK(pr.val == 0x60u && pr.pipes == 0x06u);
             sawRbp = true;
@@ -306,8 +307,21 @@ void testPwrupTablesAndBuilder()
             CHECK(pr.val == 0x00020000u && pr.pipes == 0x06u);
             sawDbgEco = true;
         }
+        if (pr.off == 0x08F02u) {
+            CHECK(pr.val == 0x00004000u && pr.pipes == 0x02u);
+            sawCmpDbgEco = true;
+        }
     }
-    CHECK(sawRbp && sawDbgEco);
+    CHECK(sawRbp && sawDbgEco && sawCmpDbgEco);
+    bool sawDynCmpDbgEco = false;
+    for (const BaldurA840DynReg &dr : kA840DynPwrupRegs) {
+        CHECK(dr.off != 0x08E28u);
+        if (dr.off == 0x08F02u) {
+            CHECK(dr.pipes == 0x02u);
+            sawDynCmpDbgEco = true;
+        }
+    }
+    CHECK(sawDynCmpDbgEco);
 
     /* 2. Verify 68-entry kaanapali_protect_regs bounds and last entry. */
     for (uint32_t p : kA840Protect) {
