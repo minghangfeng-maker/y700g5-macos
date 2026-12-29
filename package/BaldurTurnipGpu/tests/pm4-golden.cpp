@@ -4,6 +4,7 @@
 // BaldurTurnipGpu (TB323FU / SM8850P Adreno 840v2).
 #include "BaldurA840Regs.h"
 #include "BaldurA840Rings.h"
+#include "BaldurA840Tables.h"
 #include "GpuDevice.h"
 #include "GpuMachine.h"
 #include "GpuRig.h"
@@ -291,11 +292,236 @@ void testWaitSurfaceMemoryContract()
     std::printf("PASS: waitSurfaceMemory contract (untracked=-1/NotFound, shared descriptor, non-Desktop ring, timeout)\n");
 }
 
+void testPwrupTablesAndBuilder()
+{
+    /* 1. Verify kA840NonCtxt never embeds RB_GC_GMEM_PROTECT (0x08e09) and matches A840 table. */
+    bool sawRbp = false, sawDbgEco = false;
+    for (const BaldurA840PipeReg &pr : kA840NonCtxt) {
+        CHECK(pr.off != A8XX_RB_GC_GMEM_PROTECT);
+        if (pr.off == A8XX_RB_RBP_CNTL) {
+            CHECK(pr.val == 0x60u && pr.pipes == 0x06u);
+            sawRbp = true;
+        }
+        if (pr.off == A8XX_RB_DBG_ECO_CNTL) {
+            CHECK(pr.val == 0x00020000u && pr.pipes == 0x06u);
+            sawDbgEco = true;
+        }
+    }
+    CHECK(sawRbp && sawDbgEco);
+
+    /* 2. Verify 68-entry kaanapali_protect_regs bounds and last entry. */
+    for (uint32_t p : kA840Protect) {
+        const uint32_t len = (p >> 18) & 0x1FFFu;
+        CHECK(len <= 0x1FFFu);
+    }
+    CHECK((kA840Protect[67] & 0x3FFFFu) == 0x27C06u);
+
+    /* 3. Build pwrup_reglist into 4 KiB page with trailing sentinel and verify exact layout & ordering. */
+    uint32_t page[1024];
+    for (uint32_t &w : page) {
+        w = 0xDEAD5A5Au;
+    }
+    unsigned barrierCalls = 0u;
+    uint32_t dw3AtFirstBarrier = 0xFFFFFFFFu;
+    size_t outBytes = 0u;
+    uint32_t outGmemProt = 0u;
+    const bool ok = baldurA840BuildPwrupReglist(
+        page, sizeof(page),
+        [](uint32_t reg) -> uint32_t { return 0x10000000u | reg; },
+        [](uint32_t pipe, uint32_t reg) -> uint32_t {
+            if (pipe == A8XX_PIPE_BR && reg == A8XX_RB_GC_GMEM_PROTECT) {
+                return A840_RB_GC_GMEM_PROTECT_VALUE;
+            }
+            return (pipe << 24) | reg;
+        },
+        [&]() {
+            if (barrierCalls == 0u) {
+                dw3AtFirstBarrier = page[3];
+            }
+            ++barrierCalls;
+        },
+        &outBytes, &outGmemProt);
+    CHECK(ok);
+    CHECK(barrierCalls == 2u);
+    CHECK(dw3AtFirstBarrier == 0u); /* lengths published AFTER data barrier */
+    CHECK(outBytes == 2392u);
+    CHECK(outGmemProt == A840_RB_GC_GMEM_PROTECT_VALUE);
+    CHECK(page[0] == 0u && page[1] == 0u && page[2] == 0u);
+    CHECK(page[3] == 0x006E3054u);
+
+    /* Verify last triplet is PIPE_DDE_BV (7 << 12) + CP_INTERRUPT_STATUS_MASK_PIPE (0x8b8). */
+    const size_t lastTrip = kA840PwrupTotalDwords - 3u;
+    CHECK(page[lastTrip] == (A8XX_PIPE_DDE_BV << 12));
+    CHECK(page[lastTrip + 1u] == A8XX_CP_INTERRUPT_MASK_PIPE);
+    CHECK(page[lastTrip + 2u] == ((A8XX_PIPE_DDE_BV << 24) | A8XX_CP_INTERRUPT_MASK_PIPE));
+
+    /* Verify trailing sentinel beyond 2392 B is untouched. */
+    for (size_t i = kA840PwrupTotalDwords; i < 1024u; ++i) {
+        CHECK(page[i] == 0xDEAD5A5Au);
+    }
+    std::printf("PASS: A840 tables (51 nonctxt, 68 protect) + pwrup_reglist builder (84/48/110 = 2392B, DW3=0x006e3054)\n");
+}
+
+void testSingleRingAndSchedulerTickFix()
+{
+    auto *cap = new CaptureIo{};
+    static uint32_t extraRings[3][A840_RING_DWORDS]{};
+    static uint32_t extraMemptrs[3][GpuPageSize / 4u]{};
+    const uint64_t ringIova[4] = {0x00400000ull, 0x00410000ull, 0x00420000ull, 0x00430000ull};
+    const uint64_t memIova[4] = {0x00500000ull, 0x00510000ull, 0x00520000ull, 0x00530000ull};
+    const uint64_t recIova[4] = {
+        A840_PREEMPT_RECORD_BASE + 0ull * A840_PREEMPT_RECORD_STRIDE,
+        A840_PREEMPT_RECORD_BASE + 1ull * A840_PREEMPT_RECORD_STRIDE,
+        A840_PREEMPT_RECORD_BASE + 2ull * A840_PREEMPT_RECORD_STRIDE,
+        A840_PREEMPT_RECORD_BASE + 3ull * A840_PREEMPT_RECORD_STRIDE,
+    };
+
+    BaldurA840RingBuffers bufs{};
+    bufs.ring_bytes = A840_RING_BYTES;
+    bufs.memptrs_bytes = GpuPageSize;
+    bufs.record_bytes = sizeof(cap->record[0]);
+    bufs.smmu_info_cpu = cap->smmuInfo;
+    bufs.smmu_info_iova = 0x00600000ull;
+    bufs.postamble_cpu = cap->postamble;
+    bufs.postamble_iova = 0x00610000ull;
+    bufs.ring_cpu[0] = cap->ring;
+    bufs.ring_iova[0] = ringIova[0];
+    bufs.memptrs_cpu[0] = cap->memptrs;
+    bufs.memptrs_iova[0] = memIova[0];
+    bufs.record_cpu[0] = cap->record[0];
+    bufs.record_iova[0] = recIova[0];
+    for (unsigned r = 1; r < GpuRings::Count; ++r) {
+        bufs.ring_cpu[r] = extraRings[r - 1];
+        bufs.ring_iova[r] = ringIova[r];
+        bufs.memptrs_cpu[r] = extraMemptrs[r - 1];
+        bufs.memptrs_iova[r] = memIova[r];
+        bufs.record_cpu[r] = cap->record[r];
+        bufs.record_iova[r] = recIova[r];
+    }
+
+    BaldurA840Rings rings;
+    const BaldurA840RingIo io = {cap, CaptureIo::write32, CaptureIo::read32, CaptureIo::barrier, CaptureIo::fenceStatus, nullptr};
+    CHECK(rings.attach(io, bufs, (uint64_t(A840_SMMU_GPU_ASID) << 48) | 0x80000000ull, true) == kIOReturnSuccess);
+    CHECK(rings.singleRing());
+    rings.restart();
+
+    /* begin() is a no-op in single-ring mode. */
+    CHECK(rings[GpuRings::Desktop].begin() == kIOReturnSuccess);
+    CHECK(rings[GpuRings::Desktop].writeIndex() == 0u);
+
+    /* Framed submit emits NO CP_SET_PSEUDO_REG / CP_SET_AMBLE / CP_CONTEXT_SWITCH_YIELD. */
+    const GpuIb ib = {0x100000000ull, 4u, GpuIbBegins};
+    uint32_t seq = 0;
+    CHECK(rings.submit(GpuRings::Desktop, 9u, &ib, 1u, &seq) == kIOReturnSuccess);
+    const uint32_t endIdx = rings[GpuRings::Desktop].writeIndex();
+    CHECK(endIdx == (11u + BaldurA840Ring::ResetWords + 4u + 31u));
+    const uint32_t badPseudo = a840Pm4Type7(A8XX_PM4_CP_SET_PSEUDO_REG, 12u);
+    const uint32_t badAmble = a840Pm4Type7(A8XX_PM4_CP_SET_AMBLE, 3u);
+    const uint32_t badYield = a840Pm4Type7(A8XX_PM4_CP_CONTEXT_SWITCH_YIELD, 4u);
+    for (uint32_t i = 0; i < endIdx; ++i) {
+        CHECK(cap->ring[i] != badPseudo);
+        CHECK(cap->ring[i] != badAmble);
+        CHECK(cap->ring[i] != badYield);
+    }
+
+    /* pairClocks() ends with 2-word CP_THREAD_CONTROL(BOTH) and NO yield. */
+    rings.restart();
+    cap->autoCompleteClock = true;
+    BaldurA840ClockPair pair{};
+    CHECK(rings.pairClocks(&cap->clockSlot, 0x00620ff8ull, GpuNsToAbs(50000000ull), &pair) == kIOReturnSuccess);
+    CHECK(rings[GpuRings::Desktop].writeIndex() == 26u);
+    CHECK(cap->ring[24] == a840Pm4Type7(A8XX_PM4_CP_THREAD_CONTROL, 1u));
+    CHECK(cap->ring[25] == A8XX_CP_THREAD_BOTH);
+
+    rings.cancelAndDrainAlarm();
+    HostShutdown();
+    delete cap;
+
+    /* Verify GpuScheduler::tick() probe semantics:
+     * - multi-ring mode submits empty probe on the OTHER ring (0->1, 1->0) to test preemption yield;
+     * - single-ring mode never submits onto ring 1 (returns true, leaving hang detection to fence-stall). */
+    struct TickRings final : GpuRings {
+        unsigned cur = 0;
+        bool single = false;
+        int lastSubmitRing = -1;
+        uint32_t seqno[Count]{};
+        uint32_t done[Count]{};
+        GpuTimes sw{};
+        IOReturn submit(unsigned ring, uint32_t, const GpuIb *, unsigned, uint32_t *seq) override
+        {
+            lastSubmitRing = int(ring);
+            *seq = ++seqno[ring];
+            return kIOReturnSuccess;
+        }
+        uint32_t completed(unsigned ring) const override { return done[ring]; }
+        void look() override {}
+        unsigned current() const override { return cur; }
+        void enter(unsigned, uint64_t) override {}
+        uint64_t used(unsigned) const override { return 0; }
+        void stop() override {}
+        GpuTimes &switches() override { return sw; }
+        bool singleRing() const override { return single; }
+    };
+
+    /* 1. Single-ring: non-Desktop client routes to ring 0; tick() never touches ring 1. */
+    {
+        TickRings tr;
+        tr.cur = 0u;
+        tr.single = true;
+        GpuScheduler sched;
+        CHECK(sched.init(&tr));
+        GpuConnection conn{};
+        GpuTimeline q{};
+        GpuJob job{};
+        job.owner = &conn;
+        job.queue = &q;
+        job.value = 1u;
+        job.context = 5u;
+        job.desktop = false; /* non-Desktop client must still route to ring 0 in single-ring mode */
+        sched.add(&job);
+        bool placed = false;
+        CHECK(sched.place(&placed) == kIOReturnSuccess && placed);
+        CHECK(tr.lastSubmitRing == 0);
+        tr.lastSubmitRing = -1;
+        CHECK(sched.tick());
+        CHECK(sched.tick());
+        CHECK(tr.lastSubmitRing == -1);
+    }
+    /* 2. Multi-ring: tick() submits preemption probe on the opposite ring (0->1, 1->0). */
+    for (unsigned targetRing : {0u, 1u}) {
+        TickRings tr;
+        tr.cur = targetRing;
+        tr.single = false;
+        GpuScheduler sched;
+        CHECK(sched.init(&tr));
+        GpuConnection conn{};
+        GpuTimeline q{};
+        GpuJob job{};
+        job.owner = &conn;
+        job.queue = &q;
+        job.value = 1u;
+        job.context = 5u;
+        job.desktop = (targetRing == 0u);
+        sched.add(&job);
+        bool placed = false;
+        CHECK(sched.place(&placed) == kIOReturnSuccess && placed);
+        CHECK(tr.lastSubmitRing == int(targetRing));
+        tr.lastSubmitRing = -1;
+        CHECK(sched.tick());
+        CHECK(tr.lastSubmitRing == -1);
+        CHECK(sched.tick());
+        CHECK(tr.lastSubmitRing == int(targetRing == 0u ? 1u : 0u));
+    }
+    std::printf("PASS: single-ring mode (routing + no pseudo/amble/yield + tick guard)\n");
+}
+
 } // namespace
 
 int main()
 {
+    testPwrupTablesAndBuilder();
     testGoldenBeginPrologueAndPairClocks();
+    testSingleRingAndSchedulerTickFix();
     testWaitSurfaceMemoryContract();
     HostShutdown();
     if (failures) {

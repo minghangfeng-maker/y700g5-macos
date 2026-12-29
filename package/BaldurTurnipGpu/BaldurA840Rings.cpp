@@ -130,8 +130,9 @@ IOReturn BaldurA840Ring::emitPrologue(uint32_t at, bool reset, uint32_t wait_for
     const uint32_t both = A8XX_CP_THREAD_BOTH;
     const uint32_t ifpcOff = A8XX_CP_SET_MARKER_IFPC_DISABLE;
     const uint32_t ibStart = A8XX_CP_SET_MARKER_IB1LIST_START;
-    const uint32_t expect = PrologueWords + (reset ? uint32_t(ResetWords) : 0u) +
-                            (sw_.anywhere ? uint32_t(MarkerWords) : 0u);
+    const uint32_t basePrologue = 11u + (sw_.preempt ? uint32_t(SwitchWords) : 0u);
+    const uint32_t expect = basePrologue + (reset ? uint32_t(ResetWords) : 0u) +
+                            ((sw_.preempt && sw_.anywhere) ? uint32_t(MarkerWords) : 0u);
 
     size_t n = emitPkt7(words, 0u, A8XX_PM4_CP_THREAD_CONTROL, &br, 1u);
     if (reset) {
@@ -154,13 +155,15 @@ IOReturn BaldurA840Ring::emitPrologue(uint32_t at, bool reset, uint32_t wait_for
     }
     const uint32_t flush7 = A8XX_EVENT_CACHE_FLUSH7;
     const uint32_t inval7 = A8XX_EVENT_CACHE_INVALIDATE7;
-    n = switchWords(words, n);
+    if (sw_.preempt) {
+        n = switchWords(words, n);
+    }
     n = emitPkt7(words, n, A8XX_PM4_CP_EVENT_WRITE7, &flush7, 1u);
     n = emitPkt7(words, n, A8XX_PM4_CP_EVENT_WRITE7, &inval7, 1u);
     n = emitPkt7(words, n, A8XX_PM4_CP_WAIT_FOR_IDLE, nullptr, 0u);
     n = emitPkt7(words, n, A8XX_PM4_CP_THREAD_CONTROL, &both, 1u);
     n = emitPkt7(words, n, A8XX_PM4_CP_SET_MARKER, &ifpcOff, 1u);
-    if (sw_.anywhere) {
+    if (sw_.preempt && sw_.anywhere) {
         n = emitPkt7(words, n, A8XX_PM4_CP_SET_MARKER, &ibStart, 1u);
     }
     if (n != expect) {
@@ -201,8 +204,9 @@ IOReturn BaldurA840Ring::emitFramedFence(uint32_t at, uint32_t seqno, uint32_t *
     const uint32_t mask = static_cast<uint32_t>(ring_bytes_ / 4u - 1u);
     uint32_t words[MarkerWords + FramedFenceWords] = {};
     const uint32_t ibEnd = A8XX_CP_SET_MARKER_IB1LIST_END;
-    size_t n = sw_.anywhere ? emitPkt7(words, 0u, A8XX_PM4_CP_SET_MARKER, &ibEnd, 1u) : 0u;
-    const uint32_t expect = static_cast<uint32_t>(n) + FramedFenceWords;
+    size_t n = (sw_.preempt && sw_.anywhere) ? emitPkt7(words, 0u, A8XX_PM4_CP_SET_MARKER, &ibEnd, 1u) : 0u;
+    const uint32_t baseFence = 31u + (sw_.preempt ? uint32_t(YieldWords) : 0u);
+    const uint32_t expect = static_cast<uint32_t>(n) + baseFence;
 
     n = emitPkt4(words, n, A8XX_CP_SCRATCH_GLOBAL(2), seqno);
     const uint64_t at4 = fence_iova_ + A840_MEMPTRS_FENCE;
@@ -241,7 +245,9 @@ IOReturn BaldurA840Ring::emitFramedFence(uint32_t at, uint32_t seqno, uint32_t *
     n = emitPkt7(words, n, A8XX_PM4_CP_EVENT_WRITE7, fenceEv, 4u);
     n = emitPkt7(words, n, A8XX_PM4_CP_THREAD_CONTROL, &both, 1u);
     n = emitPkt7(words, n, A8XX_PM4_CP_SET_MARKER, &ifpcOn, 1u);
-    n = emitYield(words, n);
+    if (sw_.preempt) {
+        n = emitYield(words, n);
+    }
     if (n != expect) {
         return poison();
     }
@@ -312,12 +318,14 @@ IOReturn BaldurA840Ring::submitWords(const uint32_t *words, size_t word_count, u
     const uint32_t seq = (issued_ == UINT32_MAX) ? 1u : (issued_ + 1u);
     const bool framed = (kind == KindFramed);
     const bool reset = framed && reset_pending_;
+    const uint32_t basePrologue = 11u + (sw_.preempt ? uint32_t(SwitchWords) : 0u);
+    const uint32_t baseFence = 31u + (sw_.preempt ? uint32_t(YieldWords) : 0u);
     const uint32_t extra = (kind == KindRaw)
         ? 0u
         : (!framed
             ? uint32_t(KernelFenceWords)
-            : (PrologueWords + (reset ? uint32_t(ResetWords) : 0u) + FramedFenceWords +
-               (sw_.anywhere ? 2u * uint32_t(MarkerWords) : 0u)));
+            : (basePrologue + (reset ? uint32_t(ResetWords) : 0u) + baseFence +
+               ((sw_.preempt && sw_.anywhere) ? 2u * uint32_t(MarkerWords) : 0u)));
 
     if (word_count > size_words - GapWords - extra) {
         return kIOReturnNoResources;
@@ -364,7 +372,7 @@ IOReturn BaldurA840Ring::submitWords(const uint32_t *words, size_t word_count, u
 
 size_t BaldurA840Ring::between(uint32_t *words) const
 {
-    if (!sw_.anywhere) {
+    if (!sw_.preempt || !sw_.anywhere) {
         return 0u;
     }
     const uint32_t stop = A8XX_CP_SET_MARKER_IB1LIST_END;
@@ -379,6 +387,9 @@ size_t BaldurA840Ring::between(uint32_t *words) const
 
 IOReturn BaldurA840Ring::begin()
 {
+    if (!sw_.preempt) {
+        return kIOReturnSuccess;
+    }
     uint32_t words[2 + SwitchWords + YieldWords] = {};
     uint32_t wptr = 0;
     const uint32_t off = 0u;
@@ -394,7 +405,9 @@ IOReturn BaldurA840Ring::rest()
     uint32_t wptr = 0;
     const uint32_t both = A8XX_CP_THREAD_BOTH;
     size_t n = emitPkt7(words, 0u, A8XX_PM4_CP_THREAD_CONTROL, &both, 1u);
-    n = emitYield(words, n);
+    if (sw_.preempt) {
+        n = emitYield(words, n);
+    }
     return submitRaw(words, n, &wptr);
 }
 
@@ -456,7 +469,8 @@ void BaldurA840Rings::cancelAndDrainAlarm()
     }
 }
 
-IOReturn BaldurA840Rings::attach(const BaldurA840RingIo &io, const BaldurA840RingBuffers &buffers, uint64_t ttbr0)
+IOReturn BaldurA840Rings::attach(const BaldurA840RingIo &io, const BaldurA840RingBuffers &buffers,
+                                 uint64_t ttbr0, bool singleRing)
 {
     if (!lock_.init() || !(alarm_ = GpuCallAllocate(onAlarm, this))) {
         return kIOReturnNoMemory;
@@ -465,6 +479,7 @@ IOReturn BaldurA840Rings::attach(const BaldurA840RingIo &io, const BaldurA840Rin
         return kIOReturnBadArgument;
     }
     io_ = io;
+    single_ring_ = singleRing;
     least_ = GpuNsToAbs(AheadNs);
     record_bytes_ = buffers.record_bytes;
 
@@ -496,8 +511,9 @@ IOReturn BaldurA840Rings::attach(const BaldurA840RingIo &io, const BaldurA840Rin
             record_iova_[r],
             buffers.postamble_iova,
             11u,
-            r != Desktop,
+            !single_ring_ && (r != Desktop),
             r << 30,
+            !single_ring_,
         };
         const IOReturn status = ring_[r].attach(
             &io_, onMore, this,
@@ -588,7 +604,7 @@ void BaldurA840Rings::look()
     }
     uint64_t again = 0u;
     IOReturn status = ring_[current_].catchUp();
-    if (status == kIOReturnSuccess) {
+    if (!single_ring_ && status == kIOReturnSuccess) {
         if (const unsigned to = turn(&again); to != current_) {
             status = leave(to);
         }
@@ -699,6 +715,9 @@ IOReturn BaldurA840Rings::leave(unsigned to)
     }
     if (status == kIOReturnSuccess) {
         leave_retries_ = 0u;
+        __atomic_fetch_add(&switch_requests_, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&last_from_, current_, __ATOMIC_RELAXED);
+        __atomic_store_n(&last_to_, to, __ATOMIC_RELAXED);
         if (working_ && to != Desktop) {
             __atomic_store_n(&used_[to], used_[to] + GpuNsToAbs(InterruptNs), __ATOMIC_RELAXED);
         }
@@ -719,6 +738,7 @@ bool BaldurA840Rings::arrived()
     working_ = false;
     __atomic_store_n(&current_, next_, __ATOMIC_RELEASE);
     __atomic_store_n(&switching_, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&switch_completed_, 1u, __ATOMIC_RELAXED);
     until_ = waiting_ ? (now + GpuNsToAbs(TurnNs)) : 0u;
     waiting_ = 0u;
     const uint32_t us = static_cast<uint32_t>(GpuAbsToNs(now - asked_) / 1000u);

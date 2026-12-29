@@ -46,6 +46,8 @@
 #define A840_GMEM_WINDOW_BYTES         (A840_GMEM_WINDOW_END - A840_GMEM_WINDOW_BASE)
 #define A840_PREEMPT_RECORD_BASE       0x20000000ull   /* 4 records above GMEM exclusion, below 4 GiB */
 #define A840_PREEMPT_RECORD_STRIDE     0x02000000ull   /* 32 MiB stride per ring */
+#define A840_PWRUP_IOVA                0x00630000ull   /* Dedicated 4 KiB SQE pwrup_reglist page (kPrivRwPerm, WC) */
+#define A840_PWRUP_BYTES               0x00001000u
 #define A840_UCHE_TRAP_BASE            0x1FFFFFFFFF000ull
 #define A840_HIGHEST_BANK_BIT          16u
 #define A840_UBWC_SWIZZLE              6u
@@ -142,10 +144,17 @@
 #define A8XX_RBBM_SECVID_TSB_TRUSTED_SIZE 0x0F802u
 #define A8XX_RBBM_SECVID_TSB_CNTL      0x0F803u
 
+#define A8XX_RBBM_INT_0_CP_AHB_ERROR   (1u << 1)
 #define A8XX_RBBM_INT_0_CP_SW          (1u << 8)
 #define A8XX_RBBM_INT_0_CP_HW_ERROR    (1u << 9)
+#define A8XX_RBBM_INT_0_PM4CPINTERRUPT (1u << 15)
+#define A8XX_RBBM_INT_0_CP_RB_DONE_TS  (1u << 17)
 #define A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS (1u << 20)
 #define A8XX_RBBM_INT_0_HANG_DETECT    (1u << 23)
+#define A8XX_RBBM_INT_0_UCHE_OOB_ACCESS (1u << 24)
+#define A8XX_RBBM_INT_0_UCHE_TRAP_INTR (1u << 25)
+#define A8XX_RBBM_INT_0_TSBWRITEERROR  (1u << 28)
+#define A8XX_RBBM_INT_0_SWFUSEVIOLATION (1u << 29)
 #define A8XX_INT_MASK                  0x33D283C2u
 #define A8XX_INT_FATAL                 (A8XX_RBBM_INT_0_CP_HW_ERROR | A8XX_RBBM_INT_0_HANG_DETECT)
 
@@ -166,6 +175,7 @@
 #define A8XX_CP_PROTECT_CNTL_PIPE      0x0084Eu
 #define A8XX_CP_PROTECT_STATUS_PIPE    0x0084Fu
 #define A8XX_CP_PROTECT_GLOBAL(i)      (0x00850u + (uint32_t)(i))
+#define A8XX_CP_PROTECT_PIPE(i)        (0x008A0u + (uint32_t)(i))
 #define A8XX_CP_PROTECT_PIPE_LAST      0x008AFu
 #define A8XX_CP_HW_FAULT_STATUS_PIPE   0x008B3u
 #define A8XX_CP_HW_FAULT_MASK_PIPE     0x008B4u
@@ -192,9 +202,26 @@
 #define A8XX_PIPE_NONE                 0u
 #define A8XX_PIPE_BR                   1u
 #define A8XX_PIPE_BV                   2u
+#define A8XX_PIPE_LPAC                 3u
+#define A8XX_PIPE_AQE0                 4u
+#define A8XX_PIPE_AQE1                 5u
+#define A8XX_PIPE_DDE_BR               6u
+#define A8XX_PIPE_DDE_BV               7u
 #define A8XX_CP_APERTURE_PIPE(p)       (((uint32_t)(p) & 0xFu) << 12)
+#define A8XX_CP_APERTURE_PIPE_SLICE(p, s) \
+    ((((uint32_t)(p) & 0xFu) << 12) | (((uint32_t)(s) & 0x7u) << 16))
 
+#define A8XX_UCHE_MODE_CNTL            0x00E01u
 #define A8XX_UCHE_CLIENT_PF            0x00E11u
+#define A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN 0x00F08u
+#define A8XX_RB_RBP_CNTL               0x08E01u
+#define A8XX_RB_DBG_ECO_CNTL           0x08E04u
+#define A8XX_RB_CCU_CNTL               0x08E07u
+#define A8XX_RB_GC_GMEM_PROTECT        0x08E09u
+#define A840_RB_GC_GMEM_PROTECT_VALUE  ((A840_GMEM_BYTES / 4096u) << 16) /* 0x12000000 */
+#define A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE 0x08E50u
+#define A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN 0x0AE10u
+#define A8XX_SP_READ_SEL               0x0AE6Du
 #define A8XX_GBIF_CX_CONFIG            0x03C00u
 #define A8XX_GBIF_QSB_SIDE0            0x03C03u
 #define A8XX_GBIF_HALT                 0x03C45u
@@ -233,8 +260,11 @@
 #define A8XX_GMU_GENERAL_10            0x1F9CAu
 #define A8XX_GMU_POWER_COUNTER_ENABLE  0x1FC10u
 #define A8XX_GMU_POWER_COUNTER_SELECT_XO0 0x1FC40u
+#define A8XX_GMU_POWER_COUNTER_SELECT_XO1 0x1FC41u
 #define A8XX_GMU_POWER_COUNTER_XO0_L   0x1FCA0u
 #define A8XX_GMU_POWER_COUNTER_XO0_H   0x1FCA1u
+#define A8XX_GMU_POWER_COUNTER_XO1_L   0x1FCA2u
+#define A8XX_GMU_POWER_COUNTER_XO1_H   0x1FCA3u
 #define A8XX_GMU_AO_HOST_INTR_STATUS   0x23B05u
 #define A8XX_GMU_AO_GPU_CX_BUSY_STATUS 0x23B0Cu
 #define A8XX_GMU_AO_GPU_CX_BUSY_MASK   0x23B0Eu

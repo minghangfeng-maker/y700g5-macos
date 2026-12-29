@@ -32,6 +32,8 @@ public:
     virtual void stop()=0;
     /* How long it took to go from ring to ring, for describe(). */
     virtual GpuTimes &switches()=0;
+    /* True when single-ring mode is forced (baldur-turnip-preempt=0): all queues share Desktop ring 0. */
+    virtual bool singleRing() const {return false;}
 protected:
     ~GpuRings()=default;
 };

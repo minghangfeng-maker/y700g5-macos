@@ -8,6 +8,7 @@
 #include "BaldurA840Hw.h"
 #include "BaldurA840Regs.h"
 #include "BaldurA840Rings.h"
+#include "BaldurA840Tables.h"
 #include "core/GpuDevice.h"
 #include "core/GpuUserClient.h"
 
@@ -24,9 +25,12 @@
 #include <string.h>
 #include <sys/errno.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <vm/memory_types.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
+
+SYSCTL_DECL(_kern);
 
 extern "C" {
 #include "ArmSmmu4KMmio.h"
@@ -225,6 +229,11 @@ uint32_t grPipe(uint32_t pipe, uint32_t dw)
     gw(A8XX_CP_APERTURE_CNTL_HOST, A8XX_CP_APERTURE_PIPE(pipe));
     return gr(dw);
 }
+uint32_t grPipeSlice(uint32_t pipe, uint32_t slice, uint32_t dw)
+{
+    gw(A8XX_CP_APERTURE_CNTL_HOST, A8XX_CP_APERTURE_PIPE_SLICE(pipe, slice));
+    return gr(dw);
+}
 uint32_t gmuRd(uint32_t dw)
 {
     const uint64_t phys = A840_GPU_PA + 4ull * uint64_t(dw);
@@ -389,6 +398,7 @@ KernelGpuObj gRecordObjs[GpuRings::Count];
 KernelGpuObj gSmmuInfoObj;
 KernelGpuObj gPostambleObj;
 KernelGpuObj gScratchObj;
+KernelGpuObj gPwrupObj;
 
 /* Cached GMU firmware for hang recovery re-boot without touching VFS. */
 uint8_t *gGmuFwCopy = nullptr;
@@ -425,10 +435,17 @@ BaldurA840ClockPair gBootClocks{};
 /* Hardware status / capabilities */
 uint32_t gChipId = A840_CHIP_ID_3SLICE;
 uint32_t gCores = A840_SHADER_PROCESSORS;
+uint32_t gSliceMask = 0x7u;
+uint32_t gFirstSlice = 0u;
 uint32_t gSwFuse = 0;
 bool gSwFuseValid = false;
 bool gCoherent = false;
 bool gZapOk = false;
+bool gSingleRing = false;
+bool gPwrupPatched = false;
+uint32_t gPwrupBytes = 0;
+uint32_t gPwrupHeader = 0;
+uint32_t gPwrupGmemProtect = 0;
 uint32_t gHwReady = 0;
 uint32_t gPolling = 1;
 uint32_t gLost = 0;
@@ -447,6 +464,51 @@ uint64_t gLastFaultFar = 0;
 uint64_t gFaultTotalCount = 0;
 uint32_t gFaultBurstCount = 0;
 uint64_t gFaultBurstStart = 0;
+uint32_t gRecoveryCount = 0;
+
+/* Cumulative RBBM_INT_0_STATUS cause counters (recorded in IRQ before clearing status). */
+uint64_t gIrqIntCacheFlush = 0;
+uint64_t gIrqIntCpSw = 0;
+uint64_t gIrqIntCpHwErr = 0;
+uint64_t gIrqIntHang = 0;
+uint64_t gIrqIntAhbErr = 0;
+uint64_t gIrqIntUcheOob = 0;
+uint64_t gIrqIntUcheTrap = 0;
+uint64_t gIrqIntTsbErr = 0;
+uint64_t gIrqIntSwFuse = 0;
+uint64_t gIrqIntOther = 0;
+
+/* Cached register snapshots for read-only kern.baldur_turnipgpu sysctl (never touches MMIO in sysctl). */
+struct DiagSnapshot {
+    uint32_t valid;
+    uint32_t gen;
+    uint32_t gmemProtect;
+    uint32_t ucheGmemMin;
+    uint32_t spGmemMin;
+    uint32_t ucheMode;
+    uint32_t rbCcuCntl;
+    uint32_t rbCsGmemSr;
+    uint32_t spReadSel;
+    uint32_t rbRbpCntl;
+    uint32_t rbDbgEco;
+    uint32_t rbbmStatus;
+    uint32_t cpGlobalInt;
+    uint32_t brHwFault;
+    uint32_t brSwFault;
+    uint32_t brProtStat;
+    uint32_t bvHwFault;
+    uint32_t bvSwFault;
+    uint32_t bvProtStat;
+    uint32_t fsr;
+    uint32_t ttbr0Match;
+    uint64_t ifpcTicks;
+};
+DiagSnapshot gBootSnap{};
+DiagSnapshot gLiveSnap{};
+IOLock *gApertureLock = nullptr;
+IOLock *gDiagLock = nullptr;
+struct sysctl_oid gTurnipGpuOid{};
+bool gTurnipSysctlReg = false;
 
 /* Rolling recovery window: max 5 recoveries within 60 seconds. */
 constexpr unsigned kMaxRecoveriesInWindow = 5u;
@@ -502,51 +564,6 @@ constexpr uint32_t kGpuDdrKbps[] = {
 constexpr unsigned kNBw = sizeof(kGpuDdrKbps) / sizeof(kGpuDdrKbps[0]);
 constexpr uint8_t kGpuOppBw[kNGpu - 1] = {1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11};
 
-struct PipeReg {
-    uint32_t off, val, pipes;
-};
-constexpr PipeReg kA840NonCtxt[] = {
-    {0x00814, 0x00000101, 0x1}, {0x08702, 0x00000800, 0x6}, {0x08600, 0x00200000, 0x6},
-    {0x09e0a, 0x00000001, 0x6}, {0x09e0d, 0x10010000, 0x6}, {0x09e64, 0x00000002, 0x6},
-    {0x09e50, 0x00000003, 0x6}, {0x09f20, 0x00000200, 0x6}, {0x09e22, 0x00500000, 0x6},
-    {0x09e23, 0x00500050, 0x6}, {0x08e01, 0x00000020, 0x6}, {0x08e07, 0x00000068, 0x2},
-    {0x08e06, 0x00002200, 0x2}, {0x08e09, 0x12000000, 0x2}, {0x08f01, 0x00000007, 0x2},
-    {0x08f02, 0x00004000, 0x2}, {0x00440, 0x00000001, 0x1}, {0x005ec, 0x00000001, 0x1},
-    {0x0007d, 0x70809060, 0x1}, {0x0007e, 0x30000000, 0x1}, {0x00010, 0x00000030, 0x1},
-    {0x00011, 0x00000030, 0x1}, {0x0002f, 0x0fffffff, 0x1}, {0x00008, 0x22122212, 0x1},
-    {0x0009d, 0x00000040, 0x1}, {0x0ae03, 0x05000000, 0x1}, {0x0ae05, 0x00000008, 0x1},
-    {0x0ae09, 0x00c21800, 0x1}, {0x0ae0a, 0x00300000, 0x1}, {0x0ae0b, 0x00000002, 0x1},
-    {0x0ae0f, 0x0000003f, 0x1}, {0x0ae6c, 0x00004000, 0x1}, {0x0ae73, 0x00020000, 0x1},
-    {0x0ae74, 0x01000000, 0x1}, {0x0ae76, 0x00000080, 0x1}, {0x0ae6b, 0x00000080, 0x1},
-    {0x0ae6d, 0x0001ff00, 0x1}, {0x0b600, 0x10100000, 0x1}, {0x0b602, 0x04000720, 0x1},
-    {0x00e01, 0x80080000, 0x1}, {0x00f01, 0x00001000, 0x1}, {0x00f02, 0x00000800, 0x1},
-    {0x00e12, 0x010240e0, 0x1}, {0x00e10, 0x00000020, 0x1}, {0x0a600, 0x00008000, 0x6},
-    {0x0a639, 0x00500050, 0x6}, {0x0a63a, 0x00600060, 0x6}, {0x0a63b, 0x00200020, 0x6},
-    {0x0a63c, 0x00000020, 0x6}, {0x09741, 0x00000001, 0x6},
-};
-
-constexpr uint32_t protRo(uint32_t r, uint32_t l) { return ((l & 0x3fffu) << 18) | (r & 0x3ffffu); }
-constexpr uint32_t protNa(uint32_t r, uint32_t l) { return (1u << 31) | protRo(r, l); }
-constexpr uint32_t kA840Protect[] = {
-    protRo(0x00008, 0x039b), protRo(0x003b4, 0x008b), protNa(0x00440, 0x001f),
-    protRo(0x00580, 0x005f), protNa(0x005e0, 0x011f), protRo(0x0074a, 0x0005),
-    protRo(0x00759, 0x001b), protNa(0x00775, 0x000a), protRo(0x00789, 0x0000),
-    protRo(0x0078c, 0x0013), protNa(0x00800, 0x0029), protNa(0x00837, 0x00af),
-    protRo(0x008e7, 0x00c9), protNa(0x008ec, 0x00c3), protNa(0x009b1, 0x0250),
-    protNa(0x00c07, 0x0008), protRo(0x00ce0, 0x0001), protRo(0x00df0, 0x0000),
-    protNa(0x00df1, 0x0000), protNa(0x00e01, 0x0000), protNa(0x00e03, 0x1fff),
-    protNa(0x03c00, 0x00c5), protRo(0x03cc6, 0x0039), protNa(0x03d00, 0x1fff),
-    protNa(0x08600, 0x01ff), protNa(0x08e00, 0x00ff), protRo(0x08f00, 0x0000),
-    protNa(0x08f01, 0x01be), protNa(0x09600, 0x01ff), protRo(0x0981a, 0x02e5),
-    protNa(0x09e00, 0x01ff), protNa(0x0a600, 0x01ff), protNa(0x0a82e, 0x0000),
-    protNa(0x0ae00, 0x0000), protNa(0x0ae02, 0x0004), protNa(0x0ae08, 0x0006),
-    protNa(0x0ae10, 0x00bf), protRo(0x0aed0, 0x002f), protNa(0x0af00, 0x027f),
-    protNa(0x0b600, 0x1fff), protNa(0x0dc00, 0x1fff), protRo(0x0fc00, 0x1fff),
-    protNa(0x18400, 0x003f), protRo(0x18440, 0x013f), protNa(0x18580, 0x1fff),
-    protNa(0x1b400, 0x1fff), protNa(0x1f400, 0x0477), protRo(0x1f878, 0x0507),
-    protNa(0x1f930, 0x0329), protNa(0x1fd80, 0x1fff), protNa(0x27800, 0x007f),
-    protRo(0x27880, 0x0385), protNa(0x27882, 0x0009), protNa(0x27c06, 0x0000),
-};
 constexpr uint32_t kA8xxBicubic[20] = {
     0x00000000, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0, 0x00000000, 0x3fd093e8, 0x3f4133dc,
     0x3ea1dfdb, 0x3e0283e0, 0x0000ac2b, 0x0000f01d, 0x00114412, 0x0021980a, 0x0051ec05, 0x0000380e,
@@ -652,11 +669,13 @@ bool readAndValidateCxMiscPostOob(void)
     }
     const uint32_t slices = sliceRaw & 7u;
     const uint32_t sliceCount = static_cast<uint32_t>(__builtin_popcount(slices));
-    if (sliceCount != 3u) {
+    if (slices == 0u || sliceCount != 3u) {
         printf("BALDUR TurnipGpu: unsupported SM8850P slice mask %#x (count=%u, require 3 slices)\n",
                slices, sliceCount);
         return false;
     }
+    gSliceMask = slices;
+    gFirstSlice = static_cast<uint32_t>(__builtin_ctz(slices));
     gChipId = A840_CHIP_ID_BASE | (sliceCount << 4);
     if (gChipId != A840_CHIP_ID_3SLICE) {
         printf("BALDUR TurnipGpu: unexpected chip_id %#x (want %#x)\n", gChipId, A840_CHIP_ID_3SLICE);
@@ -1543,12 +1562,15 @@ bool verifyKernelObjAttrs(const char *name, const KernelGpuObj &obj, unsigned ex
         const bool isPriv = (desc & (1ull << 6)) == 0;
         const bool isRo = (desc & (1ull << 7)) != 0;
         const bool isNoExec = ((desc >> 53) & 3u) == 3u;
+        const uint32_t attrIdx = static_cast<uint32_t>((desc >> 2) & 7u);
+        const uint32_t sh = static_cast<uint32_t>((desc >> 8) & 3u);
         const bool wantPriv = (expectPerm & ArmSmmu4KPrivileged) != 0;
         const bool wantRo = (expectPerm & ArmSmmu4KWrite) == 0;
         const bool wantNoExec = (expectPerm & ArmSmmu4KExecute) == 0;
-        if (isPriv != wantPriv || isRo != wantRo || isNoExec != wantNoExec) {
-            printf("BALDUR TurnipGpu: CP object %s PTE attr mismatch (desc=%#llx wantPerm=%#x)\n",
-                   name, static_cast<unsigned long long>(desc), expectPerm);
+        if (isPriv != wantPriv || isRo != wantRo || isNoExec != wantNoExec ||
+            attrIdx != 0u || sh != 2u) {
+            printf("BALDUR TurnipGpu: CP object %s PTE attr mismatch (desc=%#llx wantPerm=%#x attr=%u sh=%u)\n",
+                   name, static_cast<unsigned long long>(desc), expectPerm, attrIdx, sh);
             return false;
         }
     }
@@ -1629,7 +1651,8 @@ bool initKernelGpuObjectsAndRings(void)
 
     if (!allocKernelGpuObj(gSmmuInfoObj, 0x00600000ull, GpuPageSize, kPrivRoPerm, true, true) ||
         !allocKernelGpuObj(gPostambleObj, 0x00610000ull, GpuPageSize, kPrivRoPerm, true, true) ||
-        !allocKernelGpuObj(gScratchObj,   0x00620000ull, GpuPageSize, kPrivRwPerm, true, true)) {
+        !allocKernelGpuObj(gScratchObj,   0x00620000ull, GpuPageSize, kPrivRwPerm, true, true) ||
+        !allocKernelGpuObj(gPwrupObj,     A840_PWRUP_IOVA, A840_PWRUP_BYTES, kPrivRwPerm, true, true)) {
         printf("BALDUR TurnipGpu: failed to allocate shared CP control pages\n");
         return false;
     }
@@ -1666,7 +1689,8 @@ bool initKernelGpuObjectsAndRings(void)
     if (!verifyKernelObjAttrs("sqe", gSqeObj, kCodePerm) ||
         !verifyKernelObjAttrs("smmu_info", gSmmuInfoObj, kPrivRoPerm) ||
         !verifyKernelObjAttrs("postamble", gPostambleObj, kPrivRoPerm) ||
-        !verifyKernelObjAttrs("scratch", gScratchObj, kPrivRwPerm)) {
+        !verifyKernelObjAttrs("scratch", gScratchObj, kPrivRwPerm) ||
+        !verifyKernelObjAttrs("pwrup", gPwrupObj, kPrivRwPerm)) {
         return false;
     }
     for (unsigned r = 0; r < GpuRings::Count; ++r) {
@@ -1681,7 +1705,7 @@ bool initKernelGpuObjectsAndRings(void)
         nullptr, ringIoWrite32, ringIoRead32, ringIoBarrier, ringIoFenceStatus, ringIoDelayUs,
     };
     /* P0-09: Pass full ASID-encoded TTBR0 (prog.readback.ttbr0) to BaldurA840Rings. */
-    const IOReturn st = gRings.attach(io, bufs, gGpuTtbr0);
+    const IOReturn st = gRings.attach(io, bufs, gGpuTtbr0, gSingleRing);
     if (st != kIOReturnSuccess) {
         printf("BALDUR TurnipGpu: BaldurA840Rings::attach failed (%#x)\n", unsigned(st));
         return false;
@@ -1818,6 +1842,10 @@ bool waitCpIdle(uint32_t targetWptr, unsigned ms)
     for (unsigned t = 0; t < ms * 10u; ++t) {
         const uint32_t rptr = gr(A8XX_CP_RB_RPTR);
         const uint32_t st = gr(A8XX_RBBM_STATUS);
+        const uint32_t int0 = gr(A8XX_RBBM_INT_0_STATUS);
+        if (int0 & A8XX_INT_FATAL) {
+            return false;
+        }
         if (rptr == targetWptr && !(st & ~1u)) {
             return true;
         }
@@ -1826,13 +1854,194 @@ bool waitCpIdle(uint32_t targetWptr, unsigned ms)
     return false;
 }
 
-/* ---- A840v2 CP hw_init + SQE + ME_INIT + ZAP + UBWC6/nonctxt/protect --------------- */
+uint64_t gmuIfpcTicks(void)
+{
+    const uint32_t hi = gmuRd(A8XX_GMU_POWER_COUNTER_XO1_H);
+    uint32_t lo = gmuRd(A8XX_GMU_POWER_COUNTER_XO1_L);
+    const uint32_t hi2 = gmuRd(A8XX_GMU_POWER_COUNTER_XO1_H);
+    if (hi2 != hi) {
+        lo = gmuRd(A8XX_GMU_POWER_COUNTER_XO1_L);
+    }
+    return (uint64_t(hi2) << 32) | lo;
+}
+
+/* Must be called with GX powered on and gApertureLock held (never in IRQ or sysctl). */
+void captureDiagSnapshotApertureLocked(DiagSnapshot *dst)
+{
+    if (!dst) {
+        return;
+    }
+    DiagSnapshot s{};
+    s.valid = 1u;
+    s.rbbmStatus = gr(A8XX_RBBM_STATUS);
+    s.cpGlobalInt = gr(A8XX_CP_INTERRUPT_STATUS_GLOBAL);
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    s.ucheGmemMin = gr(A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN);
+    s.spGmemMin = gr(A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN);
+    s.ucheMode = gr(A8XX_UCHE_MODE_CNTL);
+    s.spReadSel = gr(A8XX_SP_READ_SEL);
+    s.gmemProtect = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_GC_GMEM_PROTECT);
+    s.rbCcuCntl = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_CCU_CNTL);
+    s.rbCsGmemSr = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE);
+    s.rbRbpCntl = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_RBP_CNTL);
+    s.rbDbgEco = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_DBG_ECO_CNTL);
+    s.brHwFault = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_CP_HW_FAULT_STATUS_PIPE);
+    s.brSwFault = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_CP_INTERRUPT_STATUS_PIPE);
+    s.brProtStat = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_CP_PROTECT_STATUS_PIPE);
+    s.bvHwFault = grPipeSlice(A8XX_PIPE_BV, gFirstSlice, A8XX_CP_HW_FAULT_STATUS_PIPE);
+    s.bvSwFault = grPipeSlice(A8XX_PIPE_BV, gFirstSlice, A8XX_CP_INTERRUPT_STATUS_PIPE);
+    s.bvProtStat = grPipeSlice(A8XX_PIPE_BV, gFirstSlice, A8XX_CP_PROTECT_STATUS_PIPE);
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    s.fsr = mmioRd(gSmmuVa, gGpuCbOff + A840_SMMU_CB_FSR);
+    s.ttbr0Match = (mmioRd64(gSmmuVa, gGpuCbOff + A840_SMMU_CB_TTBR0) == gGpuTtbr0) ? 1u : 0u;
+    s.ifpcTicks = gmuIfpcTicks();
+
+    if (gDiagLock) {
+        IOLockLock(gDiagLock);
+        s.gen = dst->gen + 1u;
+        *dst = s;
+        IOLockUnlock(gDiagLock);
+    } else {
+        s.gen = dst->gen + 1u;
+        *dst = s;
+    }
+}
+
+int baldurTurnipGpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    DiagSnapshot boot{}, live{};
+    if (gDiagLock) {
+        IOLockLock(gDiagLock);
+        boot = gBootSnap;
+        live = gLiveSnap;
+        IOLockUnlock(gDiagLock);
+    }
+    const DiagSnapshot &cur = live.valid ? live : boot;
+    char text[768];
+    int n = snprintf(
+        text, sizeof(text),
+        "ready=%u chip=%#x preempt=%u single=%u lost=%u rec=%u "
+        "pwrup=(ok=%u hdr=%#08x bytes=%u gmem_prot=%#x) "
+        "boot=(gmem_prot=%#x uche_gmem=%#x sp_gmem=%#x uche_mode=%#x ccu=%#x sr=%u rbp=%#x eco=%#x sp_rd=%#x ttbr=%u) "
+        "live=(gen=%u gmem_prot=%#x uche_gmem=%#x sp_gmem=%#x uche_mode=%#x ccu=%#x sr=%u rbp=%#x eco=%#x sp_rd=%#x "
+        "rbbm=%#x cp_g=%#x br=%#x/%#x/%#x bv=%#x/%#x/%#x fsr=%#x ttbr=%u ifpc=%llu) "
+        "sw=(req=%llu done=%llu cur=%u last=%u->%u) "
+        "irq=(tot=%llu flush=%llu cpsw=%llu hwerr=%llu hang=%llu ahb=%llu oob=%llu trap=%llu tsb=%llu fuse=%llu oth=%llu) "
+        "faults=%llu",
+        __atomic_load_n(&gHwReady, __ATOMIC_ACQUIRE),
+        gChipId,
+        gSingleRing ? 0u : 1u,
+        gSingleRing ? 1u : 0u,
+        __atomic_load_n(&gLost, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gRecoveryCount, __ATOMIC_RELAXED),
+        gPwrupPatched ? 1u : 0u,
+        gPwrupHeader,
+        gPwrupBytes,
+        gPwrupGmemProtect,
+        boot.gmemProtect, boot.ucheGmemMin, boot.spGmemMin, boot.ucheMode,
+        boot.rbCcuCntl, boot.rbCsGmemSr, boot.rbRbpCntl, boot.rbDbgEco, boot.spReadSel, boot.ttbr0Match,
+        cur.gen, cur.gmemProtect, cur.ucheGmemMin, cur.spGmemMin, cur.ucheMode,
+        cur.rbCcuCntl, cur.rbCsGmemSr, cur.rbRbpCntl, cur.rbDbgEco, cur.spReadSel,
+        cur.rbbmStatus, cur.cpGlobalInt,
+        cur.brHwFault, cur.brSwFault, cur.brProtStat,
+        cur.bvHwFault, cur.bvSwFault, cur.bvProtStat,
+        cur.fsr, cur.ttbr0Match, static_cast<unsigned long long>(cur.ifpcTicks),
+        static_cast<unsigned long long>(gRings.switchRequests()),
+        static_cast<unsigned long long>(gRings.switchCompleted()),
+        gRings.current(),
+        gRings.lastSwitchFrom(),
+        gRings.lastSwitchTo(),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqCount, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntCacheFlush, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntCpSw, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntCpHwErr, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntHang, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntAhbErr, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntUcheOob, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntUcheTrap, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntTsbErr, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntSwFuse, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIrqIntOther, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gFaultTotalCount, __ATOMIC_RELAXED)));
+    if (n < 0) n = 0;
+    if (static_cast<size_t>(n) >= sizeof(text)) n = static_cast<int>(sizeof(text) - 1u);
+    return SYSCTL_OUT(req, text, static_cast<size_t>(n));
+}
+
+void registerTurnipGpuSysctl(void)
+{
+    if (gTurnipSysctlReg) {
+        return;
+    }
+    gTurnipGpuOid.oid_parent = &sysctl__kern_children;
+    gTurnipGpuOid.oid_number = OID_AUTO;
+    gTurnipGpuOid.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gTurnipGpuOid.oid_name = "baldur_turnipgpu";
+    gTurnipGpuOid.oid_handler = baldurTurnipGpuSysctl;
+    gTurnipGpuOid.oid_fmt = "A";
+    gTurnipGpuOid.oid_descr = "TB323FU TurnipMetal Adreno 840v2 diagnostics";
+    gTurnipGpuOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTurnipGpuOid);
+    gTurnipSysctlReg = true;
+}
+
+bool patchPwrupReglistApertureLocked(void)
+{
+    gPwrupPatched = false;
+    gPwrupBytes = 0u;
+    gPwrupHeader = 0u;
+    gPwrupGmemProtect = 0u;
+
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    size_t written = 0u;
+    uint32_t capturedGmemProtect = 0u;
+    const bool ok = baldurA840BuildPwrupReglist(
+        gPwrupObj.mem.mapping(),
+        A840_PWRUP_BYTES,
+        [](uint32_t reg) -> uint32_t {
+            gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+            return gr(reg);
+        },
+        [](uint32_t pipe, uint32_t reg) -> uint32_t {
+            return grPipeSlice(pipe, gFirstSlice, reg);
+        },
+        []() {
+#ifdef __aarch64__
+            __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        },
+        &written,
+        &capturedGmemProtect);
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+
+    if (!ok || written != kA840PwrupTotalBytes) {
+        printf("BALDUR TurnipGpu: patchPwrup failed (ok=%u written=%zu want=%u)\n",
+               ok ? 1u : 0u, written, kA840PwrupTotalBytes);
+        return false;
+    }
+    const auto *hdr = static_cast<const volatile uint32_t *>(gPwrupObj.mem.mapping());
+    if (hdr[3] != kA840PwrupHeaderWord3 || capturedGmemProtect != A840_RB_GC_GMEM_PROTECT_VALUE) {
+        printf("BALDUR TurnipGpu: patchPwrup verify failed (hdr=%#08x want=%#08x gmem_prot=%#x want=%#x)\n",
+               hdr[3], kA840PwrupHeaderWord3, capturedGmemProtect, A840_RB_GC_GMEM_PROTECT_VALUE);
+        return false;
+    }
+    gPwrupBytes = static_cast<uint32_t>(written);
+    gPwrupHeader = hdr[3];
+    gPwrupGmemProtect = capturedGmemProtect;
+    gPwrupPatched = true;
+    return true;
+}
+
+/* ---- A840v2 CP hw_init + SQE + ME_INIT + ZAP + pwrup_reglist + preempt ------------- */
+/* Strictly aligned with Linux mainline a8xx_gpu.c::hw_init() and a8xx_preempt_hw_init(). */
 bool initCpAndHw(void)
 {
-    /* Reset gZapOk on every cold start / recovery before attempting secure-off (P0-12). */
+    IOLockLock(gApertureLock);
+    /* Reset gZapOk and pwrup state on every cold start / recovery before bring-up. */
     gZapOk = false;
-    gRings.restart();
+    gPwrupPatched = false;
 
+    /* 1. Clear aperture, GBIF/RBBM halts (with posting reads), and SECVID TSB. */
     gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
     gw(A8XX_GBIF_HALT, 0u);
     (void)gr(A8XX_GBIF_HALT);
@@ -1842,66 +2051,19 @@ bool initCpAndHw(void)
     gw64(A8XX_RBBM_SECVID_TSB_TRUSTED_BASE, 0u);
     gw(A8XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
 
-    static constexpr uint32_t kPipes[] = {1u, 2u, 4u, 5u, 6u, 7u};
-    for (uint32_t p : kPipes) {
-        const uint32_t want = (p == 1u) ? 0x6fu : 0x0fu;
-        gwPipe(p, A8XX_CP_APRIV_CNTL_PIPE, want);
-        const uint32_t rb = gr(A8XX_CP_APRIV_CNTL_PIPE);
-        if ((rb & want) != want) {
-            gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
-            printf("BALDUR TurnipGpu: CP_APRIV_CNTL_PIPE pipe %u verify failed (got=%#x want=%#x)\n", p, rb, want);
-            return false;
-        }
-    }
-    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
-
-    gw64(A8XX_CP_SQE_INSTR_BASE, gSqeObj.range.iova);
-    gw64(A8XX_CP_RB_BASE, gRings[GpuRings::Desktop].ringIova());
-    gw(A8XX_CP_RB_CNTL, A840_CP_RB_CNTL_VALUE);
-    gw64(A8XX_CP_RB_RPTR_ADDR, gRings[GpuRings::Desktop].memptrsIova() + A840_MEMPTRS_RPTR);
-    gw64(A8XX_CP_RB_RPTR_ADDR_BV, gRings[GpuRings::Desktop].memptrsIova() + A840_MEMPTRS_BV_RPTR);
-    gw(A8XX_CP_SQE_CNTL, 1u);
-    IODelay(1000);
-
-    const uint64_t meInitScratch = gScratchObj.range.iova + 0x800u;
-    const uint32_t meInit[10] = {
-        a840Pm4Type7(A8XX_PM4_CP_THREAD_CONTROL, 1u), 0x08000000u,
-        a840Pm4Type7(A8XX_PM4_CP_ME_INIT, 7u),
-        0x0000014bu, 0x00000003u, 0x20000000u, 0x00000002u,
-        static_cast<uint32_t>(meInitScratch), static_cast<uint32_t>(meInitScratch >> 32),
-        0x80000000u,
-    };
-    uint32_t wptr = 0;
-    if (gRings[GpuRings::Desktop].submitRaw(meInit, 10u, &wptr) != kIOReturnSuccess || !waitCpIdle(wptr, 1000u)) {
-        printf("BALDUR TurnipGpu: CP_ME_INIT failed (rptr=%u wptr=%u rbbm=%08x)\n",
-               gr(A8XX_CP_RB_RPTR), wptr, gr(A8XX_RBBM_STATUS));
-        return false;
-    }
-
-    /* Fail bring-up / recovery if ZAP load or CP_SET_SECURE_MODE(0) fails (P0-12). */
-    if (!loadZapOnce()) {
-        printf("BALDUR TurnipGpu: ZAP firmware load/auth failed\n");
-        return false;
-    }
-    const uint32_t secOff[2] = {a840Pm4Type7(A8XX_PM4_CP_SET_SECURE_MODE, 1u), 0u};
-    if (gRings[GpuRings::Desktop].submitRaw(secOff, 2u, &wptr) != kIOReturnSuccess || !waitCpIdle(wptr, 1000u)) {
-        printf("BALDUR TurnipGpu: CP_SET_SECURE_MODE(0) failed (rptr=%u wptr=%u rbbm=%08x)\n",
-               gr(A8XX_CP_RB_RPTR), wptr, gr(A8XX_RBBM_STATUS));
-        return false;
-    }
-    gZapOk = true;
-
-    /* Full A840v2 hw_init: GMEM range, UCHE trap, UBWC6, bicubic, nonctxt, protect, masks. */
-    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    /* 2. Core hw_init registers BEFORE SQE/ME_INIT (GMEM range, UCHE trap, perfctrs,
+     *    UBWC6, bicubic, UCHE_CLIENT_PF, exact Linux a840_nonctxt_regs, hang detect,
+     *    GMU busy/IFPC counters, 68-entry kaanapali_protect, GMEM save/restore). */
     gw(A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
-    gw64(0x00f08u, A840_GMEM_BASE);
-    gw64(0x0ae10u, A840_GMEM_BASE);
+    gw64(A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, A840_GMEM_BASE);
+    gw64(A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN, A840_GMEM_BASE);
     gw64(0x00e08u, A840_UCHE_TRAP_BASE);
     gw64(0x00e06u, A840_UCHE_TRAP_BASE);
     gw64(0x00f06u, A840_UCHE_TRAP_BASE);
     gw64(0x00f04u, A840_UCHE_TRAP_BASE);
     gw(A8XX_RBBM_PERFCTR_CNTL, 1u);
     gw(A8XX_RBBM_SLICE_PERFCTR_CNTL, 1u);
+    gmuWr(A8XX_GMU_POWER_COUNTER_SELECT_XO1, 0x4u); /* IFPC countable on XOCLK1 */
     gw(A8XX_CP_PERFCTR_CP_SEL(0), 1u);
 
     gwPipe(A8XX_PIPE_BV, 0x8700u, 0x60u);
@@ -1916,53 +2078,180 @@ bool initCpAndHw(void)
     }
     gw(A8XX_UCHE_CLIENT_PF, (1u << 7) | 1u);
 
-    for (uint32_t pipe = A8XX_PIPE_NONE; pipe <= A8XX_PIPE_BV; ++pipe) {
+    for (uint32_t pipe = A8XX_PIPE_NONE; pipe <= A8XX_PIPE_DDE_BV; ++pipe) {
+        if (pipe == A8XX_PIPE_LPAC) {
+            continue;
+        }
         gw(A8XX_CP_APERTURE_CNTL_HOST, A8XX_CP_APERTURE_PIPE(pipe));
-        for (const PipeReg &pr : kA840NonCtxt) {
-            if (pr.pipes & (1u << pipe)) {
+        const uint32_t bit = 1u << pipe;
+        for (const BaldurA840PipeReg &pr : kA840NonCtxt) {
+            if (pr.pipes & bit) {
                 gw(pr.off, pr.val);
             }
         }
     }
     gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+
     gw(A8XX_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffffu);
     gw(A8XX_RBBM_SLICE_INTERFACE_HANG_INT_CNTL, 1u << 30);
+    gmuWr(A8XX_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+    gmuWr(A8XX_GMU_POWER_COUNTER_SELECT_XO0, (gmuRd(A8XX_GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+    gmuWr(A8XX_GMU_POWER_COUNTER_ENABLE, 1u);
 
+    /* Exact Linux a8xx_set_cp_protect() with 68-entry kaanapali_protect_regs:
+     * entries 0..63 -> CP_PROTECT_GLOBAL(i); entries 64..67 -> CP_PROTECT_PIPE(0..3) on BR & BV;
+     * last non-zero entry -> CP_PROTECT_PIPE(15) on BR & BV for last-span infinite range. */
     constexpr uint32_t kProtCntl = 0xffff000bu;
     constexpr unsigned kProtCount = sizeof(kA840Protect) / sizeof(kA840Protect[0]);
+    uint32_t finalProt = 0u;
     gwPipe(A8XX_PIPE_BR, A8XX_CP_PROTECT_CNTL_PIPE, kProtCntl);
     gwPipe(A8XX_PIPE_BV, A8XX_CP_PROTECT_CNTL_PIPE, kProtCntl);
     gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
-    for (unsigned i = 0; i < kProtCount; ++i) {
+    for (unsigned i = 0; i < kProtCount && i < 64u; ++i) {
+        if (!kA840Protect[i]) {
+            continue;
+        }
         gw(A8XX_CP_PROTECT_GLOBAL(i), kA840Protect[i]);
+        finalProt = kA840Protect[i];
     }
-    gwPipe(A8XX_PIPE_BR, A8XX_CP_PROTECT_PIPE_LAST, kA840Protect[kProtCount - 1u]);
-    gwPipe(A8XX_PIPE_BV, A8XX_CP_PROTECT_PIPE_LAST, kA840Protect[kProtCount - 1u]);
-    gwPipe(A8XX_PIPE_BR, 0x8e50u, 1u);
-    for (uint32_t p : kPipes) {
-        gwPipe(p, A8XX_CP_INTERRUPT_MASK_PIPE, 0x7e83f7fu);
-        gwPipe(p, A8XX_CP_HW_FAULT_MASK_PIPE, 0x77fu);
+    for (unsigned i = 64u; i < kProtCount; ++i) {
+        if (!kA840Protect[i]) {
+            continue;
+        }
+        gwPipe(A8XX_PIPE_BR, A8XX_CP_PROTECT_PIPE(i - 64u), kA840Protect[i]);
+        gwPipe(A8XX_PIPE_BV, A8XX_CP_PROTECT_PIPE(i - 64u), kA840Protect[i]);
+        finalProt = kA840Protect[i];
     }
-    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
-    gw(A8XX_CP_INTERRUPT_MASK_GLOBAL, 0x7f007fu);
-    gw(A8XX_RBBM_INT_CLEAR_CMD, ~0u);
-    gw(A8XX_RBBM_INT_0_MASK, A8XX_INT_MASK);
-    gwPipe(A8XX_PIPE_BR, 0x8e09u, 0x12000000u);
-    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
-    gw(A8XX_GBIF_CX_CONFIG, gr(A8XX_GBIF_CX_CONFIG) & ~1u);
+    gwPipe(A8XX_PIPE_BR, A8XX_CP_PROTECT_PIPE_LAST, finalProt);
+    gwPipe(A8XX_PIPE_BV, A8XX_CP_PROTECT_PIPE_LAST, finalProt);
+    gwPipe(A8XX_PIPE_BR, A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, 1u);
 
-    /* Arm CP preemption save/postamble addresses and yield to enable ring switching. */
-    if (gRings[GpuRings::Desktop].begin() != kIOReturnSuccess ||
-        !waitCpIdle(gRings[GpuRings::Desktop].writeIndex(), 1000u)) {
-        printf("BALDUR TurnipGpu: CP preemption begin() failed\n");
+    /* 3. Per-pipe APRIV & fault masks (skip LPAC) + global & RBBM interrupt masks. */
+    static constexpr uint32_t kPipes[] = {
+        A8XX_PIPE_BR, A8XX_PIPE_BV, A8XX_PIPE_AQE0, A8XX_PIPE_AQE1, A8XX_PIPE_DDE_BR, A8XX_PIPE_DDE_BV,
+    };
+    for (uint32_t p : kPipes) {
+        const uint32_t want = (p == A8XX_PIPE_BR) ? 0x6fu : 0x0fu;
+        gwPipe(p, A8XX_CP_APRIV_CNTL_PIPE, want);
+        const uint32_t rb = gr(A8XX_CP_APRIV_CNTL_PIPE);
+        if ((rb & want) != want) {
+            gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+            IOLockUnlock(gApertureLock);
+            printf("BALDUR TurnipGpu: CP_APRIV_CNTL_PIPE pipe %u verify failed (got=%#x want=%#x)\n", p, rb, want);
+            return false;
+        }
+        gw(A8XX_CP_INTERRUPT_MASK_PIPE, 0x07e83f7fu);
+        gw(A8XX_CP_HW_FAULT_MASK_PIPE, 0x0000077fu);
+    }
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    const uint32_t staleInt = gr(A8XX_RBBM_INT_0_STATUS);
+    if (staleInt) {
+        gw(A8XX_RBBM_INT_CLEAR_CMD, staleInt);
+    }
+    gw(A8XX_CP_INTERRUPT_MASK_GLOBAL, 0x007f007fu);
+    gw(A8XX_RBBM_INT_0_MASK, A8XX_INT_MASK);
+
+    /* 4. SQE microcode base, ring0 registers, preemption records & SMMU_INFO=0 BEFORE SQE start. */
+    gRings.restart();
+    gw64(A8XX_CP_SQE_INSTR_BASE, gSqeObj.range.iova);
+    gw64(A8XX_CP_RB_BASE, gRings[GpuRings::Desktop].ringIova());
+    gw(A8XX_CP_RB_CNTL, A840_CP_RB_CNTL_VALUE);
+    gw64(A8XX_CP_RB_RPTR_ADDR, gRings[GpuRings::Desktop].memptrsIova() + A840_MEMPTRS_RPTR);
+    gw64(A8XX_CP_RB_RPTR_ADDR_BV, gRings[GpuRings::Desktop].memptrsIova() + A840_MEMPTRS_BV_RPTR);
+    gw64(A8XX_CP_CONTEXT_SWITCH_SMMU_INFO, 0u);
+    gwPipe(A8XX_PIPE_BR, A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, 1u);
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+
+    /* Zero dedicated pwrup_reglist page before starting SQE so ME_INIT sees clean zeroed lock/lengths. */
+    memset(gPwrupObj.mem.mapping(), 0, A840_PWRUP_BYTES);
+#ifdef __aarch64__
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+
+    /* 5. Start SQE and submit CP_THREAD_CONTROL(bit27) + CP_ME_INIT(7) with dedicated pwrup page IOVA. */
+    gw(A8XX_CP_SQE_CNTL, 1u);
+#ifdef __aarch64__
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    IODelay(1000);
+
+    const uint64_t pwrupIova = gPwrupObj.range.iova;
+    const uint32_t meInit[10] = {
+        a840Pm4Type7(A8XX_PM4_CP_THREAD_CONTROL, 1u), 0x08000000u,
+        a840Pm4Type7(A8XX_PM4_CP_ME_INIT, 7u),
+        0x0000014bu, 0x00000003u, 0x20000000u, 0x00000002u,
+        static_cast<uint32_t>(pwrupIova), static_cast<uint32_t>(pwrupIova >> 32),
+        0x80000000u,
+    };
+    uint32_t wptr = 0;
+    if (gRings[GpuRings::Desktop].submitRaw(meInit, 10u, &wptr) != kIOReturnSuccess || !waitCpIdle(wptr, 1000u)) {
+        const uint32_t rptr = gr(A8XX_CP_RB_RPTR), rbbm = gr(A8XX_RBBM_STATUS), int0 = gr(A8XX_RBBM_INT_0_STATUS);
+        IOLockUnlock(gApertureLock);
+        printf("BALDUR TurnipGpu: CP_ME_INIT failed (rptr=%u wptr=%u rbbm=%08x int0=%08x)\n", rptr, wptr, rbbm, int0);
         return false;
     }
-    /* Verify CB0 TTBR0 still holds the expected ASID-encoded root after CP bring-up (P0-09). */
+
+    /* 6. Load ZAP firmware and exit secure mode via CP_SET_SECURE_MODE(0). */
+    if (!loadZapOnce()) {
+        IOLockUnlock(gApertureLock);
+        printf("BALDUR TurnipGpu: ZAP firmware load/auth failed\n");
+        return false;
+    }
+    const uint32_t secOff[2] = {a840Pm4Type7(A8XX_PM4_CP_SET_SECURE_MODE, 1u), 0u};
+    if (gRings[GpuRings::Desktop].submitRaw(secOff, 2u, &wptr) != kIOReturnSuccess || !waitCpIdle(wptr, 1000u)) {
+        const uint32_t rptr = gr(A8XX_CP_RB_RPTR), rbbm = gr(A8XX_RBBM_STATUS), int0 = gr(A8XX_RBBM_INT_0_STATUS);
+        IOLockUnlock(gApertureLock);
+        printf("BALDUR TurnipGpu: CP_SET_SECURE_MODE(0) failed (rptr=%u wptr=%u rbbm=%08x int0=%08x)\n",
+               rptr, wptr, rbbm, int0);
+        return false;
+    }
+    gZapOk = true;
+
+    /* 7. Program RB_GC_GMEM_PROTECT on PIPE_BR AFTER leaving secure mode and verify readback. */
+    gwPipe(A8XX_PIPE_BR, A8XX_RB_GC_GMEM_PROTECT, A840_RB_GC_GMEM_PROTECT_VALUE);
+    const uint32_t gmemProtRb = grPipeSlice(A8XX_PIPE_BR, gFirstSlice, A8XX_RB_GC_GMEM_PROTECT);
+    gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+    if (gmemProtRb != A840_RB_GC_GMEM_PROTECT_VALUE) {
+        IOLockUnlock(gApertureLock);
+        printf("BALDUR TurnipGpu: RB_GC_GMEM_PROTECT readback mismatch (got=%#x want=%#x)\n",
+               gmemProtRb, A840_RB_GC_GMEM_PROTECT_VALUE);
+        return false;
+    }
+
+    /* 8. Populate SQE pwrup_reglist (84 IFPC + 48 pwrup + 110 dynamic triplets = 2392 B)
+     *    BEFORE enabling preemption or releasing control to user workloads. */
+    if (!patchPwrupReglistApertureLocked()) {
+        IOLockUnlock(gApertureLock);
+        return false;
+    }
+
+    /* Disable GBIF CX clock gating (HWCG kept off for controlled bring-up). */
+    gw(A8XX_GBIF_CX_CONFIG, gr(A8XX_GBIF_CX_CONFIG) & ~1u);
+
+    /* 9. Arm CP preemption save/postamble addresses and yield ONLY in multi-ring mode. */
+    if (!gSingleRing) {
+        if (gRings[GpuRings::Desktop].begin() != kIOReturnSuccess ||
+            !waitCpIdle(gRings[GpuRings::Desktop].writeIndex(), 1000u)) {
+            IOLockUnlock(gApertureLock);
+            printf("BALDUR TurnipGpu: CP preemption begin() failed\n");
+            return false;
+        }
+    }
+
+    /* 10. Verify CB0 TTBR0 and capture boot diagnostic register snapshot. */
     const uint64_t ttbr0 = mmioRd64(gSmmuVa, gGpuCbOff + A840_SMMU_CB_TTBR0);
     if (ttbr0 != gGpuTtbr0) {
+        IOLockUnlock(gApertureLock);
         printf("BALDUR TurnipGpu: CB0 TTBR0 readback mismatch after CP init\n");
         return false;
     }
+    captureDiagSnapshotApertureLocked(&gBootSnap);
+    captureDiagSnapshotApertureLocked(&gLiveSnap);
+    IOLockUnlock(gApertureLock);
+
+    printf("BALDUR TurnipGpu: CP hw_init OK (preempt=%u pwrup=%#08x/%uB gmem_prot=%#x uche_gmem=%#x sp_gmem=%#x ccu=%#x)\n",
+           gSingleRing ? 0u : 1u, gPwrupHeader, gPwrupBytes,
+           gBootSnap.gmemProtect, gBootSnap.ucheGmemMin, gBootSnap.spGmemMin, gBootSnap.rbCcuCntl);
     return true;
 }
 
@@ -2030,7 +2319,8 @@ bool probeHardwareCoherency(void)
 #endif
     const GpuIb ib = {probe->range.iova, 4u, GpuIbBegins};
     uint32_t seq = 0;
-    const IOReturn subSt = gRings.submit(GpuRings::Desktop, 1u, &ib, 1u, &seq);
+    /* Use reserved kernel context UINT32_MAX so user connection id=1 always triggers a clean reset. */
+    const IOReturn subSt = gRings.submit(GpuRings::Desktop, UINT32_MAX, &ib, 1u, &seq);
     if (subSt != kIOReturnSuccess) {
         printf("BALDUR TurnipGpu: HW IO-coherence probe submit failed (%#x)\n", unsigned(subSt));
         gSpace.release(&probe->range);
@@ -2094,6 +2384,7 @@ bool probeHardwareCoherency(void)
         printf("BALDUR TurnipGpu: HW IO-coherence probe DATA MISMATCH (got=%#x want=0xc0ffee42)\n", observed);
         return false;
     }
+    gRings[GpuRings::Desktop].useContext(0u);
     printf("BALDUR TurnipGpu: HW IO-coherence probe PASS\n");
     return true;
 }
@@ -2212,6 +2503,7 @@ void recoverCallFn(void *, void *)
                          (uint64_t(mmioRd(gSmmuVa, gGpuCbOff + A840_SMMU_CB_FAR_HI)) << 32);
     bool dmaQuiesced = false;
     if (gxOn) {
+        IOLockLock(gApertureLock);
         const uint32_t rbbm = gr(A8XX_RBBM_STATUS);
         const uint32_t int0 = gr(A8XX_RBBM_INT_0_STATUS);
         const uint32_t rptr = gr(A8XX_CP_RB_RPTR);
@@ -2220,6 +2512,7 @@ void recoverCallFn(void *, void *)
                                (uint64_t(grPipe(A8XX_PIPE_BR, A8XX_CP_IB1_BASE + 1u)) << 32);
         const uint32_t brRem = gr(A8XX_CP_IB1_REM_SIZE);
         gw(A8XX_CP_APERTURE_CNTL_HOST, 0u);
+        IOLockUnlock(gApertureLock);
         printf("BALDUR TurnipGpu: RECOVERY (%s cause=%#x) ring=%u rbbm=%08x int0=%08x rptr=%u wptr=%u br_ib1=%#llx(rem=%u) fsr=%08x far=%#llx\n",
                gRecoveryReason, gRecoveryCause, gRings.current(), rbbm, int0, rptr, wptr,
                static_cast<unsigned long long>(brIb1), brRem, fsr, static_cast<unsigned long long>(far));
@@ -2298,6 +2591,7 @@ void recoverCallFn(void *, void *)
     }
 
     /* Recovery succeeded: reset IRQ storm counters and reopen scheduling/IRQ only after completion. */
+    __atomic_fetch_add(&gRecoveryCount, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gDmaStopped, 0u, __ATOMIC_RELEASE);
     gIrqEmptyRun = 0u;
     gIrqNoProgRun = 0u;
@@ -2519,6 +2813,17 @@ void serviceThread(void *, wait_result_t)
         if (tickNs >= 1000000000ull) {
             lastTickT = t;
             gDevice.tick();
+            if (!__atomic_load_n(&gRecovering, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&gLost, __ATOMIC_ACQUIRE) &&
+                (gmuRd(A8XX_GMUCX_GFX_PWR_CLK_STATUS) & 3u) == 0u) {
+                IOLockLock(gApertureLock);
+                if (!__atomic_load_n(&gRecovering, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&gLost, __ATOMIC_ACQUIRE) &&
+                    (gmuRd(A8XX_GMUCX_GFX_PWR_CLK_STATUS) & 3u) == 0u) {
+                    captureDiagSnapshotApertureLocked(&gLiveSnap);
+                }
+                IOLockUnlock(gApertureLock);
+            }
         }
 
         if (fixed || __atomic_load_n(&gRecovering, __ATOMIC_ACQUIRE) != 0u) {
@@ -2623,12 +2928,20 @@ extern "C" int baldur_turnip_hw_bringup(void)
     gTlbLock = IOLockAlloc();
     gRecoverLock = IOLockAlloc();
     gHfiLock = IOLockAlloc();
+    gApertureLock = IOLockAlloc();
+    gDiagLock = IOLockAlloc();
     gRetireCall = GpuCallAllocate(retireCallFn, nullptr);
     gRecoverCall = GpuCallAllocate(recoverCallFn, nullptr);
-    if (!gScmLock || !gTlbLock || !gRecoverLock || !gHfiLock || !gRetireCall || !gRecoverCall) {
+    if (!gScmLock || !gTlbLock || !gRecoverLock || !gHfiLock ||
+        !gApertureLock || !gDiagLock || !gRetireCall || !gRecoverCall) {
         __atomic_store_n(&bringupState, 3u, __ATOMIC_RELEASE);
         return 0;
     }
+
+    uint32_t preemptArg = 1u;
+    (void)PE_parse_boot_argn("baldur-turnip-preempt", &preemptArg, sizeof(preemptArg));
+    gSingleRing = (preemptArg == 0u);
+    registerTurnipGpuSysctl();
 
     uint32_t perf = 3u, bwi = 2u;
     (void)PE_parse_boot_argn("baldur-a840-perf", &perf, sizeof(perf));
@@ -2756,6 +3069,20 @@ extern "C" int baldur_turnip_hw_irq(void)
     ++gIrqCount;
 
     if (st != 0u) {
+        if (st & A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS) __atomic_fetch_add(&gIrqIntCacheFlush, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_CP_SW)             __atomic_fetch_add(&gIrqIntCpSw, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_CP_HW_ERROR)       __atomic_fetch_add(&gIrqIntCpHwErr, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_HANG_DETECT)       __atomic_fetch_add(&gIrqIntHang, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_CP_AHB_ERROR)      __atomic_fetch_add(&gIrqIntAhbErr, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_UCHE_OOB_ACCESS)   __atomic_fetch_add(&gIrqIntUcheOob, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_UCHE_TRAP_INTR)    __atomic_fetch_add(&gIrqIntUcheTrap, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_TSBWRITEERROR)     __atomic_fetch_add(&gIrqIntTsbErr, 1u, __ATOMIC_RELAXED);
+        if (st & A8XX_RBBM_INT_0_SWFUSEVIOLATION)   __atomic_fetch_add(&gIrqIntSwFuse, 1u, __ATOMIC_RELAXED);
+        constexpr uint32_t kKnownIrqBits =
+            A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS | A8XX_RBBM_INT_0_CP_SW | A8XX_RBBM_INT_0_CP_HW_ERROR |
+            A8XX_RBBM_INT_0_HANG_DETECT | A8XX_RBBM_INT_0_CP_AHB_ERROR | A8XX_RBBM_INT_0_UCHE_OOB_ACCESS |
+            A8XX_RBBM_INT_0_UCHE_TRAP_INTR | A8XX_RBBM_INT_0_TSBWRITEERROR | A8XX_RBBM_INT_0_SWFUSEVIOLATION;
+        if (st & ~kKnownIrqBits)                    __atomic_fetch_add(&gIrqIntOther, 1u, __ATOMIC_RELAXED);
         gw(A8XX_RBBM_INT_CLEAR_CMD, st);
     }
 

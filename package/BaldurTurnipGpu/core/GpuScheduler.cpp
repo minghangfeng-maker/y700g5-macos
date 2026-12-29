@@ -13,8 +13,8 @@ bool GpuScheduler::init(GpuRings *rings)
 unsigned GpuScheduler::ringFor(GpuJob *job) const
 {
     if(__atomic_load_n(&job->marking,__ATOMIC_ACQUIRE) || (job->cold && !job->skipped))return NotYet;
-    unsigned ring=job->desktop?unsigned(GpuRings::Desktop):1;
-    while(!job->desktop && ring<FreeRing && !(lanes_[ring].depth() && lanes_[ring].owner==job->owner))++ring;
+    unsigned ring=(rings_->singleRing() || job->desktop)?unsigned(GpuRings::Desktop):1;
+    while(!rings_->singleRing() && !job->desktop && ring<FreeRing && !(lanes_[ring].depth() && lanes_[ring].owner==job->owner))++ring;
     if(ring!=FreeRing && lanes_[ring].depth()>=RingDepth)return NotYet;
     /* A ring runs its jobs in order, so what waits for one may follow it there. The other rings' have to be done. */
     const auto met=[&](const GpuMoment &moment) {
@@ -177,8 +177,9 @@ bool GpuScheduler::tick()
         halted_=lanes_[current].running.first->skipped;
     }
     if(halted_)return false;
+    if(rings_->singleRing())return true;
     uint32_t seq;
-    return !rings_->submit(current==GpuRings::Desktop,0,nullptr,0,&seq);
+    return !rings_->submit(current==GpuRings::Desktop?1u:unsigned(GpuRings::Desktop),0,nullptr,0,&seq);
 }
 
 GpuJob *GpuScheduler::rewind(bool blame,Replay &replay)

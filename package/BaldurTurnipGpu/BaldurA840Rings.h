@@ -65,6 +65,7 @@ public:
         uint32_t postamble_words;
         bool anywhere;
         uint32_t first;
+        bool preempt = true;
     };
 
     using MoreFn = IOReturn (*)(void *cookie);
@@ -139,7 +140,8 @@ public:
     static constexpr uint64_t RetryNs = 100000ull;
     static constexpr uint64_t SwitchNs = 5000000000ull;
 
-    IOReturn attach(const BaldurA840RingIo &io, const BaldurA840RingBuffers &buffers, uint64_t ttbr0);
+    IOReturn attach(const BaldurA840RingIo &io, const BaldurA840RingBuffers &buffers,
+                    uint64_t ttbr0, bool singleRing = false);
     void restart();
     void stop() override
     {
@@ -156,6 +158,12 @@ public:
     void enter(unsigned ring, uint64_t used) override;
     uint64_t used(unsigned ring) const override { return __atomic_load_n(&used_[ring], __ATOMIC_RELAXED); }
     GpuTimes &switches() override { return times_; }
+    bool singleRing() const override { return single_ring_; }
+
+    uint64_t switchRequests() const { return __atomic_load_n(&switch_requests_, __ATOMIC_RELAXED); }
+    uint64_t switchCompleted() const { return __atomic_load_n(&switch_completed_, __ATOMIC_RELAXED); }
+    uint32_t lastSwitchFrom() const { return __atomic_load_n(&last_from_, __ATOMIC_RELAXED); }
+    uint32_t lastSwitchTo() const { return __atomic_load_n(&last_to_, __ATOMIC_RELAXED); }
 
     BaldurA840Ring &operator[](unsigned ring) { return ring_[ring]; }
     const BaldurA840Ring &operator[](unsigned ring) const { return ring_[ring]; }
@@ -232,6 +240,11 @@ private:
     uint32_t switching_ = 0;
     uint32_t leave_retries_ = 0;
     uint32_t alarm_active_ = 0;
+    uint64_t switch_requests_ = 0;
+    uint64_t switch_completed_ = 0;
+    uint32_t last_from_ = 0;
+    uint32_t last_to_ = 0;
+    bool single_ring_ = false;
     bool stopped_ = false;
     bool failed_ = false;
     uint64_t asked_ = 0;
