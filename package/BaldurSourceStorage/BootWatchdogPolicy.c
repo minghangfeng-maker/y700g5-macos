@@ -24,58 +24,207 @@ static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+static const char policy_watchdogd_label[] = "com.apple.watchdogd";
 /* Dead-daemon suppressions: PerfPowerServices is now served natively by BaldurAppleSmc.cpp
- * (returning 0xb8 on GET_KEY_FROM_INDEX so Battery usage history works at 0% CPU); only suppress
- * non-applicable daemons that respawn/spin on bare-metal SM8850P without camera/FSKit/duet. */
+ * (returning 0xb8 on GET_KEY_FROM_INDEX so Battery usage history works at 0% CPU); fskitd is
+ * kept enabled for System Settings -> General -> Storage; only suppress non-applicable daemons
+ * that respawn/spin on bare-metal SM8850P without camera/duet. */
 static const char policy_idle_fix_jobs[] =
-    "com.apple.coreduetd,"
-    "com.apple.filesystems.fskitd,com.apple.cameracaptured";
-static const char policy_sshd_enabled[] = "<key>com.openssh.sshd</key><false/>";
+    "com.apple.coreduetd,com.apple.cameracaptured";
+static const char policy_sshd_label[] = "com.openssh.sshd";
+static const char policy_fskitd_label[] = "com.apple.filesystems.fskitd";
+static const char policy_fskitd_enabled[] = "<key>com.apple.filesystems.fskitd</key><false/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
 
+#define BALDUR_POLICY_MAX_ENTRIES 104
+
+struct policy_seen_entry {
+    const char *label;
+    uint8_t len;
+    uint8_t disabled;
+};
+
 static int
-append_job_state(char *policy, size_t cap, const char **cursor, int disabled)
+job_list_contains_n(const char *list, const char *target, size_t target_len)
 {
-    const char *p = *cursor;
-    while (*p == ',') {
-        ++p;
-    }
-    if (!*p) {
-        *cursor = p;
-        return 0;
-    }
-    const char *start = p;
-    while (*p && *p != ',') {
-        char ch = *p;
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-              (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
-            return EINVAL;
+    const char *p = list;
+    while (*p) {
+        while (*p == ',') {
+            ++p;
         }
-        ++p;
+        if (!*p) {
+            break;
+        }
+        const char *start = p;
+        while (*p && *p != ',') {
+            ++p;
+        }
+        if ((size_t)(p - start) == target_len && memcmp(start, target, target_len) == 0) {
+            return 1;
+        }
     }
-    size_t len = (size_t)(p - start);
-    if (!len || len > 120) {
-        return EINVAL;
-    }
-    char label[128];
-    memcpy(label, start, len);
-    label[len] = '\0';
-    if (strlcat(policy, "<key>", cap) >= cap ||
-        strlcat(policy, label, cap) >= cap ||
-        strlcat(policy, disabled ? "</key><true/>" : "</key><false/>", cap) >= cap) {
-        return ENAMETOOLONG;
-    }
-    *cursor = p;
     return 0;
 }
 
 static int
-append_job(char *policy, size_t cap, const char **cursor)
+policy_append_label(char *policy, size_t cap, size_t *used,
+                    struct policy_seen_entry *seen, size_t *seen_count, size_t seen_cap,
+                    const char *label, size_t len, int disabled)
 {
-    return append_job_state(policy, cap, cursor, 1);
+    if (!len || len > 120) {
+        return EINVAL;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        char ch = label[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
+            return EINVAL;
+        }
+    }
+    const uint8_t state = disabled ? 1u : 0u;
+    for (size_t i = 0; i < *seen_count; ++i) {
+        if ((size_t)seen[i].len == len && memcmp(seen[i].label, label, len) == 0) {
+            if (seen[i].disabled != state) {
+                return EINVAL;
+            }
+            return 0; /* Duplicate label with identical state: skip. */
+        }
+    }
+    if (*seen_count >= seen_cap) {
+        return ENAMETOOLONG;
+    }
+    static const char key_open[] = "<key>";
+    const char *suffix = disabled ? "</key><true/>" : "</key><false/>";
+    const size_t open_len = sizeof(key_open) - 1;
+    const size_t suffix_len = strlen(suffix);
+    const size_t entry_len = open_len + len + suffix_len;
+    const size_t tail_len = sizeof(policy_tail) - 1;
+    /* Reserve space for policy_tail and NUL terminator before appending anything. */
+    if (*used + entry_len + tail_len >= cap) {
+        return ENAMETOOLONG;
+    }
+    memcpy(policy + *used, key_open, open_len);
+    *used += open_len;
+    memcpy(policy + *used, label, len);
+    *used += len;
+    memcpy(policy + *used, suffix, suffix_len);
+    *used += suffix_len;
+    policy[*used] = '\0';
+    seen[*seen_count].label = label;
+    seen[*seen_count].len = (uint8_t)len;
+    seen[*seen_count].disabled = state;
+    (*seen_count)++;
+    return 0;
+}
+
+static int
+policy_append_list(char *policy, size_t cap, size_t *used,
+                   struct policy_seen_entry *seen, size_t *seen_count, size_t seen_cap,
+                   const char *list, int disabled,
+                   const char *override_a, const char *override_b)
+{
+    const char *p = list;
+    while (*p) {
+        while (*p == ',') {
+            ++p;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *start = p;
+        while (*p && *p != ',') {
+            ++p;
+        }
+        size_t len = (size_t)(p - start);
+        if ((override_a && job_list_contains_n(override_a, start, len)) ||
+            (override_b && job_list_contains_n(override_b, start, len))) {
+            continue;
+        }
+        int err = policy_append_label(policy, cap, used, seen, seen_count, seen_cap,
+                                      start, len, disabled);
+        if (err != 0) {
+            return err;
+        }
+    }
+    return 0;
+}
+
+static int
+build_watchdog_policy_plist(char *policy, size_t cap,
+                            unsigned enabled, unsigned idle_fix,
+                            unsigned ssh_keep, unsigned fskit_keep, int fskit_arg,
+                            const char *jobs, const char *enable_jobs)
+{
+    const size_t head_len = sizeof(policy_head) - 1;
+    const size_t tail_len = sizeof(policy_tail) - 1;
+    if (head_len + tail_len >= cap) {
+        return ENAMETOOLONG;
+    }
+    memcpy(policy, policy_head, head_len + 1);
+    size_t used = head_len;
+    struct policy_seen_entry seen[BALDUR_POLICY_MAX_ENTRIES];
+    size_t seen_count = 0;
+    int error = 0;
+
+    if (enabled &&
+        !job_list_contains_n(jobs, policy_watchdogd_label, sizeof(policy_watchdogd_label) - 1) &&
+        !job_list_contains_n(enable_jobs, policy_watchdogd_label, sizeof(policy_watchdogd_label) - 1)) {
+        if ((error = policy_append_label(policy, cap, &used, seen, &seen_count,
+                                         BALDUR_POLICY_MAX_ENTRIES,
+                                         policy_watchdogd_label, sizeof(policy_watchdogd_label) - 1, 1)) != 0) {
+            return error;
+        }
+    }
+    if (idle_fix) {
+        if ((error = policy_append_list(policy, cap, &used, seen, &seen_count,
+                                        BALDUR_POLICY_MAX_ENTRIES,
+                                        policy_idle_fix_jobs, 1, jobs, enable_jobs)) != 0) {
+            return error;
+        }
+    }
+    if (ssh_keep &&
+        !job_list_contains_n(jobs, policy_sshd_label, sizeof(policy_sshd_label) - 1) &&
+        !job_list_contains_n(enable_jobs, policy_sshd_label, sizeof(policy_sshd_label) - 1)) {
+        if ((error = policy_append_label(policy, cap, &used, seen, &seen_count,
+                                         BALDUR_POLICY_MAX_ENTRIES,
+                                         policy_sshd_label, sizeof(policy_sshd_label) - 1, 0)) != 0) {
+            return error;
+        }
+    }
+    if (!job_list_contains_n(jobs, policy_fskitd_label, sizeof(policy_fskitd_label) - 1) &&
+        !job_list_contains_n(enable_jobs, policy_fskitd_label, sizeof(policy_fskitd_label) - 1)) {
+        if (fskit_keep) {
+            if ((error = policy_append_label(policy, cap, &used, seen, &seen_count,
+                                             BALDUR_POLICY_MAX_ENTRIES,
+                                             policy_fskitd_label, sizeof(policy_fskitd_label) - 1, 0)) != 0) {
+                return error;
+            }
+        } else if (fskit_arg) {
+            if ((error = policy_append_label(policy, cap, &used, seen, &seen_count,
+                                             BALDUR_POLICY_MAX_ENTRIES,
+                                             policy_fskitd_label, sizeof(policy_fskitd_label) - 1, 1)) != 0) {
+                return error;
+            }
+        }
+    }
+    if ((error = policy_append_list(policy, cap, &used, seen, &seen_count,
+                                    BALDUR_POLICY_MAX_ENTRIES,
+                                    jobs, 1, NULL, NULL)) != 0) {
+        return error;
+    }
+    if ((error = policy_append_list(policy, cap, &used, seen, &seen_count,
+                                    BALDUR_POLICY_MAX_ENTRIES,
+                                    enable_jobs, 0, NULL, NULL)) != 0) {
+        return error;
+    }
+    if (used + tail_len >= cap) {
+        return ENAMETOOLONG;
+    }
+    memcpy(policy + used, policy_tail, tail_len + 1);
+    (void)policy_fskitd_enabled;
+    return 0;
 }
 
 static void
@@ -100,11 +249,13 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     unsigned enabled = 0;
     unsigned idle_fix = 1;
     unsigned ssh_keep = 1;
+    unsigned fskit_keep = 1;
     char jobs[256] = { 0 };
     char enable_jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_argn("baldur-idle-fix", &idle_fix, sizeof(idle_fix));
     PE_parse_boot_argn("baldur-ssh", &ssh_keep, sizeof(ssh_keep));
+    int fskit_arg = PE_parse_boot_argn("baldur-fskit", &fskit_keep, sizeof(fskit_keep));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
     PE_parse_boot_arg_str("enable-jobs", enable_jobs, sizeof(enable_jobs));
 
@@ -112,44 +263,20 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
 
-    if (!enabled && !idle_fix && !ssh_keep && !jobs[0] && !enable_jobs[0]) {
+    if (!enabled && !idle_fix && !ssh_keep && !fskit_keep && !fskit_arg && !jobs[0] && !enable_jobs[0]) {
         baldur_watchdog_policy_status = 0;
         return 0;
     }
 
     char policy[2048];
-    policy[0] = '\0';
-    strlcat(policy, policy_head, sizeof(policy));
-    if (enabled) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
+    int error = build_watchdog_policy_plist(policy, sizeof(policy),
+                                            enabled, idle_fix, ssh_keep, fskit_keep, fskit_arg,
+                                            jobs, enable_jobs);
+    if (error != 0) {
+        baldur_watchdog_policy_status = error;
+        printf("BALDUR boot-policy: invalid or oversized job policy (%d); leaving disabled.plist untouched\n", error);
+        return error;
     }
-    int error = 0;
-    if (idle_fix) {
-        for (const char *c = policy_idle_fix_jobs; *c;) {
-            if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-                baldur_watchdog_policy_status = error;
-                return error;
-            }
-        }
-    }
-    if (ssh_keep) {
-        strlcat(policy, policy_sshd_enabled, sizeof(policy));
-    }
-    for (const char *c = jobs; *c;) {
-        if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            baldur_watchdog_policy_status = error;
-            printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
-            return error;
-        }
-    }
-    for (const char *c = enable_jobs; *c;) {
-        if ((error = append_job_state(policy, sizeof(policy), &c, 0)) != 0) {
-            baldur_watchdog_policy_status = error;
-            printf("BALDUR boot-policy: invalid enable-jobs (%d)\n", error);
-            return error;
-        }
-    }
-    strlcat(policy, policy_tail, sizeof(policy));
 
     int32_t result = 0;
     int fd = -1;

@@ -36,6 +36,7 @@ CORE_FLAGS = (
     "use_contiguous_hint=0",
     "smp=1",
     "armcpu-self-ipi=1",
+    "outside-splash-tail=0",
     "disable-watchdogd=1",
     "no-lc=1",
     "baldur-early-console=1",

@@ -31,6 +31,7 @@ import json
 import py_compile
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -878,6 +879,176 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
                 errors.append(f"checks.yml missing: {needle}")
 
 
+def check_m12a_memory_and_storage(root: Path, errors: list[str]) -> None:
+    """M12a invariants: full 16 GB MemoryMapLib safety, DDR bank patch/ADT, splash-tail guard, and fskitd."""
+    memmap_path = root / "firmware/Platforms/Lenovo/baldurPkg/Library/MemoryMapLib/MemoryMapLib.c"
+    baseline_path = root / "device/memory-map-baseline.txt"
+    if not memmap_path.is_file():
+        errors.append("Missing MemoryMapLib.c")
+    else:
+        text = read_text(memmap_path)
+        entry_re = re.compile(
+            r'\{\s*"([^"]+)"\s*,\s*(0x[0-9A-Fa-f]+)(?:ULL|UL|U)?\s*,\s*'
+            r'(0x[0-9A-Fa-f]+)(?:ULL|UL|U)?\s*,\s*'
+            r'(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\s*\}'
+        )
+        entries: list[tuple[str, int, int, str, str]] = []
+        for m in entry_re.finditer(text):
+            name = m.group(1)
+            base = int(m.group(2), 16)
+            length = int(m.group(3), 16)
+            hob_opt = m.group(4)
+            res_type = m.group(7)
+            entries.append((name, base, length, hob_opt, res_type))
+        if not entries:
+            errors.append("MemoryMapLib.c: failed to parse any gMemoryDescriptor entries")
+        if len(entries) >= 128:
+            errors.append(
+                f"MemoryMapLib.c: descriptor count {len(entries)} >= MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT (128)"
+            )
+        by_name = {name: (base, length, hob_opt, res_type) for name, base, length, hob_opt, res_type in entries}
+        for name, base, length, _hob, _rt in entries:
+            if length == 0 or (base & 0xFFF) or (length & 0xFFF):
+                errors.append(f"MemoryMapLib.c: {name} ({base:#x}, {length:#x}) is not 4 KiB aligned / non-empty")
+        sorted_entries = sorted(entries, key=lambda e: (e[1], e[1] + e[2]))
+        for i in range(len(sorted_entries) - 1):
+            n1, b1, l1, _, _ = sorted_entries[i]
+            n2, b2, l2, _, _ = sorted_entries[i + 1]
+            if b1 + l1 > b2:
+                errors.append(
+                    f"MemoryMapLib.c: overlapping entries {n1} [{b1:#x}..{b1+l1:#x}) and {n2} [{b2:#x}..{b2+l2:#x})"
+                )
+        for req_name, req_base, req_len, req_rt in (
+            ("Ramoops_Reserved", 0xC2000000, 0x000C0000, "Reserv"),
+            ("Display_Reserved", 0xFC800000, 0x02B00000, "Reserv"),
+            ("Low_RAM_C3", 0xC3290000, 0x01570000, "Conv"),
+            ("Low_RAM_D7", 0xD7C00000, 0x00400000, "Conv"),
+            ("Low_RAM_DF", 0xDFDA0000, 0x1CA60000, "Conv"),
+            ("Low_RAM_FF", 0xFF300000, 0x00500000, "Conv"),
+            ("High_RAM_Low1", 0x0886000000, 0x296FD000, "Conv"),
+            ("High_RAM_Low2", 0x08B0000000, 0x08500000, "Conv"),
+            ("High_RAM", 0x08C0000000, 0x340000000, "Conv"),
+        ):
+            got = by_name.get(req_name)
+            if got is None:
+                errors.append(f"MemoryMapLib.c missing required M12a entry {req_name}")
+            elif (got[0], got[1], got[3]) != (req_base, req_len, req_rt):
+                errors.append(
+                    f"MemoryMapLib.c {req_name}={got!r} != ({req_base:#x}, {req_len:#x}, {req_rt!r})"
+                )
+        if not baseline_path.is_file():
+            errors.append(f"M12a audit requires baseline file {baseline_path}")
+        else:
+            nomap_re = re.compile(r"^(\S+)\s+(0x[0-9a-fA-F]+)-(0x[0-9a-fA-F]+)\s+.*\bno-map\b")
+            nomap_ranges = []
+            for line in read_text(baseline_path).splitlines():
+                m = nomap_re.match(line.strip())
+                if m:
+                    nomap_ranges.append((m.group(1), int(m.group(2), 16), int(m.group(3), 16)))
+            if not nomap_ranges:
+                errors.append(f"M12a audit parsed 0 no-map entries from {baseline_path}")
+            for name, base, length, hob_opt, res_type in entries:
+                if hob_opt == "AddMem" and res_type == "Conv":
+                    end = base + length
+                    for rname, rb, re_ in nomap_ranges:
+                        if base < re_ and rb < end:
+                            errors.append(
+                                f"MemoryMapLib.c Conv region {name} [{base:#x}..{end:#x}) overlaps "
+                                f"no-map {rname} [{rb:#x}..{re_:#x})"
+                            )
+                    # Also ensure High_RAM_Low1 never overlaps lcp_dare_region (0x0880000000..0x0886000000).
+                    if base < 0x0886000000 and 0x0880000000 < end:
+                        errors.append(
+                            f"MemoryMapLib.c Conv region {name} [{base:#x}..{end:#x}) overlaps "
+                            "lcp_dare_region [0x880000000..0x886000000)"
+                        )
+
+        usbhost_path = root / "package/BaldurUsbHost/BaldurUsbHost.cpp"
+        if not usbhost_path.is_file():
+            errors.append(f"M12a audit missing {usbhost_path}")
+        else:
+            utext = read_text(usbhost_path)
+            m_tbl = re.search(r"kUsbSmmuRamRanges\[\]\s*=\s*\{(.*?)\};", utext, re.DOTALL)
+            if not m_tbl:
+                errors.append("BaldurUsbHost.cpp missing kUsbSmmuRamRanges[] SMMU identity table")
+            else:
+                smmu_ranges = [
+                    (int(s, 16), int(e, 16))
+                    for s, e in re.findall(r"\{\s*(0x[0-9a-fA-F]+)(?:ull|ULL)?\s*,\s*(0x[0-9a-fA-F]+)(?:ull|ULL)?\s*\}", m_tbl.group(1))
+                ]
+                if not smmu_ranges:
+                    errors.append("BaldurUsbHost.cpp kUsbSmmuRamRanges[] parsed 0 intervals")
+                else:
+                    def smmu_covers(lo: int, hi: int) -> bool:
+                        return any(s <= lo and hi <= e for s, e in smmu_ranges)
+
+                    for req_lbl, req_lo, req_hi in (
+                        ("Low_RAM_DF_tail", 0xFC000000, 0xFC800000),
+                        ("Low_RAM_FF", 0xFF300000, 0xFF800000),
+                        ("High_RAM_Low1", 0x0886000000, 0x08AF6FD000),
+                        ("High_RAM_Low2", 0x08B0000000, 0x08B8500000),
+                        ("High_RAM", 0x08C0000000, 0x0C00000000),
+                    ):
+                        if not smmu_covers(req_lo, req_hi):
+                            errors.append(
+                                f"BaldurUsbHost.cpp SID 0x40 SMMU table does not cover {req_lbl} [{req_lo:#x}..{req_hi:#x})"
+                            )
+                    for name, base, length, hob_opt, res_type in entries:
+                        if hob_opt == "AddMem" and res_type in ("Conv", "BsData"):
+                            if not smmu_covers(base, base + length):
+                                errors.append(
+                                    f"BaldurUsbHost.cpp SID 0x40 SMMU table misses MemoryMapLib {name} [{base:#x}..{base+length:#x})"
+                                )
+                    for hole_lbl, hole_lo, hole_hi in (
+                        ("Ramoops_Reserved", 0xC2000000, 0xC20C0000),
+                        ("Display_Reserved", 0xFC800000, 0xFF300000),
+                        ("llcc_lpi_region", 0xFF800000, 0x100000000),
+                        ("lcp_dare_region", 0x0880000000, 0x0886000000),
+                        ("High_DDR_Gap1", 0x08AF6FD000, 0x08B0000000),
+                        ("High_DDR_Gap2", 0x08B8500000, 0x08C0000000),
+                    ):
+                        for s, e in smmu_ranges:
+                            if s < hole_hi and hole_lo < e:
+                                errors.append(
+                                    f"BaldurUsbHost.cpp SID 0x40 SMMU range [{s:#x}..{e:#x}) "
+                                    f"must NOT map {hole_lbl} [{hole_lo:#x}..{hole_hi:#x})"
+                                )
+
+    series_path = root / "patches/xnu/core/series"
+    if series_path.is_file():
+        series_lines = [l.strip() for l in read_text(series_path).splitlines() if l.strip() and not l.strip().startswith("#")]
+        if "0016-baldur-dram-banks-and-outside-guards.patch" not in series_lines:
+            errors.append("patches/xnu/core/series missing 0016-baldur-dram-banks-and-outside-guards.patch")
+
+    board_path = root / "board.toml"
+    if board_path.is_file():
+        bdata = tomllib.loads(board_path.read_text(encoding="utf-8"))
+        kargs = (bdata.get("payload") or {}).get("kernel_args") or []
+        if "outside-splash-tail=0" not in kargs:
+            errors.append("board.toml [payload].kernel_args missing outside-splash-tail=0")
+        if "window-auto=0" in kargs:
+            errors.append("board.toml [payload].kernel_args must not contain window-auto=0 in M12a")
+        adt_opt = (bdata.get("payload") or {}).get("adt") or {}
+        kept = set(adt_opt.get("owned_memory_outside_reserved") or [])
+        for req_kept in ("0xfc800000:0x02b00000", "0xc2000000:0x000c0000"):
+            if req_kept not in kept:
+                errors.append(f"board.toml [payload.adt].owned_memory_outside_reserved missing {req_kept}")
+        banks_hex = (((bdata.get("adt") or {}).get("chosen") or {}).get("bytes") or {}).get("darwinboot-dram-banks")
+        expected_banks = struct.pack("<QQQQ", 0x0080000000, 0x0080000000, 0x0880000000, 0x0380000000)
+        if not isinstance(banks_hex, str) or bytes.fromhex(banks_hex) != expected_banks:
+            errors.append("board.toml [adt.chosen.bytes].darwinboot-dram-banks does not match 2-bank 16 GB layout")
+
+    policy_path = root / "package/BaldurSourceStorage/BootWatchdogPolicy.c"
+    if policy_path.is_file():
+        ptext = read_text(policy_path)
+        m_idle = re.search(r"policy_idle_fix_jobs\[\]\s*=\s*([^;]+);", ptext, re.DOTALL)
+        if m_idle and "com.apple.filesystems.fskitd" in m_idle.group(1):
+            errors.append("BootWatchdogPolicy.c must not disable com.apple.filesystems.fskitd in policy_idle_fix_jobs")
+        if "<key>com.apple.filesystems.fskitd</key><false/>" not in ptext:
+            errors.append("BootWatchdogPolicy.c must explicitly re-enable com.apple.filesystems.fskitd (<false/>)")
+    print("m12a: 16 GB memory map, DDR banks, splash-tail guard, and fskitd checks ran")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
@@ -901,6 +1072,7 @@ def main() -> None:
     check_usb_cdc_m3(root, errors)
     check_m3_packages(root, ns.skip_m3_pkgs, errors)
     check_workflow_policy(root, errors)
+    check_m12a_memory_and_storage(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

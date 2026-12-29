@@ -92,18 +92,32 @@ constexpr uint8_t kRepForce19p2 = 0x40u;
 constexpr uint64_t kAppsSmmuPhys = 0x15000000ull;
 constexpr uint32_t kAppsSmmuBytes = 0x200000u;
 constexpr uint32_t kUsbSmmuSid = 0x40u;
-/* TB323FU RAM windows mapped 1:1 in APPS SMMU Stage-1 WB-IS:
- *  - Low DDR <4 GiB: [0x80000000, 0xc0000000) via L1[2] (1 GiB block)
- *                    [0xc0000000, 0xfc000000) via L1[3] -> L2[0..479] (2 MiB blocks,
- *                    stopping before the 0xfc800000 GOP framebuffer)
- *  - High DDR:       [0x8c0000000, 0xc00000000) via L1[35..47] (13 GiB, 1 GiB blocks) */
-constexpr uint32_t kLowDramL1Idx = 2u;
-constexpr uint32_t kLow3gL1Idx = 3u;
-constexpr uint32_t kLow3gL2Blocks = 480u; /* 480 * 2 MiB = 960 MiB: [0xc0000000, 0xfc000000) */
-constexpr uint32_t kDramL1Start = 35u;
-constexpr uint32_t kDramL1End = 48u;
-constexpr uint32_t kSmmuPtBytes = 8192u;  /* page 0 = L1, page 1 = L2 for L1[3] */
+/* TB323FU RAM windows mapped 1:1 in APPS SMMU Stage-1 WB-IS (36-bit IA, 4 KiB granule):
+ *  - Low DDR <4 GiB:
+ *      [0x80000000,  0xc2000000) : L1[2] (1 GiB) + L1[3]->L2[0..15] (2 MiB)
+ *      [0xc20c0000,  0xfc800000) : L1[3]->L2[16]->L3[192..511] + L2[17..483] (leaves Ramoops_Reserved 0xc2000000..0xc20c0000 unmapped; covers Low_RAM_DF through 0xfc800000)
+ *      [0xff300000,  0xff800000) : L1[3]->L2[505]->L3[256..511] + L2[506..507] (Low_RAM_FF; leaves Display_Reserved 0xfc800000..0xff300000 and llcc_lpi 0xff800000..0x100000000 unmapped)
+ *  - High DDR:
+ *      [0x886000000, 0x8af6fd000): L1[34]->L2[48..378] + L2[379]->L3[0..252] (High_RAM_Low1; leaves lcp_dare 0x880000000..0x886000000 and gap 1 0x8af6fd000..0x8b0000000 unmapped)
+ *      [0x8b0000000, 0x8b8500000): L1[34]->L2[384..449] + L2[450]->L3[0..255] (High_RAM_Low2; leaves gap 2 0x8b8500000..0x8c0000000 unmapped)
+ *      [0x8c0000000, 0xc00000000): L1[35..47] (13 GiB, 1 GiB blocks; High_RAM) */
+struct UsbSmmuRamRange {
+    uint64_t start;
+    uint64_t end;
+};
+
+constexpr UsbSmmuRamRange kUsbSmmuRamRanges[] = {
+    {0x0080000000ull, 0x00c2000000ull}, /* Low DDR below Ramoops_Reserved (incl. DXE_Heap) */
+    {0x00c20c0000ull, 0x00fc800000ull}, /* Low DDR above Ramoops_Reserved to Display_Reserved (incl. [0xfc000000, 0xfc800000)) */
+    {0x00ff300000ull, 0x00ff800000ull}, /* Low_RAM_FF above Display_Reserved, below llcc_lpi */
+    {0x0886000000ull, 0x08af6fd000ull}, /* High_RAM_Low1 above lcp_dare_region, below gap 1 */
+    {0x08b0000000ull, 0x08b8500000ull}, /* High_RAM_Low2 between gap 1 and gap 2 */
+    {0x08c0000000ull, 0x0c00000000ull}, /* High_RAM (13 GiB) */
+};
+constexpr uint32_t kSmmuPtPages = 7u; /* L1 + L2(L1[3]) + L3(ramoops) + L3(low_ff) + L2(L1[34]) + L3(low1) + L3(low2) */
+constexpr uint32_t kSmmuPtBytes = kSmmuPtPages * 4096u;
 constexpr uint64_t kSmmuL1BlockWbIs = 0x0060000000000741ull; /* UXN|PXN|AF|SH_INNER|AP_RW|Attr0|Block */
+constexpr uint64_t kSmmuL3PageWbIs  = 0x0060000000000743ull; /* UXN|PXN|AF|SH_INNER|AP_RW|Attr0|Page  */
 constexpr uint64_t kSmmuL1TableDesc = 0x3ull;
 constexpr uint32_t kSmmuQcomDummyVal = 0xffffffffu;
 
@@ -960,14 +974,99 @@ void configureEusb2RepeaterHost(void)
     OSSafeReleaseNULL(rwMap);
 }
 
+/* Populate the bounded 7-page ARMv8 LPAE Stage-1 1:1 identity tables for all
+ * usable TB323FU DDR intervals in kUsbSmmuRamRanges, using 1 GiB L1 blocks,
+ * 2 MiB L2 blocks, and 4 KiB L3 page descriptors while leaving holes, splash,
+ * ramoops, LLCC, and lcp_dare unmapped. */
+bool buildAppsSmmuIdentityTables(uint64_t *ptBase, uint64_t ptPa, uint32_t maxPages, uint32_t *outUsedPages)
+{
+    if (!ptBase || !ptPa || (ptPa & 0xfffu) != 0u || maxPages < 1u) {
+        return false;
+    }
+    memset(ptBase, 0, (size_t)maxPages * 4096u);
+    uint64_t *const l1 = ptBase;
+    uint32_t nextPage = 1u;
+
+    auto getOrAllocTable = [&](uint64_t &parentEntry) -> uint64_t * {
+        if ((parentEntry & 0x3ull) == kSmmuL1TableDesc) {
+            const uint64_t childPa = parentEntry & 0x0000fffffffff000ull;
+            if (childPa < ptPa) {
+                return nullptr;
+            }
+            const uint64_t idx = (childPa - ptPa) >> 12;
+            if (idx >= maxPages) {
+                return nullptr;
+            }
+            return ptBase + idx * 512u;
+        }
+        if (parentEntry != 0ull || nextPage >= maxPages) {
+            return nullptr;
+        }
+        const uint32_t pageIdx = nextPage++;
+        parentEntry = (ptPa + ((uint64_t)pageIdx << 12)) | kSmmuL1TableDesc;
+        return ptBase + (size_t)pageIdx * 512u;
+    };
+
+    constexpr uint64_t kL1Size = 1ull << 30;
+    constexpr uint64_t kL2Size = 1ull << 21;
+    constexpr uint64_t kL3Size = 1ull << 12;
+    constexpr uint64_t kMaxIa = 1ull << 36; /* T0SZ=28 -> 36-bit IA */
+
+    for (const UsbSmmuRamRange &r : kUsbSmmuRamRanges) {
+        if (r.start >= r.end || (r.start & 0xfffu) != 0u || (r.end & 0xfffu) != 0u || r.end > kMaxIa) {
+            return false;
+        }
+        uint64_t addr = r.start;
+        while (addr < r.end) {
+            const uint64_t rem = r.end - addr;
+            const uint32_t i1 = (uint32_t)((addr >> 30) & 0x3fu);
+            if ((addr & (kL1Size - 1u)) == 0u && rem >= kL1Size && l1[i1] == 0ull) {
+                l1[i1] = addr | kSmmuL1BlockWbIs;
+                addr += kL1Size;
+                continue;
+            }
+            uint64_t *l2 = getOrAllocTable(l1[i1]);
+            if (!l2) {
+                return false;
+            }
+            const uint32_t i2 = (uint32_t)((addr >> 21) & 0x1ffu);
+            if ((addr & (kL2Size - 1u)) == 0u && rem >= kL2Size && l2[i2] == 0ull) {
+                l2[i2] = addr | kSmmuL1BlockWbIs;
+                addr += kL2Size;
+                continue;
+            }
+            uint64_t *l3 = getOrAllocTable(l2[i2]);
+            if (!l3) {
+                return false;
+            }
+            const uint32_t i3 = (uint32_t)((addr >> 12) & 0x1ffu);
+            l3[i3] = addr | kSmmuL3PageWbIs;
+            addr += kL3Size;
+        }
+    }
+
+    if (outUsedPages) {
+        *outUsedPages = nextPage;
+    }
+    return true;
+}
+
+void releaseAppsSmmuTables(void)
+{
+    if (gSmmuL1Desc) {
+        (void)gSmmuL1Desc->complete();
+        OSSafeReleaseNULL(gSmmuL1Desc);
+    }
+}
+
 /* Install a cache-coherent Write-Back Inner-Shareable 1:1 Stage-1 identity map
- * for APPS SMMU SID 0x40 covering BOTH low <4 GiB RAM [0x80000000, 0xfc000000)
- * (adopted by XNU for 32-bit DMA buffers like IOUSBHostDevice GET_DESCRIPTOR)
- * and high DDR [0x8c0000000, 0xc00000000) (13 GiB) using two 4 KiB pages
- * (page 0 = L1, page 1 = L2 for [0xc0000000, 0xfc000000), leaving the
- * 0xfc800000 GOP framebuffer unmapped). */
+ * for APPS SMMU SID 0x40 covering all usable M12a low + high DDR ranges in
+ * kUsbSmmuRamRanges using a bounded 7-page L1/L2/L3 pool while leaving
+ * ramoops, Display_Reserved/splash, llcc_lpi, lcp_dare, and both high DDR gaps
+ * strictly unmapped. */
 bool setupAppsSmmuIdentity(void)
 {
+    bool allocatedNow = false;
     if (!gSmmuL1Desc) {
         gSmmuL1Desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
@@ -985,6 +1084,7 @@ bool setupAppsSmmuIdentity(void)
             OSSafeReleaseNULL(gSmmuL1Desc);
             return false;
         }
+        allocatedNow = true;
     }
     uint64_t *l1 = (uint64_t *)gSmmuL1Desc->getBytesNoCopy();
     IOByteCount segLen = 0;
@@ -992,18 +1092,18 @@ bool setupAppsSmmuIdentity(void)
     if (!l1 || !l1Pa || segLen < kSmmuPtBytes || (l1Pa & 0xfffu) != 0u) {
         printf("BALDUR UsbHost: invalid SMMU PT va=%p pa=%#llx len=%llu\n",
                l1, (unsigned long long)l1Pa, (unsigned long long)segLen);
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
         return false;
     }
-    uint64_t *l2_3g = l1 + 512u;
-    const uint64_t l2Pa = l1Pa + 4096ull;
-    memset(l1, 0, kSmmuPtBytes);
-    l1[kLowDramL1Idx] = ((uint64_t)kLowDramL1Idx << 30) | kSmmuL1BlockWbIs;
-    l1[kLow3gL1Idx] = l2Pa | kSmmuL1TableDesc;
-    for (uint32_t m = 0u; m < kLow3gL2Blocks; ++m) {
-        l2_3g[m] = (0xc0000000ull + ((uint64_t)m << 21)) | kSmmuL1BlockWbIs;
-    }
-    for (uint32_t g = kDramL1Start; g < kDramL1End; ++g) {
-        l1[g] = ((uint64_t)g << 30) | kSmmuL1BlockWbIs;
+    uint32_t usedPages = 0u;
+    if (!buildAppsSmmuIdentityTables(l1, l1Pa, kSmmuPtPages, &usedPages)) {
+        printf("BALDUR UsbHost: SMMU identity PT build failed (maxPages=%u)\n", kSmmuPtPages);
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
+        return false;
     }
     cleanDcacheRange(l1, kSmmuPtBytes);
 
@@ -1011,6 +1111,9 @@ bool setupAppsSmmuIdentity(void)
     uintptr_t smmu = 0;
     if (!mapMmioRange(kAppsSmmuPhys, kAppsSmmuBytes, &smmuMap, &smmu)) {
         printf("BALDUR UsbHost: APPS SMMU map failed\n");
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
         return false;
     }
 
@@ -1035,6 +1138,9 @@ bool setupAppsSmmuIdentity(void)
         printf("BALDUR UsbHost: SMMU ID unsupported cr0=%08x id0=%08x id1=%08x id2=%08x\n",
                cr0, id0, id1, id2);
         smmuMap->release();
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
         return false;
     }
 
@@ -1078,12 +1184,18 @@ bool setupAppsSmmuIdentity(void)
         printf("BALDUR UsbHost: SMMU SID 0x%x ambiguous matches=%u mask=%#x\n",
                kUsbSmmuSid, matches, matchMask);
         smmuMap->release();
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
         return false;
     }
     if (matches == 0u) {
         if (freeSlot == 0xffffffffu) {
             printf("BALDUR UsbHost: SMMU no free stream slot\n");
             smmuMap->release();
+            if (allocatedNow) {
+                releaseAppsSmmuTables();
+            }
             return false;
         }
         slot = freeSlot;
@@ -1125,6 +1237,9 @@ bool setupAppsSmmuIdentity(void)
     if (bank == 0xffffffffu) {
         printf("BALDUR UsbHost: SMMU no free context bank for SID 0x%x\n", kUsbSmmuSid);
         smmuMap->release();
+        if (allocatedNow) {
+            releaseAppsSmmuTables();
+        }
         return false;
     }
 
@@ -1200,8 +1315,8 @@ bool setupAppsSmmuIdentity(void)
     gSmmuDiag.asid = asid;
     gSmmuDiag.sctlr = sctlrRb;
 
-    printf("BALDUR UsbHost: SMMU SID 0x%x WB identity S1 (low+high) slot=%u bank=%u asid=%u l1=%#llx l2=%#llx sctlr=%#x tcr=%#x tcr2=%#x fsr=%#x\n",
-           kUsbSmmuSid, slot, bank, asid, (unsigned long long)l1Pa, (unsigned long long)l2Pa,
+    printf("BALDUR UsbHost: SMMU SID 0x%x WB identity S1 (low+high) slot=%u bank=%u asid=%u l1=%#llx pages=%u sctlr=%#x tcr=%#x tcr2=%#x fsr=%#x\n",
+           kUsbSmmuSid, slot, bank, asid, (unsigned long long)l1Pa, usedPages,
            sctlrRb, rd32(smmu + cb + 0x30u), rd32(smmu + cb + 0x10u), rd32(smmu + cb + 0x58u));
     smmuMap->release();
     return true;
@@ -1570,15 +1685,28 @@ void dumpPortscLine(const char *prefix, uint32_t portIdx, uint32_t prev, uint32_
     }
 }
 
+bool isValidRamRange(uint64_t pa, uint64_t len)
+{
+    if (len == 0ull || pa + len < pa) {
+        return false;
+    }
+    const uint64_t end = pa + len;
+    for (const UsbSmmuRamRange &r : kUsbSmmuRamRanges) {
+        if (pa >= r.start && end <= r.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool isValidRamAddr(uint64_t pa)
 {
-    return (pa >= 0x80000000ull && pa < 0xfc000000ull) ||
-           (pa >= 0x8c0000000ull && pa < 0xc00000000ull);
+    return isValidRamRange(pa, 1ull);
 }
 
 bool peekPhysBytes(uint64_t pa, void *dst, uint32_t len)
 {
-    if (pa == 0ull || !dst || len == 0u || len > 0x1000u || !isValidRamAddr(pa)) {
+    if (pa == 0ull || !dst || len == 0u || len > 0x1000u || !isValidRamRange(pa, len)) {
         return false;
     }
     const uint64_t page = pa & ~0xfffull;

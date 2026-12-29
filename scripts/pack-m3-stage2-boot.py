@@ -331,6 +331,148 @@ def ensure_adt_appleid_props(adt_path: Path, work_dir: Path, wifi_mac_str: str =
     return out_adt
 
 
+BALDUR_16GB_DRAM_BASE = 0x0080000000
+BALDUR_16GB_DRAM_SIZE = 0x0400000000
+BALDUR_16GB_DRAM_BANKS = struct.pack(
+    "<QQQQ",
+    0x0080000000,
+    0x0080000000,  # Bank 0: 2 GiB low DDR
+    0x0880000000,
+    0x0380000000,  # Bank 1: 14 GiB high DDR
+)
+BALDUR_16GB_OUTSIDE_KEPT = struct.pack(
+    "<QQQQ",
+    0xFC800000,
+    0x02B00000,  # Display_Reserved (includes WujiDp splash-tail 0xFDE20000..0xFF300000)
+    0xC2000000,
+    0x000C0000,  # Ramoops_Reserved (768 KiB Android ramoops no-map)
+)
+BALDUR_16GB_FALLBACK_WINDOW = 0x300000000
+
+
+BALDUR_16GB_PLACEHOLDER_BYTES = 16 * 64
+
+
+def verify_kernel_supports_16gb_dram_banks(kernel_path: Path) -> None:
+    """Fail fast if a legacy kernel lacks XNU patch 0016 (/chosen/darwinboot-dram-banks)."""
+    raw_blob = kernel_path.read_bytes()
+    try:
+        kernel_macho = lzma.decompress(raw_blob, format=lzma.FORMAT_ALONE)
+    except lzma.LZMAError as exc:
+        raise SystemExit(f"ERROR: failed to decompress kernel {kernel_path} for 16 GB capability check: {exc}") from exc
+    if b"darwinboot-dram-banks" not in kernel_macho:
+        raise SystemExit(
+            f"ERROR: kernel {kernel_path} does not contain 'darwinboot-dram-banks' (missing XNU patch 0016).\n"
+            "Injecting the 16 GB ADT layout (dram-base=0x80000000) with a legacy M9/M11 kernel causes high DDR\n"
+            "to be misclassified as non-DRAM. Rebuild the kernel with patch 0016 or pass --no-ensure-adt-16gb for legacy kernels."
+        )
+    print(f"[*] Verified kernel supports darwinboot-dram-banks ({len(kernel_macho)} B uncompressed)")
+
+
+def ensure_adt_memory_16gb(adt_path: Path, work_dir: Path, kernel_path: Path | None = None) -> Path:
+    """Ensure full 16 GB RAM + splash/ramoops guard properties exist in /chosen of baldur.adt."""
+    if kernel_path is not None:
+        verify_kernel_supports_16gb_dram_banks(kernel_path)
+    data = adt_path.read_bytes()
+
+    def parse_tree(buf: bytes, off: int) -> tuple[dict, int]:
+        n_props, n_children = struct.unpack_from("<II", buf, off)
+        off += 8
+        props: list[tuple[str, bytes]] = []
+        node_name = ""
+        for _ in range(n_props):
+            pname = buf[off : off + 32].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            plen = struct.unpack_from("<I", buf, off + 32)[0]
+            pval = buf[off + 36 : off + 36 + plen]
+            if pname == "name":
+                node_name = pval.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            props.append((pname, pval))
+            off += 36 + ((plen + 3) & ~3)
+        children: list[dict] = []
+        for _ in range(n_children):
+            child, off = parse_tree(buf, off)
+            children.append(child)
+        return {"name": node_name, "props": props, "children": children}, off
+
+    def serialize_tree(node: dict) -> bytes:
+        props = node["props"]
+        children = node["children"]
+        out = bytearray(struct.pack("<II", len(props), len(children)))
+        for k, v in props:
+            kb = k.encode("utf-8")
+            if len(kb) > 31:
+                raise SystemExit(f"ERROR: ADT property name too long: {k}")
+            out += struct.pack("<32sI", kb, len(v))
+            out += v + bytes(-len(v) % 4)
+        for ch in children:
+            out += serialize_tree(ch)
+        return bytes(out)
+
+    def get_prop(node: dict, key: str) -> bytes | None:
+        for k, v in node["props"]:
+            if k == key:
+                return v
+        return None
+
+    def set_prop(node: dict, key: str, val: bytes) -> bool:
+        for i, (k, existing) in enumerate(node["props"]):
+            if k == key:
+                if existing == val:
+                    return False
+                node["props"][i] = (key, val)
+                return True
+        node["props"].append((key, val))
+        return True
+
+    root, end = parse_tree(data, 0)
+    if end != len(data):
+        raise SystemExit(f"ERROR: Malformed ADT {adt_path}: walked {end} != {len(data)}")
+    chosen = next((c for c in root["children"] if c["name"] == "chosen"), None)
+    if chosen is None:
+        raise SystemExit(f"ERROR: /chosen missing in {adt_path}")
+
+    changed = False
+    changed |= set_prop(chosen, "dram-base", struct.pack("<Q", BALDUR_16GB_DRAM_BASE))
+    changed |= set_prop(chosen, "dram-size", struct.pack("<Q", BALDUR_16GB_DRAM_SIZE))
+    changed |= set_prop(chosen, "darwinboot-dram-banks", BALDUR_16GB_DRAM_BANKS)
+    changed |= set_prop(chosen, "darwinboot-memory-outside-kept", BALDUR_16GB_OUTSIDE_KEPT)
+    existing_win = get_prop(chosen, "darwinboot-memory-size")
+    if existing_win is None:
+        changed |= set_prop(chosen, "darwinboot-memory-size", struct.pack("<Q", BALDUR_16GB_FALLBACK_WINDOW))
+    elif len(existing_win) != 8 or struct.unpack("<Q", existing_win)[0] == 0:
+        raise SystemExit(
+            f"ERROR: invalid /chosen/darwinboot-memory-size in {adt_path}: "
+            f"expected 8-byte non-zero uint64, got len={len(existing_win)} val={existing_win.hex()}"
+        )
+    for table_prop in ("darwinboot-memory-excluded", "darwinboot-memory-outside"):
+        existing_tbl = get_prop(chosen, table_prop)
+        if existing_tbl is None:
+            changed |= set_prop(chosen, table_prop, bytes(BALDUR_16GB_PLACEHOLDER_BYTES))
+        elif len(existing_tbl) != BALDUR_16GB_PLACEHOLDER_BYTES or any(existing_tbl):
+            raise SystemExit(
+                f"ERROR: invalid /chosen/{table_prop} placeholder in {adt_path}: "
+                f"expected {BALDUR_16GB_PLACEHOLDER_BYTES} all-zero bytes, "
+                f"got len={len(existing_tbl)} nonzero={any(existing_tbl)}"
+            )
+
+    if not changed:
+        print(f"[*] ADT 16 GB memory properties already up to date ({len(data)} B)")
+        return adt_path
+
+    rebuilt = serialize_tree(root)
+    _, verify_end = parse_tree(rebuilt, 0)
+    if verify_end != len(rebuilt):
+        raise SystemExit(f"ERROR: 16 GB ADT verification failed: {verify_end} != {len(rebuilt)}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_adt = work_dir / "baldur.16gb.adt"
+    out_adt.write_bytes(rebuilt)
+    print(
+        f"[*] Updated ADT 16 GB memory props ({len(data)} -> {len(rebuilt)} B): "
+        "dram-base=0x80000000 dram-size=0x400000000 banks=2 kept=splash+ramoops"
+    )
+    return out_adt
+
+
 def macho_cdhash_and_pagesize(path: Path) -> tuple[bytes, int]:
     """Compute (20-byte truncated SHA-256 CodeDirectory hash, page_size) of a signed thin arm64e Mach-O."""
     return _load_turnipmetal_module().inspect_macho_signature(path)
@@ -1457,6 +1599,8 @@ def main() -> None:
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--ensure-adt-appleid", action="store_true",
                     help="Inject deterministic root serial/MLB, NVRAM MLB/ROM, static Wi-Fi MAC, no-effaceable-storage=1, vmm-present=0 into baldur.adt")
+    ap.add_argument("--ensure-adt-16gb", action=argparse.BooleanOptionalAction, default=True,
+                    help="Ensure full 16 GB DDR bank/dram-base/dram-size/outside-kept properties exist in baldur.adt (default: enabled)")
     ap.add_argument("--wifi-mac", default="fa:d4:2b:db:d1:91",
                     help="Static /chosen/mac-address-wifi0 & NVRAM ROM address used with --ensure-adt-appleid")
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
@@ -1487,6 +1631,8 @@ def main() -> None:
         adt_in = ensure_adt_bluetooth_node(adt_in, work_dir)
     if args.ensure_adt_appleid:
         adt_in = ensure_adt_appleid_props(adt_in, work_dir, wifi_mac_str=args.wifi_mac)
+    if args.ensure_adt_16gb:
+        adt_in = ensure_adt_memory_16gb(adt_in, work_dir, kernel_path=kernel_in)
     gpuaddon_in = (
         inject_gpu_firmware(
             required["gpuaddon"],

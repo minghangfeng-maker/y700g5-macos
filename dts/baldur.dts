@@ -19,12 +19,13 @@
 		status = "okay";
 	};
 
-	// 13 GiB contiguous hole-free high DDR window (0x8c0000000..0xc00000000)
-	// on 16 GB TB323FU units. DarwinBoot owns a 0x300000000 (12 GiB) window
-	// inside this span and publishes firmware reservations via /chosen.
-	memory@8c0000000 {
+	// Full 16 GiB TB323FU DDR nominal span (dram-base = 0x80000000, dram-size = 16 GiB).
+	// Exact two-bank layout [0x0080000000, +2 GiB) and [0x0880000000, +14 GiB) is published
+	// via /chosen/darwinboot-dram-banks; DarwinBoot automatically spans the 14 GiB high bank
+	// with excluded holes and passes safe low DDR runs via /chosen/darwinboot-memory-outside.
+	memory@80000000 {
 		device_type = "memory";
-		reg = <0x8 0xc0000000 0x3 0x40000000>;
+		reg = <0x0 0x80000000 0x4 0x00000000>;
 	};
 
 	chosen {

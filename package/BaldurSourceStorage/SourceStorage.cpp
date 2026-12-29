@@ -6,6 +6,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -27,6 +30,26 @@ namespace {
 const OSMetaClass *storageParent;
 IOService *storageDriver;
 uint32_t attempted;
+
+void markRamDiskInternalVirtual(IOService *disk)
+{
+    // Match NativeUfs.cpp / IOStorageProtocolCharacteristics.h: Virtual Interface + Internal
+    // so Disk Arbitration and System Settings -> Storage classify the Data RAM disk as internal.
+    // NativeRamBlock::start() publishes Device Characteristics (Solid State) before registerService().
+    OSDictionary *protocol = OSDictionary::withCapacity(2);
+    OSString *location = OSString::withCString(kIOPropertyInternalKey);
+    OSString *interconnect = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+    const bool published = protocol && location && interconnect &&
+        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location) &&
+        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+        disk->setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
+    OSSafeReleaseNULL(interconnect);
+    OSSafeReleaseNULL(location);
+    OSSafeReleaseNULL(protocol);
+    if (!published) {
+        printf("BALDUR SourceStorage: warning: failed to publish RAM disk protocol characteristics\n");
+    }
+}
 }
 
 // Synchronous boot-progress checkpoints for the UFS takeover path.
@@ -155,8 +178,21 @@ extern "C" void native_source_storage_start(void)
         BALDUR_SS_STEP("ramdisk-start-begin");
         IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
         if (!disk) panic("BALDUR SourceStorage: cannot allocate NativeRamBlock");
-        const char *rstep = !disk->init() ? "init" : !disk->attach(provider) ? "attach" :
-                            !disk->start(provider) ? "start" : nullptr;
+        const char *rstep = nullptr;
+        if (!disk->init()) {
+            rstep = "init";
+        } else if (!disk->attach(provider)) {
+            rstep = "attach";
+        } else {
+            // Publish Internal + Virtual Interface before start() calls registerService()
+            // (NativeRamBlock::start() adds Solid State Device Characteristics) so IOMedia,
+            // APFS, Disk Arbitration, and System Settings -> Storage classify the Data disk
+            // as an internal SSD.
+            markRamDiskInternalVirtual(disk);
+            if (!disk->start(provider)) {
+                rstep = "start";
+            }
+        }
         if (rstep) panic("BALDUR SourceStorage: NativeRamBlock %s failed", rstep);
         BALDUR_SS_STEP("ramdisk-start-done");
     }

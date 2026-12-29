@@ -1,0 +1,377 @@
+Subject: [PATCH] baldur: distinguish DDR banks, reserved holes and allocated outside pages
+
+Ported from onepluspad-2pro-macos (arm64-distinguish-DDR-banks-reserved-holes-and-allocated-out.patch)
+and adapted cleanly to UniXNU's window-outside-memory-adoption.patch context.
+
+Validates physical DDR bank membership via /chosen/darwinboot-dram-banks so
+is_dram_addr() distinguishes the two TB323FU DDR banks (0x0080000000+2 GiB and
+0x0880000000+14 GiB) from the 30 GiB unpopulated gap, enforces excluded-range
+and adopted-outside-page bounds in pa_valid()/pmap_has_managed_page()/isphysmem()/
+phystokv_range(), validates both PC and FAR on refused outside memory probes,
+reports per-run outside adoption, and provides an opt-in allocation verification
+hook (memory-verify-high=...) on DEBUG/DEVELOPMENT kernels.
+
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6487e07..d95e1d6 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -185,6 +185,47 @@ SECURITY_READ_ONLY_LATE(boolean_t) diversify_user_jop = TRUE;
+ 
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramBase;
+ SECURITY_READ_ONLY_LATE(uint64_t) gDramSize;
++static SECURITY_READ_ONLY_LATE(uint64_t) boot_dram_banks[16][2];
++static SECURITY_READ_ONLY_LATE(unsigned int) boot_dram_bank_count;
++
++int
++arm_is_dram_address(uint64_t addr)
++{
++	if (!boot_dram_bank_count) {
++		return addr >= gDramBase && (addr - gDramBase) < gDramSize;
++	}
++	for (unsigned int i = 0; i < boot_dram_bank_count; ++i) {
++		const uint64_t bank_base = boot_dram_banks[i][0];
++		const uint64_t bank_size = boot_dram_banks[i][1];
++		if (addr >= bank_base && (addr - bank_base) < bank_size) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++int
++arm_is_dram_range(uint64_t base, uint64_t end)
++{
++	if (base >= end) {
++		return 0;
++	}
++	const uint64_t size = end - base;
++	if (!boot_dram_bank_count) {
++		return base >= gDramBase && (base - gDramBase) <= gDramSize &&
++		       size <= gDramSize - (base - gDramBase);
++	}
++	for (unsigned int i = 0; i < boot_dram_bank_count; ++i) {
++		const uint64_t bank_base = boot_dram_banks[i][0];
++		const uint64_t bank_size = boot_dram_banks[i][1];
++		if (base >= bank_base && (base - bank_base) <= bank_size &&
++		    size <= bank_size - (base - bank_base)) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ SECURITY_READ_ONLY_LATE(ppnum_t)  pmap_first_pnum;
+ 
+ SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
+@@ -584,6 +625,14 @@ arm_init(
+ 		panic("%s: Unable to find 'dram-size' entry in the 'chosen' DT node", __FUNCTION__);
+ 	}
+ 
++	const void *banks;
++	if (SecureDTGetProperty(chosen, "darwinboot-dram-banks", &banks, &dt_entry_size) == kSuccess) {
++		if (!dt_entry_size || dt_entry_size % sizeof(boot_dram_banks[0]) || dt_entry_size > sizeof(boot_dram_banks)) {
++			panic("invalid DDR bank list");
++		}
++		memcpy(boot_dram_banks, banks, dt_entry_size);
++		boot_dram_bank_count = dt_entry_size / sizeof(boot_dram_banks[0]);
++	}
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
+ 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 65622b7..f39766e 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7890,23 +7890,20 @@ pmap_disconnect(
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
+-	if (ptoa(first) >= vm_last_phys) {
+-		return FALSE;
++	const uint64_t begin = ptoa_64(first);
++	const uint64_t end = ptoa_64(last) + PAGE_SIZE;
++	const uint64_t main_begin = MAX(begin, vm_first_phys);
++	const uint64_t main_end = MIN(end, vm_last_phys);
++	if (main_begin < main_end && arm_vm_excluded_bytes(main_begin, main_end) < main_end - main_begin) {
++		return TRUE;
+ 	}
+-	if (ptoa(last) < vm_first_phys) {
+-		/* Below the span only the adopted pages of the memory outside it are managed. */
+-		for (ppnum_t pn = first; pn <= last; pn++) {
+-			if (ptoa(pn) >= vm_outside_last_phys) {
+-				break;
+-			}
+-			if (pa_valid(ptoa(pn))) {
+-				return TRUE;
+-			}
++	const uint64_t outside_end = MIN(end, vm_outside_last_phys);
++	for (uint64_t pa = MAX(begin, vm_outside_first_phys); pa < outside_end; pa += PAGE_SIZE) {
++		if (pa_valid(pa)) {
++			return TRUE;
+ 		}
+-		return FALSE;
+ 	}
+-
+-	return TRUE;
++	return FALSE;
+ }
+ 
+ /*
+@@ -11861,7 +11858,7 @@ boolean_t
+ pmap_valid_page(
+ 	ppnum_t pn)
+ {
+-	return pa_valid(ptoa(pn)) && !pmap_page_is_excluded(pn);
++	return pa_valid(ptoa(pn));
+ }
+ 
+ boolean_t
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index bd13d66..754b053 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -86,7 +86,7 @@ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+ 	if (__probable(pa >= vm_first_phys)) {
+-		return pa < vm_last_phys;
++		return pa < vm_last_phys && !pmap_page_is_excluded((ppnum_t)atop(pa));
+ 	}
+ 	if ((pa < vm_outside_first_phys) || (pa >= vm_outside_last_phys)) {
+ 		return false;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index ecb3fff..0f306d5 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -455,9 +455,35 @@ phystokv(pmap_paddr_t pa)
+ 	return pa - gPhysBase + gVirtBase;
+ }
+ 
++int
++arm_aperture_contains_pa(unsigned long long address)
++{
++	const pmap_paddr_t pa = (pmap_paddr_t)address;
++	if (pa - gPhysBase < gPhysSize) {
++		pmap_paddr_t base, end;
++		return !arm_vm_excluded_range(pa, &base, &end) || base > pa;
++	}
++	return pa >= arm_vm_outside_base && pa < arm_vm_outside_end &&
++	       pmap_valid_page((ppnum_t)atop(pa));
++}
++
+ vm_map_address_t
+ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ {
++	pmap_paddr_t hole, end;
++	if (arm_vm_excluded_range(pa, &hole, &end)) {
++		if (hole <= pa) {
++			panic("phystokv_range: excluded PA 0x%llx", (unsigned long long)pa);
++		}
++		*max_len = MIN(*max_len, hole - pa);
++	}
++	if (arm_vm_outside_base <= pa && pa < arm_vm_outside_end) {
++		if (!pmap_valid_page((ppnum_t)atop(pa))) {
++			panic("phystokv_range: unmanaged outside PA 0x%llx", (unsigned long long)pa);
++		}
++		*max_len = MIN(*max_len, PAGE_SIZE - (pa & PAGE_MASK));
++	}
++
+ 
+ 	vm_size_t len;
+ 	for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
+@@ -655,9 +681,12 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigne
+ 	/* Whole pages only; a page partly outside the run is not the kernel's. */
+ 	base = (base + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
+ 	end &= ~((uint64_t)PAGE_MASK);
+-	if (base >= end || arm_vm_outside_count >= ARM_VM_OUTSIDE_RANGES) {
++	if (base >= end) {
+ 		return;
+ 	}
++	if (arm_vm_outside_count == ARM_VM_OUTSIDE_RANGES) {
++		panic("outside memory range table full");
++	}
+ 	arm_vm_outside_table[arm_vm_outside_count].base = base;
+ 	arm_vm_outside_table[arm_vm_outside_count].end = end;
+ 	arm_vm_outside_count++;
+@@ -686,7 +715,7 @@ arm_vm_outside_init(void)
+ 		reserved_size = 0;
+ 	}
+ 	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
+-		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
++		if (end <= base || end > gPhysBase || end > ((uint64_t)4 << 30) || !is_dram_range(base, end)) {
+ 			continue;
+ 		}
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 55bd343..751a84c 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2293,11 +2293,14 @@ uint32_t ml_outside_memory_refused;
+  */
+ static volatile uint32_t ml_memory_probe_cpu;        /* the probing CPU's number plus one */
+ static volatile uint32_t ml_memory_probe_faulted;
++static volatile vm_offset_t ml_memory_probe_address;
++extern const char ml_memory_probe_insn[];
+ 
+ bool
+-ml_memory_probe_fault(void)
++ml_memory_probe_fault(uint64_t pc, vm_offset_t far)
+ {
+-	if (ml_memory_probe_cpu != (uint32_t)cpu_number() + 1) {
++	if (ml_memory_probe_cpu != (uint32_t)cpu_number() + 1 ||
++	    pc != (uintptr_t)ml_memory_probe_insn || far != ml_memory_probe_address) {
+ 		return false;
+ 	}
+ 	ml_memory_probe_cpu = 0;
+@@ -2312,6 +2315,7 @@ ml_memory_probe(vm_offset_t va)
+ 	bool accessible;
+ 
+ 	simple_lock(&probe_lock, LCK_GRP_NULL);     /* preemption is off until the unlock */
++	ml_memory_probe_address = va;
+ 	ml_memory_probe_faulted = 0;
+ 	ml_memory_probe_cpu = (uint32_t)cpu_number() + 1;
+ 	__asm__ volatile (
+@@ -2329,6 +2333,39 @@ ml_memory_probe(vm_offset_t va)
+ 
+ extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
+ 
++#if DEBUG || DEVELOPMENT
++uint64_t ml_verify_allocation_high;
++static uint32_t ml_verify_allocation_claimed;
++
++/* Only the VM allocator's exclusive, still-busy page is touched. Write two
++ * complete patterns, clean/invalidate to PoC and check every word. */
++void
++ml_verify_allocated_page(ppnum_t pn)
++{
++	const uint64_t pa = ptoa_64(pn);
++	const uint32_t bit = pa < gPhysBase ? 1 : (pa >= ml_verify_allocation_high ? 2 : 0);
++	if (!bit || (os_atomic_or_orig(&ml_verify_allocation_claimed, bit, relaxed) & bit)) {
++		return;
++	}
++	volatile uint64_t *page = (volatile uint64_t *)phystokv(pa);
++	for (unsigned int pass = 0; pass < 2; ++pass) {
++		const uint64_t pattern = pass ? 0x5a5a5a5a5a5a5a5aULL : 0xa5a5a5a5a5a5a5a5ULL;
++		for (size_t i = 0; i < PAGE_SIZE / sizeof(*page); ++i) {
++			page[i] = pattern ^ (pa + i);
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)page, PAGE_SIZE);
++		for (size_t i = 0; i < PAGE_SIZE / sizeof(*page); ++i) {
++			if (page[i] != (pattern ^ (pa + i))) {
++				panic("memory verification failed at 0x%llx", (unsigned long long)pa);
++			}
++		}
++	}
++	bzero((void *)page, PAGE_SIZE);
++	printf("VM allocation write/read passed: %s pa=0x%llx bytes=%u passes=2\n",
++	    bit == 1 ? "outside" : "new high", (unsigned long long)pa, (unsigned int)PAGE_SIZE);
++}
++#endif
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+@@ -2337,6 +2374,7 @@ ml_adopt_outside_memory(void)
+ 	uint32_t adopted = 0, refused = 0;
+ 
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		const uint32_t before = adopted, errors = refused;
+ 		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
+ 			const ppnum_t pn = (ppnum_t)atop(pa);
+ 
+@@ -2354,6 +2392,8 @@ ml_adopt_outside_memory(void)
+ 			vm_page_create_canonical(pn);
+ 			adopted++;
+ 		}
++		printf("outside [0x%llx,0x%llx): %u adopted, %u refused\n",
++		    (unsigned long long)base, (unsigned long long)end, adopted - before, refused - errors);
+ 	}
+ 	if (adopted != 0) {
+ 		uint64_t bytes = ptoa_64(adopted);
+@@ -2369,6 +2409,9 @@ ml_adopt_outside_memory(void)
+ 		sane_size += bytes;
+ 		machine_info.max_mem += bytes;
+ 	}
++#if DEBUG || DEVELOPMENT
++	(void)PE_parse_boot_argn("memory-verify-high", &ml_verify_allocation_high, sizeof(ml_verify_allocation_high));
++#endif
+ 	ml_outside_memory_pages = adopted;
+ 	ml_outside_memory_refused = refused;
+ 	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 212f6aa..e6d92fd 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -610,11 +610,9 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
+ 	 * A probe of memory that may not be the kernel's (ml_memory_probe): only a synchronous external abort
+ 	 * at the single labeled load instruction is skipped; async SErrors and other PCs are never claimed.
+ 	 */
+-	extern bool ml_memory_probe_fault(void);
+-	extern const char ml_memory_probe_insn[];
++	extern bool ml_memory_probe_fault(uint64_t pc, vm_offset_t far);
+ 	if (source == PLAT_ERR_SRC_SYNC &&
+-	    (uintptr_t)get_saved_state_pc(state) == (uintptr_t)ml_memory_probe_insn &&
+-	    ml_memory_probe_fault()) {
++	    ml_memory_probe_fault(get_saved_state_pc(state), far)) {
+ 		add_saved_state_pc(state, 4);
+ 		return;
+ 	}
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index bb62cdd..c9ce95e 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -348,7 +348,14 @@ __END_DECLS
+  */
+ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+ 
++#if defined(__arm64__) && !CONFIG_SPTM
++__BEGIN_DECLS
++extern int arm_aperture_contains_pa(unsigned long long addr);
++__END_DECLS
++#define isphysmem(a)            arm_aperture_contains_pa((unsigned long long)(a))
++#else
+ #define isphysmem(a)            (((vm_address_t)(a) - gPhysBase) < gPhysSize)
++#endif
+ #define physmap_enclosed(a)     isphysmem(a)
+ 
+ /*
+@@ -358,7 +365,21 @@ extern unsigned long            gVirtBase, gPhysBase, gPhysSize;
+  */
+ #include <stdint.h>
+ extern uint64_t                 gDramBase, gDramSize;
++#if defined(__arm64__) && !CONFIG_SPTM
++__BEGIN_DECLS
++extern int arm_is_dram_address(uint64_t addr);
++extern int arm_is_dram_range(uint64_t base, uint64_t end);
++__END_DECLS
++#define is_dram_addr(addr)      arm_is_dram_address((uint64_t)(addr))
++#define is_dram_range(base, end) arm_is_dram_range((uint64_t)(base), (uint64_t)(end))
++#else
+ #define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)
++#define is_dram_range(base, end) \
++	((uint64_t)(base) < (uint64_t)(end) && \
++	 (uint64_t)(base) >= gDramBase && \
++	 ((uint64_t)(base) - gDramBase) <= gDramSize && \
++	 ((uint64_t)(end) - (uint64_t)(base)) <= gDramSize - ((uint64_t)(base) - gDramBase))
++#endif
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 5c29bad..36bb68e 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -4739,6 +4739,13 @@ vm_page_grab_finalize(vm_grab_options_t grab_options __kdebug_only, vm_page_t me
+ 		}
+ 	}
+ 
++#if defined(__arm64__) && (DEBUG || DEVELOPMENT) && !CONFIG_SPTM
++	extern uint64_t ml_verify_allocation_high;
++	extern void ml_verify_allocated_page(ppnum_t);
++	if (__improbable(ml_verify_allocation_high != 0)) {
++		ml_verify_allocated_page(VM_PAGE_GET_PHYS_PAGE(mem));
++	}
++#endif
+ 	if (grab_options & VM_PAGE_GRAB_ZERO_FILL) {
+ 		vm_page_zero_fill(mem);
+ 	}

@@ -64,7 +64,7 @@ boot_partition_max_bytes = 100663296
 [board.hardware]
 display = "1904x3040 CSOT dual-DSI LCD"
 timebase_hz = 19200000
-dram_base = "0x8c0000000"
+dram_base = "0x80000000"
 gic_distributor = "0x17000000"
 gic_redistributors = "0x17080000"
 gic_redistributor_stride = "0x40000"
@@ -115,7 +115,7 @@ kernel_args = [
   "armcpu-idle-latency-us=50",
   "timebase-hz=24000000",
   "kern.maxvnodes=32768",
-  "window-auto=0",
+  "outside-splash-tail=0",
   "disable-watchdogd=1",
   "no-lc=1",
   "baldur-early-console=1",
@@ -154,10 +154,17 @@ kernel_args = [
 [payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.
 chip_id = "0x6050"
-# 12.00 GiB contiguous high RAM window inside the 13 GiB TB323FU DDR span (16 GB device).
+# Fallback contiguous XNU high window (12.00 GiB inside High_RAM, used only when
+# window-auto=0 is passed). By default DarwinDynamicHighWindowSize() spans the active
+# UEFI Conv high window [0x0886000000, 0x0C00000000) inside physical DDR bank 1
+# [0x0880000000, 0x0C00000000) (skipping lcp_dare_region 0x0880000000..0x0886000000
+# and excluding the two inter-region holes).
 owned_memory_size = "0x300000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
+# Protect Display_Reserved (0xFC800000..0xFF300000, including WujiDp splash-tail)
+# and Ramoops_Reserved (0xC2000000..0xC20C0000) from outside memory adoption.
+owned_memory_outside_reserved = ["0xfc800000:0x02b00000", "0xc2000000:0x000c0000"]
 loader_inputs = true
 packed_data_ramdisk = true
 persistent_data = true
@@ -170,6 +177,11 @@ sleep-disabled = 1
 [adt.chosen.u32]
 # SM8850P has no Apple CTRR; omitting triggers ml_unsafe_kernel_text() assertion.
 kernel-ctrr-to-be-enabled = 0
+
+[adt.chosen.bytes]
+# Physical DDR bank pairs <QQQQ>: (0x0080000000, 0x0080000000) [2 GiB low]
+# and (0x0880000000, 0x0380000000) [14 GiB high] for XNU arm_is_dram_address().
+darwinboot-dram-banks = "0000008000000000000000800000000000000080080000000000008003000000"
 
 [adt.product.string]
 # Override Mac17,11 PROLED XDR Rec2020/P3A so WindowServer selects 8-bit BGRA for GOP scanout.

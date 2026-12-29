@@ -35,10 +35,17 @@ redistributor_size = "0x200000"
 redistributor_stride = "0x40000"
 
 [memory]
-high_ddr_base = "0x8c0000000"
+# Full 16 GiB physical DDR across two hardware banks:
+#   Physical Bank 0 (low):  0x0080000000..0x0100000000 (2 GiB; safe sub-ranges adopted as outside memory)
+#   Physical Bank 1 (high): 0x0880000000..0x0C00000000 (14 GiB; UEFI exposes High_RAM_Low1 starting at
+#                           0x0886000000 to skip lcp_dare_region, plus High_RAM_Low2 and High_RAM)
+low_ddr_base = "0x80000000"
+low_ddr_size = "0x80000000"
+high_ddr_base = "0x880000000"
 high_ddr_end = "0xc00000000"
-high_ddr_size = "0x340000000"
-# 12 GiB contiguous XNU initial window inside the 13 GiB high DDR span (16 GiB physical RAM).
+high_ddr_size = "0x380000000"
+# Fallback contiguous XNU window (12 GiB inside High_RAM); by default DarwinDynamicHighWindowSize()
+# expands to the dynamic high window [0x0886000000, 0x0C00000000) with excluded holes at boot.
 owned_memory_size = "0x300000000"
 
 [display]

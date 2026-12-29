@@ -29,6 +29,8 @@ gMemoryDescriptor[] = {
   // Preserve 768 KiB Android ramoops no-map region (0xC2000000..0xC20C0000) from stock FDT baseline.
   {"Ramoops_Reserved",   0xC2000000, 0x000C0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"DXE_Heap_Tail",      0xC20C0000, 0x011D0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // Verified safe low DDR regions from device/memory-map-baseline.txt (strictly avoiding all no-map regions).
+  {"Low_RAM_C3",         0xC3290000, 0x01570000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"HLOS1",              0xC4800000, 0x02000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"FD_Reserved",        0xC6800000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
   {"UEFI_FD",            0xC6900000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
@@ -45,11 +47,25 @@ gMemoryDescriptor[] = {
   {"Kernel",             0xC7800000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"XBL_Ramdump",        0xD7800000, 0x001C0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Global_SYNC",        0xD7A00000, 0x00200000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+  // Strictly below tz_merged_region@d8000000.
+  {"Low_RAM_D7",         0xD7C00000, 0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // Strictly below Display_Reserved@fc800000 (458.38 MiB low DDR). Covers reusable
+  // trust_ui_vm_region (64 MiB) and oem_vm_region (76 MiB), which lie in low outside memory
+  // and are probed page-by-page by XNU ml_memory_probe() so any locked page is refused safely.
+  {"Low_RAM_DF",         0xDFDA0000, 0x1CA60000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"Display_Reserved",   0xFC800000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
-  // High contiguous 13 GiB DDR span (0x8c0000000..0xc00000000, verified identical
-  // on 16 GB TB323FU ZUXOS 2.0.12.088). Required by DarwinBoot to allocate the
-  // 12 GiB contiguous XNU owned_memory_size window without Qualcomm RamPartition.
-  {"High_RAM",           0x8C0000000ULL, 0x340000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // Strictly above splash_region (0xFF300000) and below llcc_lpi_region@ff800000.
+  {"Low_RAM_FF",         0xFF300000, 0x00500000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // Physical high DDR bank: 0x0880000000..0x0C00000000 (14 GiB on 16 GB TB323FU ZUXOS 2.0.12.088).
+  // Skip lcp_dare_region (0x0880000000..0x0886000000, 96 MiB) because DarwinBoot zeroes and loads
+  // the Mach-O kernel at the start of High_RAM_Low1 BEFORE XNU ml_memory_probe().
+  // Actual dynamic XNU high window (DarwinDynamicHighWindowSize()): [0x0886000000, 0x0C00000000)
+  // (~13.91 GiB span, 32 MiB aligned start, 662.99 MiB head > ~423 MiB kernel image) with excluded
+  // holes (0x08AF6FD000..0x08B0000000 and 0x08B8500000..0x08C0000000); safe low DDR regions above
+  // are adopted as outside memory (~14.58 GiB total usable RAM).
+  {"High_RAM_Low1",      0x0886000000ULL, 0x296FD000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"High_RAM_Low2",      0x08B0000000ULL, 0x08500000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"High_RAM",           0x08C0000000ULL, 0x340000000ULL, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM_Cookie_Base",   0x14680000, 0x00001000, AddDev, MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
