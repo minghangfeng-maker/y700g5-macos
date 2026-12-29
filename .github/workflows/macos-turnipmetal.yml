@@ -2,6 +2,12 @@ name: Baldur macOS 27.3 TurnipMetal A840 Bundle
 
 on:
   workflow_dispatch: {}
+  push:
+    branches: [feat/turnipmetal-a840]
+    paths:
+      - .github/workflows/macos-turnipmetal.yml
+      - scripts/build-baldur-turnip-metal.py
+      - upstream.lock.json
 
 permissions:
   contents: read
