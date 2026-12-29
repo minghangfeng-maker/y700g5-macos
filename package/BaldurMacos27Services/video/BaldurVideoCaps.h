@@ -141,7 +141,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
 };
 
 // Alias for callers referencing kDecoders / findDecoder alongside kCodecs / findById / findByFourcc.
-constexpr const CodecCaps (&kDecoders)[kCodecCount] = kCodecs;
+static constexpr const CodecCaps (&kDecoders)[kCodecCount] = kCodecs;
 
 inline const CodecCaps *findById(CodecId id) {
   for (uint32_t i = 0; i < kCodecCount; ++i)
