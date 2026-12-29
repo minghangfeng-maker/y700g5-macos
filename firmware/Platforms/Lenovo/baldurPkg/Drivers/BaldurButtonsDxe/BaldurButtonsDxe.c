@@ -31,6 +31,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/BaldurBootBridge.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextInEx.h>
@@ -55,7 +56,9 @@
 #define BALDUR_SPMI_MAP           0x0C403000ULL
 #define BALDUR_SPMI_OWNER         0x0C42A000ULL
 #define BALDUR_SPMI_OBSERVER      0x0C4C0000ULL   /* EE 0 */
+#ifndef BALDUR_SPMI_MAX_APIDS
 #define BALDUR_SPMI_MAX_APIDS     8192U
+#endif
 #define BALDUR_SPMI_PON_PPID      0x013U
 #define BALDUR_SPMI_PON_RT        0x10U
 #define BALDUR_SPMI_PON_PWR       0x80U
@@ -136,6 +139,7 @@ STATIC BOOLEAN  mSpmiReady;
 STATIC UINT16   mPonApid = BALDUR_SPMI_NO_APID;
 STATIC BOOLEAN  mPrevResin;
 STATIC BOOLEAN  mPrevPwr;
+STATIC BOOLEAN  mPendingForceMenuEsc;
 
 STATIC
 UINT32
@@ -336,7 +340,7 @@ BaldurWaitForKey (
   IN VOID       *Context
   )
 {
-  if (mKeyCount != 0) {
+  if ((mKeyCount != 0) || mPendingForceMenuEsc) {
     gBS->SignalEvent (Event);
   }
 }
@@ -349,7 +353,7 @@ BaldurWaitForKeyEx (
   IN VOID       *Context
   )
 {
-  if (mKeyCount != 0) {
+  if ((mKeyCount != 0) || mPendingForceMenuEsc) {
     gBS->SignalEvent (Event);
   }
 }
@@ -466,6 +470,13 @@ BaldurTextInReadKeyStroke (
     return EFI_INVALID_PARAMETER;
   }
 
+  if (mPendingForceMenuEsc) {
+    mPendingForceMenuEsc = FALSE;
+    Key->ScanCode        = SCAN_ESC;
+    Key->UnicodeChar     = 0;
+    return EFI_SUCCESS;
+  }
+
   if (mKeyCount == 0) {
     return EFI_NOT_READY;
   }
@@ -505,6 +516,16 @@ BaldurTextInReadKeyStrokeEx (
 {
   if (KeyData == NULL) {
     return EFI_INVALID_PARAMETER;
+  }
+
+  if (mPendingForceMenuEsc) {
+    mPendingForceMenuEsc = FALSE;
+    ZeroMem (KeyData, sizeof (EFI_KEY_DATA));
+    KeyData->Key.ScanCode            = SCAN_ESC;
+    KeyData->Key.UnicodeChar         = 0;
+    KeyData->KeyState.KeyShiftState  = EFI_SHIFT_STATE_VALID;
+    KeyData->KeyState.KeyToggleState = 0;
+    return EFI_SUCCESS;
   }
 
   if (mKeyCount == 0) {
@@ -637,6 +658,18 @@ BaldurButtonsDxeEntry (
   mSingleKeyMode = !mSpmiReady;
   DEBUG ((DEBUG_INFO, "BALDUR-BUTTONS: ready, %s mode\n",
           mSingleKeyMode ? "single-key (GPIO101 short=DOWN long=ENTER)" : "3-key (Vol+/Vol-/Power)"));
+
+  {
+    BALDUR_BOOT_BRIDGE_PROTOCOL  *Bridge = NULL;
+
+    if (!EFI_ERROR (gBS->LocateProtocol (&gBaldurBootBridgeProtocolGuid, NULL, (VOID **)&Bridge)) &&
+        (Bridge != NULL) &&
+        Bridge->ForceMenu)
+    {
+      mPendingForceMenuEsc = TRUE;
+      DEBUG ((DEBUG_INFO, "BALDUR-BUTTONS: Stage 0 ForceMenu active; arming synthetic SCAN_ESC\n"));
+    }
+  }
 
   Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, BaldurButtonsTick, NULL, &mTimerEvent);
   if (EFI_ERROR (Status)) {

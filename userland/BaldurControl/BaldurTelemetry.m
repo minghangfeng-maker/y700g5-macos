@@ -116,6 +116,7 @@ BaldurTelemetrySnapshot BaldurReadTelemetry(void) {
     memset(&s, 0, sizeof(s));
     s.chgLimMa = -1;
     s.chgMaxMa = -1;
+    s.nextBoot = -1;
     strlcpy(s.state, "offline", sizeof(s.state));
     strlcpy(s.bypassState, "off", sizeof(s.bypassState));
     strlcpy(s.ctrlState, "idle", sizeof(s.ctrlState));
@@ -218,6 +219,13 @@ BaldurTelemetrySnapshot BaldurReadTelemetry(void) {
 
     NSString *kbPath = BaldurKeyboardAppPath();
     s.keyboardInstalled = (kbPath.length > 0);
+
+    // Optional M12b PMIC SDAM one-shot boot switch telemetry (non-fatal if absent or ENXIO when SDAM not ready).
+    int nextBootVal = 0;
+    if (readSysctlInt("kern.baldur_next_boot", &nextBootVal)) {
+        s.sdamSupported = YES;
+        s.nextBoot = nextBootVal;
+    }
     return s;
 }
 

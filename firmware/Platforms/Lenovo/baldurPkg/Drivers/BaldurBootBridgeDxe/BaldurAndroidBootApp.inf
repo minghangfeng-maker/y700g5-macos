@@ -1,0 +1,29 @@
+## @file
+#  BaldurAndroidBootApp: FV-embedded UEFI application for top-level UniXNU
+#  "Android (ZUXOS)" one-shot reboot entry (`fv:B8D4E2A1-6C39-4F07-9E51-3A8D7F2C6B14`).
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = BaldurAndroidBootApp
+  FILE_GUID                      = B8D4E2A1-6C39-4F07-9E51-3A8D7F2C6B14
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BaldurAndroidBootAppEntry
+
+[Sources]
+  BaldurAndroidBootApp.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  baldurPkg/baldur.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+
+[Protocols]
+  gBaldurBootBridgeProtocolGuid     ## CONSUMES

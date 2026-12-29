@@ -53,9 +53,14 @@ READ_LOCK_STATUS   = TRUE
   FILE FREEFORM = 6A6B6F43-2AE5-4A7E-9C4E-7C9A9136D2B0 {
     SECTION RAW = baldurPkg/Payload/phase1-menu.img
   }
-!else
+!elseif $(BALDUR_PHASE) == 2
   # Phase-2 boot_a embedded payload block device (raw FAT32 or UNXNFAT1)
   INF baldurPkg/Drivers/BaldurPayloadDxe/BaldurPayloadDxe.inf
+!else
+  # Phase-3 UFS LUN 0 baldur_esp + Stage 0 boot bridge + Android reboot app
+  INF baldurPkg/Drivers/BaldurUfsEspDxe/BaldurUfsEspDxe.inf
+  INF baldurPkg/Drivers/BaldurBootBridgeDxe/BaldurBootBridgeDxe.inf
+  INF baldurPkg/Drivers/BaldurBootBridgeDxe/BaldurAndroidBootApp.inf
 !endif
 
   # UniXNU Boot Manager + RamDisk + DarwinBoot

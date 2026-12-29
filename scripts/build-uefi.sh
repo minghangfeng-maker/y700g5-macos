@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 #
-# Build the baldurPkg UEFI firmware (Phase 1 or Phase 2) inside the
-# y700g5-uefi-builder container and stage the artifacts in out/uefi/.
+# Build the baldurPkg UEFI firmware (Phase 1, Phase 2, or Phase 3) inside the
+# y700g5-uefi-builder container and stage the artifacts in out/uefi/ and out/stage0/.
 #
 # Usage:
 #   PHASE=1 ./scripts/build-uefi.sh RELEASE
 #   PHASE=2 ./scripts/build-uefi.sh RELEASE
-#   ./scripts/build-uefi.sh RELEASE 2          # positional phase
-#   ./scripts/build-uefi.sh RELEASE --phase 2
+#   PHASE=3 ./scripts/build-uefi.sh RELEASE
+#   ./scripts/build-uefi.sh RELEASE 3          # positional phase
+#   ./scripts/build-uefi.sh RELEASE --phase 3
 #
 # Phase 1 (default): FV-embedded 4 MiB FAT16 UniXNU menu (BaldurRamDiskDxe),
 #                    out/uefi/SILICIUM_UEFI-RELEASE.fd (+ phase1 alias)
 # Phase 2          : BaldurPayloadDxe (boot_a embedded payload channel, no
 #                    Phase-1 FAT16), out/uefi/SILICIUM_UEFI-phase2-RELEASE.fd
+# Phase 3          : Stage 0 + BaldurUfsEspDxe + BaldurBootBridgeDxe (LUN 0
+#                    baldur_esp ESP boot), out/uefi/SILICIUM_UEFI-esp-RELEASE.fd
+#                    + out/uefi/BaldurBootShim-esp.bin + out/stage0/stage0.bin
 #
 set -euo pipefail
 
@@ -27,19 +31,19 @@ while [[ $# -gt 0 ]]; do
     --phase)       PHASE="${2:-}"; shift 2 ;;
     --phase=*)     PHASE="${1#*=}"; shift ;;
     RELEASE|DEBUG) TARGET="$1"; shift ;;
-    1|2)           PHASE="$1"; shift ;;
+    1|2|3)         PHASE="$1"; shift ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$PHASE" != "1" && "$PHASE" != "2" ]]; then
-  echo "ERROR: PHASE must be 1 or 2 (got '$PHASE')" >&2
+if [[ "$PHASE" != "1" && "$PHASE" != "2" && "$PHASE" != "3" ]]; then
+  echo "ERROR: PHASE must be 1, 2, or 3 (got '$PHASE')" >&2
   exit 2
 fi
 
 echo "[*] building baldurPkg: TARGET=$TARGET PHASE=$PHASE"
 
-mkdir -p "$ROOT/out/uefi"
+mkdir -p "$ROOT/out/uefi" "$ROOT/out/stage0"
 
 # Generate deterministic 4 MiB FAT16 Phase-1 UniXNU menu payload embedded in FVMAIN.
 # NOTE: only "reset" and "shutdown" are valid UniXNU action types -- the old
@@ -71,6 +75,9 @@ EOF
 mkdir -p "$MU/Platforms/Lenovo"
 rm -rf "$MU/Platforms/Lenovo/baldurPkg"
 cp -a "$ROOT/firmware/Platforms/Lenovo/baldurPkg" "$MU/Platforms/Lenovo/baldurPkg"
+if [ -f "$ROOT/firmware/Stage0/handoff.h" ]; then
+  cp -f "$ROOT/firmware/Stage0/handoff.h" "$MU/Platforms/Lenovo/baldurPkg/Include/Stage0Handoff.h"
+fi
 mkdir -p "$MU/Platforms/Lenovo/baldurPkg/Payload"
 cp -a "$ROOT/firmware/Configs/baldur.toml" "$MU/Resources/Configs/baldur.toml"
 
@@ -114,15 +121,22 @@ else
   python3 build_uefi.py -d baldur -r "${TARGET}"
 fi
 
-# 4. Phase 1 only: compile the relocatable ARM64 BaldurBootShim
-#    (text_offset=0, flags=0xa, x0 FDT preserved, x2/x3 = 0).
-#    The Phase-2 shim carries EMBEDDED_PAYLOAD_SIZE and is compiled by
+# 4. Compile relocatable ARM64 BaldurBootShim (+ Stage 0 in Phase 3).
+#    Phase 2 shim carries EMBEDDED_PAYLOAD_SIZE and is compiled by
 #    scripts/pack-phase2-boot.py once the payload size is known.
 if [ "${BALDUR_PHASE}" = "1" ]; then
   clang --target=aarch64-linux-gnu -c /work/firmware/BootShim/BootShim.S \
     -o /work/out/uefi/BaldurBootShim.elf -DFD_BASE=0xc6900000 -DFD_SIZE=0x300000
   llvm-objcopy -O binary /work/out/uefi/BaldurBootShim.elf /work/out/uefi/BaldurBootShim.bin
   llvm-nm -n /work/out/uefi/BaldurBootShim.elf
+elif [ "${BALDUR_PHASE}" = "3" ]; then
+  clang --target=aarch64-linux-gnu -c /work/firmware/BootShim/BootShim.S \
+    -o /work/out/uefi/BaldurBootShim-esp.elf -DFD_BASE=0xc6900000 -DFD_SIZE=0x300000
+  llvm-objcopy -O binary /work/out/uefi/BaldurBootShim-esp.elf /work/out/uefi/BaldurBootShim-esp.bin
+  llvm-nm -n /work/out/uefi/BaldurBootShim-esp.elf
+  # Build Stage 0 flat binary with zero-reloc / .text-only / zero-SIMD checks
+  make -C /work/firmware/Stage0 OUT=/work/out/stage0 clean all
+  cp -f /work/out/stage0/stage0.bin /work/out/uefi/stage0.bin
 fi
 EOF
 
@@ -151,9 +165,13 @@ if [ "$PHASE" = "1" ]; then
   if [ -f "$MU/Mu-baldur.img" ]; then
     cp -v "$MU/Mu-baldur.img" "$ROOT/out/uefi/Mu-baldur-${TARGET}.img"
   fi
-else
+elif [ "$PHASE" = "2" ]; then
   cp -v "$FD_SRC" "$ROOT/out/uefi/SILICIUM_UEFI-phase2-${TARGET}.fd"
   cp -v "$FD_SRC" "$ROOT/out/uefi/SILICIUM_UEFI-${TARGET}-phase2.fd"
+else
+  cp -v "$FD_SRC" "$ROOT/out/uefi/SILICIUM_UEFI-esp-${TARGET}.fd"
+  cp -v "$FD_SRC" "$ROOT/out/uefi/SILICIUM_UEFI-phase3-${TARGET}.fd"
 fi
 
-ls -lh "$ROOT/out/uefi/" | grep -E 'SILICIUM_UEFI|BaldurBootShim' || true
+ls -lh "$ROOT/out/uefi/" | grep -E 'SILICIUM_UEFI|BaldurBootShim|stage0' || true
+ls -lh "$ROOT/out/stage0/stage0.bin" 2>/dev/null || true

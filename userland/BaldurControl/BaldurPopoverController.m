@@ -25,7 +25,8 @@ static const int kLimitPresets[4] = { 0, 60, 80, 90 };
     NSSegmentedControl *_profileControl;
 
     NSButton *_keyboardButton;
-    NSTextField *_androidDisabledNote;
+    NSButton *_switchAndroidButton;
+    NSTextField *_sdamStatusLabel;
     NSTextField *_statusMessageLabel;
 }
 
@@ -172,20 +173,28 @@ static NSStackView *makeHStack(CGFloat spacing) {
     [mainStack addArrangedSubview:perfCard];
     [perfCard.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
 
-    // ---- 4. System Actions Card (destructive in-place boot_a overwrite disabled) ----
+    // ---- 4. System Actions Card (Safe PMIC SDAM one-shot switch, zero boot_a writes) ----
     NSStackView *actionsStack = makeVStack(6.0);
     _keyboardButton = [NSButton buttonWithTitle:@"切换触控键盘" target:self action:@selector(onToggleKeyboard:)];
     _keyboardButton.bezelStyle = NSBezelStylePush;
     _keyboardButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _androidDisabledNote = makeLabel(@"切换 Android 已禁用（等待断电安全恢复路径）",
-                                     10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
-    _androidDisabledNote.lineBreakMode = NSLineBreakByWordWrapping;
+    _switchAndroidButton = [NSButton buttonWithTitle:@"Switch to Android (PMIC SDAM)"
+                                              target:self
+                                              action:@selector(onSwitchToAndroid:)];
+    _switchAndroidButton.bezelStyle = NSBezelStylePush;
+    _switchAndroidButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _sdamStatusLabel = makeLabel(@"检测 PMIC SDAM 切换支持...",
+                                 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    _sdamStatusLabel.lineBreakMode = NSLineBreakByWordWrapping;
 
     [actionsStack addArrangedSubview:_keyboardButton];
-    [actionsStack addArrangedSubview:_androidDisabledNote];
+    [actionsStack addArrangedSubview:_switchAndroidButton];
+    [actionsStack addArrangedSubview:_sdamStatusLabel];
     [_keyboardButton.widthAnchor constraintEqualToAnchor:actionsStack.widthAnchor].active = YES;
-    [_androidDisabledNote.widthAnchor constraintEqualToAnchor:actionsStack.widthAnchor].active = YES;
+    [_switchAndroidButton.widthAnchor constraintEqualToAnchor:actionsStack.widthAnchor].active = YES;
+    [_sdamStatusLabel.widthAnchor constraintEqualToAnchor:actionsStack.widthAnchor].active = YES;
 
     NSView *actionsCard = makeCardView(actionsStack);
     [mainStack addArrangedSubview:actionsCard];
@@ -231,6 +240,7 @@ static NSStackView *makeHStack(CGFloat spacing) {
     _bypassSwitch.enabled = !busy && _snap.kernelBattSupported;
     _limitControl.enabled = !busy && _snap.kernelBattSupported;
     _profileControl.enabled = !busy && _snap.powerProfileValid && _snap.cpuReady;
+    _switchAndroidButton.enabled = !busy && _snap.sdamSupported;
     if (msg.length > 0) {
         [self showMessage:msg isError:NO];
     }
@@ -370,6 +380,24 @@ static NSStackView *makeHStack(CGFloat spacing) {
         _keyboardButton.enabled = NO;
     }
 
+    _switchAndroidButton.enabled = !_busy && s.sdamSupported;
+    if (!s.sdamSupported) {
+        _sdamStatusLabel.stringValue = @"PMIC SDAM 切换不可用（需要 M12b 内核与 Stage 0）";
+        _sdamStatusLabel.textColor = [NSColor secondaryLabelColor];
+    } else if (s.nextBoot == 1) {
+        _sdamStatusLabel.stringValue = @"下次启动已预约：Android（PMIC SDAM 一次性标志）";
+        _sdamStatusLabel.textColor = [NSColor systemOrangeColor];
+    } else if (s.nextBoot == 2) {
+        _sdamStatusLabel.stringValue = @"下次启动已预约：macOS（PMIC SDAM 一次性标志）";
+        _sdamStatusLabel.textColor = [NSColor systemTealColor];
+    } else if (s.nextBoot == 4) {
+        _sdamStatusLabel.stringValue = @"下次启动已预约：UEFI 菜单（PMIC SDAM 一次性标志）";
+        _sdamStatusLabel.textColor = [NSColor systemBlueColor];
+    } else {
+        _sdamStatusLabel.stringValue = @"写入 PMIC SDAM 一次性标志后重启，零修改 boot_a";
+        _sdamStatusLabel.textColor = [NSColor secondaryLabelColor];
+    }
+
     if (s.pmicRc != 0 && _statusMessageLabel.hidden) {
         [self showMessage:[NSString stringWithFormat:@"PMIC 最近返回码: %d", s.pmicRc] isError:YES];
     }
@@ -474,6 +502,34 @@ static NSStackView *makeHStack(CGFloat spacing) {
             [strongSelf.delegate popoverDidRequestRefresh];
         });
     }];
+}
+
+- (void)onSwitchToAndroid:(id)sender {
+    (void)sender;
+    if (_busy) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Switch to Android";
+    alert.informativeText = @"Set PMIC SDAM one-shot flag and restart into Android? Zero changes to boot_a.";
+    [alert addButtonWithTitle:@"Restart into Android"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+        return;
+    }
+
+    [self setBusy:YES message:@"正在写入 PMIC SDAM 标志并重启进入 Android..."];
+    __weak typeof(self) weakSelf = self;
+    BaldurSwitchToAndroidAsync(^(BOOL success, NSString * _Nullable err) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf setBusy:NO message:@""];
+        if (!success) {
+            [strongSelf showMessage:[NSString stringWithFormat:@"切换 Android 失败: %@", err ?: @"未知错误"] isError:YES];
+        } else {
+            [strongSelf showMessage:@"已设置 PMIC SDAM，正在重启..." isError:NO];
+        }
+        [strongSelf.delegate popoverDidRequestRefresh];
+    });
 }
 
 - (void)onRefresh:(id)sender {

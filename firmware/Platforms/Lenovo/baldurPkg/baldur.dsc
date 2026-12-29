@@ -20,8 +20,9 @@
   # Phase selector (see docs/M2-CONTRACT.md):
   #   1 = Phase 1: FV-embedded 4 MiB FAT16 UniXNU menu (BaldurRamDiskDxe)
   #   2 = Phase 2: boot_a embedded payload channel (BaldurPayloadDxe, no FAT16)
-  # Override on the edk2 command line with -D BALDUR_PHASE=2
-  # (stuart: BLD_*_BALDUR_PHASE=2, set by baldurPkg/DeviceBuild.py from $BALDUR_PHASE).
+  #   3 = Phase 3: Stage 0 + UFS LUN 0 baldur_esp (BaldurUfsEspDxe + BaldurBootBridgeDxe)
+  # Override on the edk2 command line with -D BALDUR_PHASE=2 (or 3)
+  # (stuart: BLD_*_BALDUR_PHASE=3, set by baldurPkg/DeviceBuild.py from $BALDUR_PHASE).
   #
   DEFINE BALDUR_PHASE            = 1
 
@@ -101,7 +102,7 @@
   # Phase-1 FV-embedded FAT16 menu ramdisk block device
   #
   baldurPkg/Drivers/BaldurRamDiskDxe/BaldurRamDiskDxe.inf
-!else
+!elseif $(BALDUR_PHASE) == 2
   #
   # Phase-2 boot_a embedded payload block device (raw FAT32 or UNXNFAT1)
   #
@@ -109,6 +110,13 @@
     <LibraryClasses>
       NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
   }
+!else
+  #
+  # Phase-3 pure open-source read-only LUN 0 baldur_esp + Stage 0 boot bridge
+  #
+  baldurPkg/Drivers/BaldurUfsEspDxe/BaldurUfsEspDxe.inf
+  baldurPkg/Drivers/BaldurBootBridgeDxe/BaldurBootBridgeDxe.inf
+  baldurPkg/Drivers/BaldurBootBridgeDxe/BaldurAndroidBootApp.inf
 !endif
 
   #

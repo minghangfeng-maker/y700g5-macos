@@ -122,7 +122,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         self.env.SetValue ("BLD_*_FD_BASE", self.env.GetValue("FD_BASE"), "Default")
         self.env.SetValue ("BLD_*_FD_SIZE", self.env.GetValue("FD_SIZE"), "Default")
         self.env.SetValue ("BLD_*_FD_BLOCKS", self.env.GetValue("FD_BLOCKS"), "Default")
-        # Baldur Phase selector (1 = Phase-1 FAT16 menu, 2 = embedded payload channel)
+        # Baldur Phase selector (1 = Phase-1 FAT16 menu, 2 = embedded payload, 3 = Stage 0 + UFS baldur_esp)
         baldur_phase = os.environ.get("BALDUR_PHASE", "1").strip() or "1"
         self.env.SetValue ("BLD_*_BALDUR_PHASE", baldur_phase, "baldurPkg phase selector")
         return 0

@@ -3,7 +3,9 @@ name: Baldur Control Center (4K arm64e)
 on:
   push:
     branches:
-      - feat/m11-power-display-wifi
+      - main
+      - feat/m12b-stage0-esp
+      - 'feat/*'
     paths:
       - userland/BaldurControl/**
       - .github/workflows/macos-control-app.yml

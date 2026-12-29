@@ -1,0 +1,201 @@
+name: Baldur macOS 27.3 APFS Data Seed (295 GiB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: Writable APFS Data seed capacity in GiB (default 295 for 321.93 GiB unixnu + 1 GiB baldur_esp)
+        type: string
+        default: '295'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-macos-data-seed
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  UNIXNU_IPSW_JOBS: 16
+  ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+  DATA_VOLUME_UUID: B323F000-8850-4D27-9A01-26C5035F0001
+
+jobs:
+  data-seed:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and age recipient
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DATA_GIB:-}" =~ ^[0-9]+$ ]] || (( DATA_GIB < 16 || DATA_GIB > 296 )); then
+            echo "data_gib must be an integer in 16..296 (fits 321.93 GiB unixnu minus 24 GiB root + reserve)" >&2
+            exit 1
+          fi
+          if [[ ! "$ARTIFACT_RECIPIENT" =~ ^age1[0-9a-z]+$ ]]; then
+            echo "Configure repository variable UNIXNU_ARTIFACT_RECIPIENT (age1...)." >&2
+            exit 1
+          fi
+
+      - name: Resolve pinned UniXNU commit from upstream.lock.json
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          with open("upstream.lock.json", encoding="utf-8") as f:
+              lock = json.load(f)
+          entry = lock.get("unixnu") or {}
+          repo = entry.get("repository") or "https://github.com/UniXNU/UniXNU.git"
+          repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
+          print("unixnu_repo=" + repo)
+          print("unixnu_commit=" + entry["commit"])
+          print("os_profile=" + lock["os_profile"])
+          PY
+
+      - name: Check out pinned UniXNU/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.unixnu_repo }}
+          ref: ${{ steps.pins.outputs.unixnu_commit }}
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Initialize DarwinBoot submodule (packed_ramdisk)
+        run: |
+          git -C .work/UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
+
+      - name: Install host tools (age, ipsw)
+        run: brew install age blacktop/tap/ipsw
+
+      - name: Compute feeds cache key
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore pinned feeds cache
+        id: restore-feeds
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Build and grow APFS data.dbr seed to ${{ inputs.data_gib }} GiB
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          DATA_GIB: ${{ inputs.data_gib }}
+          OS_PROFILE: ${{ steps.pins.outputs.os_profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/seed artifacts/seed
+          (cd .work/UniXNU && ./unixnu defconfig baldur_macos_defconfig -D "$GITHUB_WORKSPACE" --os "$OS_PROFILE")
+          (cd .work/UniXNU && ./unixnu fetch -D "$GITHUB_WORKSPACE" --os "$OS_PROFILE")
+          python3 - <<'PY'
+          import hashlib, json, os, secrets, subprocess, sys
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          ux = root / ".work/UniXNU"
+          sys.path.insert(0, str(ux / "scripts"))
+          from unixnu.cli import parser as ux_parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          os_profile = os.environ["OS_PROFILE"]
+          data_gib = int(os.environ["DATA_GIB"])
+          vol_uuid = os.environ["DATA_VOLUME_UUID"]
+          lab_pw = (os.environ.get("UNIXNU_LAB_PASSWORD") or "").strip()
+          if not lab_pw:
+              # Generate a random one-time build-only password (never a hardcoded weak password).
+              lab_pw = secrets.token_hex(16)
+              print("::notice::UNIXNU_LAB_PASSWORD not configured; generated random one-time build password (not logged).")
+
+          ctx_args = ux_parser().parse_args(["build", "userdata", "-D", str(root), "--os", os_profile])
+          ctx = Context(ctx_args)
+          ctx.tree.mkdir(parents=True, exist_ok=True)
+          source = Ipsw(ctx)
+          expected_sha = ctx.board["root"]["os_image_sha256"]
+          os_comp = next(w["component"] for w in ctx.board["userdata"]["windows"] if w["name"] == "OS")
+          raw_os = source.cache / "OS.raw.dmg"
+
+          def sha256_file(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          if not raw_os.is_file() or sha256_file(raw_os) != expected_sha:
+              dmg = source.disk_image(os_comp)
+              total = image_size(dmg)
+              tmp = raw_os.with_suffix(".raw.part")
+              h = hashlib.sha256()
+              with tmp.open("wb") as f:
+                  for chunk in disk_blocks(dmg, total):
+                      f.write(chunk)
+                      h.update(chunk)
+              if h.hexdigest() != expected_sha:
+                  tmp.unlink(missing_ok=True)
+                  raise SystemExit("OS.raw.dmg SHA-256 mismatch")
+              tmp.rename(raw_os)
+
+          out_dbr = root / "out/seed/data.dbr"
+          if out_dbr.exists():
+              out_dbr.unlink()
+          account_json = json.dumps({"name": "admin", "real_name": "Admin", "password": lab_pw}).encode("utf-8")
+          subprocess.run([
+              "sudo", "-n", sys.executable, str(ux / "scripts/make-macos-data-seed.py"),
+              str(raw_os), str(out_dbr),
+              "--gib", str(data_gib),
+              "--skip-setup",
+              "--user-stdin",
+              "--auto-login",
+              "--volume-uuid", vol_uuid,
+          ], cwd=ux, input=account_json, check=True)
+
+          manifest = {
+              "os_profile": os_profile,
+              "data_gib": data_gib,
+              "data_volume_uuid": vol_uuid,
+              "packed_bytes": out_dbr.stat().st_size,
+              "data_dbr_sha256": sha256_file(out_dbr),
+          }
+          (root / "artifacts/seed/data-seed-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Save feeds cache
+        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+
+      - name: Encrypt data.dbr with age (zero plaintext Apple binary upload)
+        run: |
+          set -euo pipefail
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/seed/data.dbr.age out/seed/data.dbr
+          rm -f out/seed/data.dbr
+          (cd artifacts/seed && shasum -a 256 * > SHA256SUMS)
+          ls -lh artifacts/seed/
+
+      - name: Upload age-encrypted data.dbr seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-macos27-data-seed-${{ inputs.data_gib }}g-${{ github.run_id }}
+          path: artifacts/seed/
+          retention-days: 30

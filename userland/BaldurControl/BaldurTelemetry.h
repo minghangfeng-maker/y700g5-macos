@@ -44,6 +44,9 @@ typedef struct {
 
     BOOL keyboardInstalled;
     BOOL keyboardRunning;
+
+    BOOL sdamSupported;
+    int nextBoot;           // -1 = unavailable (ENOENT/ENXIO), 0 = default/none, 1 = Android, 2 = macOS, 4 = UEFI Menu
 } BaldurTelemetrySnapshot;
 
 NS_ASSUME_NONNULL_BEGIN

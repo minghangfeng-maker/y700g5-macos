@@ -154,7 +154,7 @@ if [ "${INSTALL_SUDOERS}" -eq 1 ]; then
     sudo tee "${STAGE_SUDO_FILE}" >/dev/null <<EOF
 # Narrowly scoped privilege boundary for BaldurControl.app:
 # Allows %admin users to toggle integer-only charge/power sysctls without repeated prompts.
-# Destructive boot_a switching is disabled in helper and never permitted here.
+# switch-android uses PMIC SDAM one-shot reboot (zero boot_a writes) and always requires admin auth.
 %admin ALL=(root) NOPASSWD: ${HELPER_DST} set-charge-limit 0, ${HELPER_DST} set-charge-limit [5-9][0-9], ${HELPER_DST} set-charge-limit 100, ${HELPER_DST} set-bypass [01], ${HELPER_DST} set-profile [012]
 EOF
     sudo chown root:wheel "${STAGE_SUDO_FILE}"

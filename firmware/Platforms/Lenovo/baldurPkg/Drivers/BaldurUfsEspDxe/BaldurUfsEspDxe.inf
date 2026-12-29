@@ -1,0 +1,45 @@
+## @file
+#  BaldurUfsEspDxe: pure open-source read-only LUN 0 baldur_esp BlockIo +
+#  PartitionInfo driver for TB323FU (baldur, SM8850P) Phase 3.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = BaldurUfsEspDxe
+  FILE_GUID                      = 3A8E1F42-9C74-4D65-B012-8F4A6C9D2E71
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = BaldurUfsEspDxeEntry
+
+[Sources]
+  BaldurUfsEspDxe.c
+  UfsTransport.c
+  UfsGpt.c
+  UfsHw.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiBlockIoProtocolGuid        ## PRODUCES
+  gEfiPartitionInfoProtocolGuid  ## PRODUCES
+  gEfiDevicePathProtocolGuid     ## PRODUCES
+
+[Guids]
+  gEfiEventExitBootServicesGuid  ## CONSUMES
+
+[Depex]
+  TRUE

@@ -86,19 +86,31 @@ jobs:
       - name: Build UEFI Phase 2 (embedded-payload EDK2 FD)
         run: PHASE=2 bash scripts/build-uefi.sh ${{ inputs.target }}
 
-      - name: Collect phase FDs with the contract file names
+      - name: Build UEFI Phase 3 (Stage 0 + UFS baldur_esp EDK2 FD)
+        run: PHASE=3 bash scripts/build-uefi.sh ${{ inputs.target }}
+
+      - name: Run Stage 0 host unit tests and pack-stage0-boot self-test
+        run: |
+          make -C firmware/Stage0 test
+          python3 scripts/pack-stage0-boot.py --self-test
+
+      - name: Collect phase FDs and Stage 0 artifacts with contract file names
         run: |
           set -euo pipefail
           T="${{ inputs.target }}"
           cp -f "out/uefi/SILICIUM_UEFI-phase1-${T}.fd" out/uefi/SILICIUM_UEFI-phase1.fd
           cp -f "out/uefi/SILICIUM_UEFI-phase2-${T}.fd" out/uefi/SILICIUM_UEFI-phase2.fd
-          ls -l out/uefi/SILICIUM_UEFI-phase1.fd out/uefi/SILICIUM_UEFI-phase2.fd
+          cp -f "out/uefi/SILICIUM_UEFI-esp-${T}.fd" out/uefi/SILICIUM_UEFI-esp.fd
+          ls -l out/uefi/SILICIUM_UEFI-phase1.fd out/uefi/SILICIUM_UEFI-phase2.fd out/uefi/SILICIUM_UEFI-esp.fd out/uefi/BaldurBootShim-esp.bin out/stage0/stage0.bin
 
-      - name: Upload UEFI phase FDs
+      - name: Upload UEFI phase FDs and Stage 0 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: baldur-uefi-${{ inputs.target }}-${{ github.run_id }}
           path: |
             out/uefi/SILICIUM_UEFI-phase1.fd
             out/uefi/SILICIUM_UEFI-phase2.fd
+            out/uefi/SILICIUM_UEFI-esp.fd
+            out/uefi/BaldurBootShim-esp.bin
+            out/stage0/stage0.bin
           retention-days: 14

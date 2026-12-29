@@ -33,10 +33,10 @@ static BOOL helperIsTrustedRootExecutable(void) {
     return (st.st_mode & S_IXUSR) != 0;
 }
 
-static BOOL runSubprocess(NSString *launchPath,
-                          NSArray<NSString *> *args,
+static BOOL runSubprocess(NSString * _Nonnull launchPath,
+                          NSArray<NSString *> * _Nonnull args,
                           NSTimeInterval timeoutSec,
-                          NSString * _Nullable *stderrOut) {
+                          NSString * _Nullable * _Nullable stderrOut) {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:launchPath];
     task.arguments = args;
@@ -108,7 +108,7 @@ static BOOL runSubprocess(NSString *launchPath,
     return YES;
 }
 
-static BOOL runViaAdminPrompt(NSString *shellCommand, NSString * _Nullable *errorOut) {
+static BOOL runViaAdminPrompt(NSString * _Nonnull shellCommand, NSString * _Nullable * _Nullable errorOut) {
     // Only strictly formatted, static helper path + allowlisted verb + integer argument are passed here.
     NSMutableString *escaped = [shellCommand mutableCopy];
     [escaped replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, escaped.length)];
@@ -117,16 +117,16 @@ static BOOL runViaAdminPrompt(NSString *shellCommand, NSString * _Nullable *erro
     return runSubprocess(@"/usr/bin/osascript", @[@"-e", script], kInteractivePromptTimeoutSec, errorOut);
 }
 
-static void runPrivilegedIntAction(NSString *helperVerb,
-                                   int value,
-                                   BaldurActionCompletion completion) {
+static void runPrivilegedAction(NSString * _Nonnull helperVerb,
+                                NSNumber * _Nullable intValue,
+                                BaldurActionCompletion _Nonnull completion) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *err = nil;
         BOOL ok = NO;
         if (!helperIsTrustedRootExecutable()) {
             err = @"未检测到可信的 root Helper（/Library/PrivilegedHelperTools/org.baldur.control.helper），请先运行 install.sh";
-        } else {
-            NSString *valStr = [NSString stringWithFormat:@"%d", value];
+        } else if (intValue != nil) {
+            NSString *valStr = [NSString stringWithFormat:@"%d", intValue.intValue];
             // Fast path: succeeds when user explicitly opted into --install-sudoers.
             ok = runSubprocess(@"/usr/bin/sudo",
                                @[@"-n", kInstalledHelperPath, helperVerb, valStr],
@@ -134,7 +134,16 @@ static void runPrivilegedIntAction(NSString *helperVerb,
                                &err);
             if (!ok) {
                 // Default safe path (--no-sudoers): prompt for admin credentials to invoke the verified root helper.
-                NSString *cmd = [NSString stringWithFormat:@"%@ %@ %d", kInstalledHelperPath, helperVerb, value];
+                NSString *cmd = [NSString stringWithFormat:@"%@ %@ %d", kInstalledHelperPath, helperVerb, intValue.intValue];
+                ok = runViaAdminPrompt(cmd, &err);
+            }
+        } else {
+            ok = runSubprocess(@"/usr/bin/sudo",
+                               @[@"-n", kInstalledHelperPath, helperVerb],
+                               kNonInteractiveTimeoutSec,
+                               &err);
+            if (!ok) {
+                NSString *cmd = [NSString stringWithFormat:@"%@ %@", kInstalledHelperPath, helperVerb];
                 ok = runViaAdminPrompt(cmd, &err);
             }
         }
@@ -149,11 +158,11 @@ void BaldurSetChargeLimitAsync(int limitPercent, BaldurActionCompletion completi
         completion(NO, @"充电上限必须为 0（关闭）或 50..100%");
         return;
     }
-    runPrivilegedIntAction(@"set-charge-limit", limitPercent, completion);
+    runPrivilegedAction(@"set-charge-limit", @(limitPercent), completion);
 }
 
 void BaldurSetBypassChargeAsync(BOOL enabled, BaldurActionCompletion completion) {
-    runPrivilegedIntAction(@"set-bypass", enabled ? 1 : 0, completion);
+    runPrivilegedAction(@"set-bypass", @(enabled ? 1 : 0), completion);
 }
 
 void BaldurSetPowerProfileAsync(int profile, BaldurActionCompletion completion) {
@@ -161,11 +170,9 @@ void BaldurSetPowerProfileAsync(int profile, BaldurActionCompletion completion) 
         completion(NO, @"无效的性能模式");
         return;
     }
-    runPrivilegedIntAction(@"set-profile", profile, completion);
+    runPrivilegedAction(@"set-profile", @(profile), completion);
 }
 
 void BaldurSwitchToAndroidAsync(BaldurActionCompletion completion) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        completion(NO, @"切换 Android 已禁用：原地覆盖活动 boot_a 缺少断电安全恢复路径");
-    });
+    runPrivilegedAction(@"switch-android", nil, completion);
 }

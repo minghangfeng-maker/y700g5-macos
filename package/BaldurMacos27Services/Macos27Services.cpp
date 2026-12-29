@@ -34,6 +34,7 @@ extern "C" void baldur_backlight_probe(void);
 extern "C" void baldur_apple_smc_probe(void);
 extern "C" void baldur_platform_power_probe(void);
 extern "C" void baldur_boot_switch_probe(void);
+extern "C" void baldur_sdam_probe(void);
 extern "C" void baldur_cpufreq_probe(void);
 extern "C" void baldur_buttons_probe(void);
 extern "C" void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
@@ -410,6 +411,7 @@ extern "C" void native_baldur_services_start(void)
     baldur_platform_power_probe();
     baldur_apple_smc_probe();
     baldur_boot_switch_probe();
+    baldur_sdam_probe();
     baldur_cpufreq_probe();
     baldur_backlight_probe();
     baldur_buttons_probe();

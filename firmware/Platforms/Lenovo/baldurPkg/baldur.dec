@@ -1,0 +1,17 @@
+## @file
+#  Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P) board package.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION = 0x00010019
+  PACKAGE_NAME      = baldurPkg
+  PACKAGE_GUID      = 7D9A4E21-5C6B-4F18-9A34-8E2C61B0D7F5
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include
+
+[Protocols]
+  ## Stage 0 handoff & SM8850P PMIC SDAM2 bridge protocol.
+  gBaldurBootBridgeProtocolGuid = { 0x9c4f7a21, 0x3d68, 0x4e92, { 0xa5, 0x17, 0x6b, 0x8e, 0x24, 0xd0, 0x3f, 0x59 } }

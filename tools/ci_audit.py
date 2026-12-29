@@ -180,7 +180,7 @@ M3_KCONFIG = (
 
 EXPECTED_USERDATA = {
     "target_partition": "unixnu",
-    "first_lba": 39216128,
+    "first_lba": 39478272,
     "last_lba": 123871226,
     "lba_bytes": 4096,
     "data_gib": 128,
@@ -258,12 +258,15 @@ RESIDUE_SCOPE = (
     "scripts/build-baldur-wifi.py",
     "scripts/build-baldur-turnip-metal.py",
     "scripts/pack-m3-stage2-boot.py",
+    "scripts/pack-esp-payload.py",
+    "scripts/win-edl-setup-lun0-unixnu.py",
     "tools/baldur_bootargs.py",
     "tools/ci_audit.py",
     "tools/ci_m3_release.py",
     ".github/workflows/macos-kernel.yml",
     ".github/workflows/macos-m3-release.yml",
     ".github/workflows/macos-turnipmetal.yml",
+    ".github/workflows/macos-data-seed.yml",
 )
 
 WORKFLOW_SUBMODULES = (
@@ -1049,6 +1052,143 @@ def check_m12a_memory_and_storage(root: Path, errors: list[str]) -> None:
     print("m12a: 16 GB memory map, DDR banks, splash-tail guard, and fskitd checks ran")
 
 
+def check_m12b_sdam_and_esp(root: Path, errors: list[str]) -> None:
+    """M12b invariants: PMIC SDAM2 one-shot switch, BaldurControl helper, LUN 0 ESP partitioner & packer."""
+    sdam_path = root / "package/BaldurMacos27Services/power/BaldurSdam.cpp"
+    if not sdam_path.is_file():
+        errors.append("Missing M12b deliverable: package/BaldurMacos27Services/power/BaldurSdam.cpp")
+    else:
+        stext = read_text(sdam_path)
+        stext_low = stext.lower()
+        for needle in (
+            "0x071",
+            "0x68",
+            "0x2e",
+            "0x200",
+            "0x20",
+            "baldur_next_boot",
+            "baldur_sdam_info",
+            "kauth_cred_issuser",
+            "baldur_sdam_probe",
+            "iscanoedtreservedsdamoffset",
+            "enxio",
+        ):
+            if needle not in stext_low:
+                errors.append(f"BaldurSdam.cpp missing required M12b token {needle!r}")
+        for sym, want_hex in (
+            ("kSdamNextOff", "0x68"),
+            ("kSdamCompOff", "0x69"),
+            ("kSdamStageLo", "0x70"),
+            ("kSdamStageHi", "0x71"),
+        ):
+            if not re.search(rf"\b{sym}\s*=\s*{want_hex}u?\b", stext, re.IGNORECASE):
+                errors.append(f"BaldurSdam.cpp {sym} must be {want_hex}u (never reserved Canoe DT offsets)")
+        if "reg != kSdamNextOff && reg != kSdamCompOff" not in stext:
+            errors.append("BaldurSdam.cpp spmiWrite8Allowlisted must strictly allowlist only kSdamNextOff/kSdamCompOff")
+
+    svc_build = root / "scripts/build-baldur-macos27-services.py"
+    if svc_build.is_file() and "BaldurSdam.cpp" not in read_text(svc_build):
+        errors.append("scripts/build-baldur-macos27-services.py does not compile BaldurSdam.cpp")
+    svc_entry = root / "package/BaldurMacos27Services/Macos27Services.cpp"
+    if svc_entry.is_file() and "baldur_sdam_probe" not in read_text(svc_entry):
+        errors.append("package/BaldurMacos27Services/Macos27Services.cpp does not call baldur_sdam_probe()")
+
+    helper_path = root / "userland/BaldurControl/baldur-control-helper"
+    if helper_path.is_file():
+        htext = read_text(helper_path)
+        if "kern.baldur_next_boot" not in htext:
+            errors.append("userland/BaldurControl/baldur-control-helper missing kern.baldur_next_boot switch")
+        if "/dev/baldur_boot" in htext:
+            errors.append("userland/BaldurControl/baldur-control-helper must NEVER touch /dev/baldur_boot*")
+
+    edl_path = root / "scripts/win-edl-setup-lun0-unixnu.py"
+    if not edl_path.is_file():
+        errors.append("Missing scripts/win-edl-setup-lun0-unixnu.py")
+    else:
+        etext = read_text(edl_path)
+        for needle in (
+            "--partition-128g-esp",
+            "--confirm-wipe-userdata",
+            "--flash-esp",
+            "--self-test",
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "validate_dual_gpt",
+            "validate_esp_fat32_image",
+        ):
+            if needle not in etext:
+                errors.append(f"scripts/win-edl-setup-lun0-unixnu.py missing M12b requirement {needle!r}")
+
+    esp_packer = root / "scripts/pack-esp-payload.py"
+    if not esp_packer.is_file():
+        errors.append("Missing M12b deliverable: scripts/pack-esp-payload.py")
+    else:
+        ptext = read_text(esp_packer)
+        for needle in (
+            "4096",
+            "BALDURESP",
+            "verify_fat32_4k_image",
+            "--esp-mib",
+            "--dry-run-manifest",
+            "--self-test",
+            "fv:B8D4E2A1-6C39-4F07-9E51-3A8D7F2C6B14",
+            'action = "tools"',
+            '"-S", "5"',
+            '"-T"',
+        ):
+            if needle not in ptext:
+                errors.append(f"scripts/pack-esp-payload.py missing M12b requirement {needle!r}")
+
+    board_path = root / "board.toml"
+    if board_path.is_file():
+        bdata = tomllib.loads(board_path.read_text(encoding="utf-8"))
+        st0 = (bdata.get("boot") or {}).get("stage0") or {}
+        for key, want in (
+            ("spmi_core", "0x0C400000"),
+            ("spmi_chnl_map", "0x0C403000"),
+            ("spmi_chnl_owner0", "0x0C42A000"),
+            ("spmi_obs", "0x0C4C0000"),
+            ("spmi_chnls", "0x0C900000"),
+            ("pon_ppid", "0x013"),
+            ("tlmm_vol_up_addr", "0x0F165000"),
+            ("sdam_ppid", "0x071"),
+            ("sdam_offset", "0x68"),
+            ("sdam_stage_offset", "0x70"),
+            ("mailbox_base", "0xC68FF000"),
+        ):
+            if str(st0.get(key, "")).lower() != want.lower():
+                errors.append(f"board.toml [boot.stage0].{key}={st0.get(key)!r} != {want!r}")
+
+    seed_wf = root / ".github/workflows/macos-data-seed.yml"
+    if not seed_wf.is_file():
+        errors.append("Missing .github/workflows/macos-data-seed.yml")
+    else:
+        wtext = read_text(seed_wf)
+        for needle in (
+            "macos-26",
+            "UNIXNU_ARTIFACT_RECIPIENT",
+            "age -r",
+            "295",
+            "B323F000-8850-4D27-9A01-26C5035F0001",
+        ):
+            if needle not in wtext:
+                errors.append(f".github/workflows/macos-data-seed.yml missing required text: {needle!r}")
+        if 'or "unixnu"' in wtext or "or 'unixnu'" in wtext:
+            errors.append(".github/workflows/macos-data-seed.yml must not fall back to hardcoded weak password 'unixnu'")
+        if '[[ ! "${{ inputs.data_gib }}"' in wtext or "(( ${{ inputs.data_gib }}" in wtext:
+            errors.append(".github/workflows/macos-data-seed.yml must validate DATA_GIB via env, not raw ${{ inputs.data_gib }} in bash")
+
+    # Optional non-blocking check for sibling Stage 0 firmware files once present.
+    stage0_handoff = root / "firmware/Stage0/handoff.h"
+    if stage0_handoff.is_file():
+        htext = read_text(stage0_handoff)
+        if not re.search(r"#define\s+BALDUR_SDAM_OFFSET\s+0x68u?\b", htext, re.IGNORECASE):
+            errors.append("firmware/Stage0/handoff.h BALDUR_SDAM_OFFSET must be 0x68")
+        if re.search(r"#define\s+BALDUR_SDAM_(?:OFFSET|STAGE_OFFSET)\s+0x0*50u?\b", htext, re.IGNORECASE):
+            errors.append("firmware/Stage0/handoff.h must NEVER set SDAM offset to forbidden 0x50")
+
+    print("m12b: PMIC SDAM2 switch, BaldurControl, LUN 0 ESP partitioner/packer & data-seed checks ran")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
@@ -1073,6 +1213,7 @@ def main() -> None:
     check_m3_packages(root, ns.skip_m3_pkgs, errors)
     check_workflow_policy(root, errors)
     check_m12a_memory_and_storage(root, errors)
+    check_m12b_sdam_and_esp(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

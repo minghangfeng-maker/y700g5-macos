@@ -17,8 +17,11 @@ APRIORI DXE {
   INF FatPkg/EnhancedFatDxe/Fat.inf
 !if $(BALDUR_PHASE) == 1
   INF baldurPkg/Drivers/BaldurRamDiskDxe/BaldurRamDiskDxe.inf
-!else
+!elseif $(BALDUR_PHASE) == 2
   INF baldurPkg/Drivers/BaldurPayloadDxe/BaldurPayloadDxe.inf
+!else
+  INF baldurPkg/Drivers/BaldurUfsEspDxe/BaldurUfsEspDxe.inf
+  INF baldurPkg/Drivers/BaldurBootBridgeDxe/BaldurBootBridgeDxe.inf
 !endif
   INF baldurPkg/Drivers/BaldurButtonsDxe/BaldurButtonsDxe.inf
   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf

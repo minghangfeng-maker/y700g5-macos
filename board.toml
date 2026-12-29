@@ -61,6 +61,21 @@ fd_base = "0xc6900000"
 fd_size = "0x00300000"
 boot_partition_max_bytes = 100663296
 
+[boot.stage0]
+spmi_core = "0x0C400000"
+spmi_chnl_map = "0x0C403000"
+spmi_chnl_owner0 = "0x0C42A000"
+spmi_obs = "0x0C4C0000"
+spmi_chnls = "0x0C900000"
+pon_ppid = "0x013"
+tlmm_vol_up_addr = "0x0F165000"
+sdam_ppid = "0x071"
+sdam_offset = "0x68"
+sdam_stage_offset = "0x70"
+mailbox_base = "0xC68FF000"
+charger_args = ["androidboot.mode=charger"]
+recovery_args = ["androidboot.mode=recovery"]
+
 [board.hardware]
 display = "1904x3040 CSOT dual-DSI LCD"
 timebase_hz = 19200000
@@ -89,13 +104,15 @@ framebuffer_stride = 7616
 framebuffer_format = "a8r8g8b8"
 vol_up_gpio = 101
 
-# TB323FU LUN 0 GPT partition geometry (4 KiB logical blocks).  The default
-# target is the dedicated 64 GiB "unixnu" partition; override at build time
-# via BALDUR_ROOT_PARTITION / BALDUR_ROOT_PARTITION_LBA and at boot via
-# baldur-root-partition=<name>.  Stage 1 boot writes nothing to disk.
+# TB323FU LUN 0 GPT partition geometry (4 KiB logical blocks).
+# M12b layout: 128 GiB `userdata` [5661480..39215911] + 1 GiB `baldur_esp`
+# [39216128..39478271] + 321.93 GiB `unixnu` [39478272..123871226].
+# (Legacy M4 layout without `baldur_esp` had `unixnu` starting at first_lba = 39216128.)
+# Override at build time via BALDUR_ROOT_PARTITION / BALDUR_ROOT_PARTITION_LBA
+# and at boot via baldur-root-partition=<name>.  Stage 1 boot writes nothing to disk.
 [userdata]
 target_partition = "unixnu"
-first_lba = 39216128
+first_lba = 39478272
 last_lba = 123871226
 lba_bytes = 4096
 data_gib = 128

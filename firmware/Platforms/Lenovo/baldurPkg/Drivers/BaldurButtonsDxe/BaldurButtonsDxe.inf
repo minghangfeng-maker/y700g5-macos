@@ -19,6 +19,7 @@
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
   QcomPkg/QcomPkg.dec
+  baldurPkg/baldur.dec
 
 [LibraryClasses]
   BaseLib
@@ -28,6 +29,7 @@
   UefiDriverEntryPoint
 
 [Protocols]
+  gBaldurBootBridgeProtocolGuid       ## SOMETIMES_CONSUMES
   gEfiSimpleTextInProtocolGuid        ## PRODUCES
   gEfiSimpleTextInputExProtocolGuid   ## PRODUCES
   gEfiDevicePathProtocolGuid          ## PRODUCES
