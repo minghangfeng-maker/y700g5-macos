@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/errno.h>
 #include <sys/param.h>
+#include <vm/memory_types.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 
@@ -39,7 +40,6 @@ vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 void ml_io_unmap(vm_offset_t, vm_size_t);
 void clean_dcache64(addr64_t addr, unsigned length, int is_phys);
 kern_return_t thread_terminate(thread_t);
-extern uint64_t max_mem;
 void baldur_gpu_activity_notify(uint32_t busy_pct) __attribute__((weak_import));
 }
 
