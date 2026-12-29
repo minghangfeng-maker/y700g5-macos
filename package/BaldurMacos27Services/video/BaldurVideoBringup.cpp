@@ -241,7 +241,7 @@ struct ZeroCopyPin {
 };
 
 struct SessionLease {
-	session::Layout layout;
+	baldurvideo::session::Layout layout;
 	ArenaBacking arena;
 	zerocopy::Slots extSlots;
 	vload::Demand demand;
@@ -272,7 +272,7 @@ struct CoreBridge {
 /* Per-session native decode owner (heap-allocated via IOMallocZeroData + placement-new). */
 struct NativeOwner {
 	SessionLease lease;
-	session::Session<CoreBridge> tx;
+	baldurvideo::session::Session<CoreBridge> tx;
 	IOMemoryDescriptor *loans[stream::Raws];
 	bool loanActive[stream::Raws];
 	codec::Config config;
@@ -1998,8 +1998,8 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
 	owner->cleanReject = (!s->coreUp || rc == kErrBusy || rc == kErrNoMemory) && !s->quarantineReason;
 	owner->prepared = (rc == kOk);
 	if (rc == kOk) {
-		owner->tx.psc = session::Psc{};
-		owner->tx.r = session::Result{};
+		owner->tx.psc = baldurvideo::session::Psc{};
+		owner->tx.r = baldurvideo::session::Result{};
 		owner->tx.expectedPoc = format->s.pocType;
 		owner->tx.expectedProfile = format->hfiProfile();
 		owner->tx.expectedLevel = format->hfiLevel();
@@ -2106,7 +2106,7 @@ extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
 		return 1;
 	}
 
-	session::Session<CoreBridge>::OutputFrame f;
+	baldurvideo::session::Session<CoreBridge>::OutputFrame f;
 	if (!owner->tx.popOutput(f)) {
 		IOLockUnlock(s->coreLock);
 		if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
@@ -2130,7 +2130,7 @@ extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
 		return 0;
 	}
 
-	auto *b = owner->lease.layout.find(session::Raw, f.index);
+	auto *b = owner->lease.layout.find(baldurvideo::session::Raw, f.index);
 	if (!b || b->queued || b->pendingRelease || b->readonly || owner->loanActive[f.index]) {
 		IOLockUnlock(s->coreLock);
 		return kErrHfi;
