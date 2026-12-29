@@ -72,6 +72,131 @@ def ensure_clean_upstream_mesa_pins(ux: Path) -> None:
         print("Cleared stale or mismatched Mesa worktree/build before NativeMetal build")
 
 
+def apply_no_exceptions_release_compat(src_dir: Path) -> None:
+    """Make pinned NativeMetal A840 compatible with UniXNU release hardening (-fno-exceptions, no @synchronized)."""
+    emitter = src_dir / "cpp/pm4-a740/src/emitter.cpp"
+    etext = emitter.read_text(encoding="utf-8")
+    if "#if defined(__cpp_exceptions)" not in etext:
+        pairs = (
+            (
+                "    try {\n        nm::pm4::IbLimits limits{};\n",
+                "#if defined(__cpp_exceptions)\n    try {\n#endif\n        nm::pm4::IbLimits limits{};\n",
+            ),
+            (
+                "    } catch (const std::bad_alloc &) {\n"
+                "        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n"
+                "        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n"
+                "    } catch (...) {\n"
+                "        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n"
+                "        return NM_EMIT_ERR_INVALID_ARGUMENT;\n"
+                "    }\n",
+                "#if defined(__cpp_exceptions)\n"
+                "    } catch (const std::bad_alloc &) {\n"
+                "        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n"
+                "        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n"
+                "    } catch (...) {\n"
+                "        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n"
+                "        return NM_EMIT_ERR_INVALID_ARGUMENT;\n"
+                "    }\n"
+                "#endif\n",
+            ),
+            (
+                "    try {\n        nm::pm4::IbLimits lim{};\n",
+                "#if defined(__cpp_exceptions)\n    try {\n#endif\n        nm::pm4::IbLimits lim{};\n",
+            ),
+            (
+                "    } catch (const std::bad_alloc &) {\n"
+                "        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n"
+                "    } catch (...) {\n"
+                "        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);\n"
+                "    }\n",
+                "#if defined(__cpp_exceptions)\n"
+                "    } catch (const std::bad_alloc &) {\n"
+                "        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n"
+                "    } catch (...) {\n"
+                "        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);\n"
+                "    }\n"
+                "#endif\n",
+            ),
+        )
+        for old, new in pairs:
+            if old not in etext:
+                raise SystemExit(f"emitter.cpp missing expected try/catch anchor: {old.splitlines()[0]}")
+            etext = etext.replace(old, new, 1)
+        emitter.write_text(etext, encoding="utf-8")
+
+    mm = src_dir / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    mtext = mm.read_text(encoding="utf-8")
+    if "@synchronized(self)" in mtext:
+        mm_pairs = (
+            (
+                "    BOOL _presented;\n"
+                "    NSMutableArray<MTLDrawablePresentedHandler> *_handlers;\n"
+                "}\n",
+                "    BOOL _presented;\n"
+                "    os_unfair_lock _lock;\n"
+                "    NSMutableArray<MTLDrawablePresentedHandler> *_handlers;\n"
+                "}\n",
+            ),
+            (
+                "        _presentedTime = 0.0;\n"
+                "        _presented = NO;\n"
+                "    }\n",
+                "        _presentedTime = 0.0;\n"
+                "        _presented = NO;\n"
+                "        _lock = OS_UNFAIR_LOCK_INIT;\n"
+                "    }\n",
+            ),
+            (
+                "    @synchronized(self) {\n"
+                "        if (_presented) {\n"
+                "            already = YES;\n"
+                "        } else {\n"
+                "            if (!_handlers) _handlers = [[NSMutableArray alloc] init];\n"
+                "            [_handlers addObject:[block copy]];\n"
+                "        }\n"
+                "    }\n",
+                "    os_unfair_lock_lock(&_lock);\n"
+                "    if (_presented) {\n"
+                "        already = YES;\n"
+                "    } else {\n"
+                "        if (!_handlers) _handlers = [[NSMutableArray alloc] init];\n"
+                "        [_handlers addObject:[block copy]];\n"
+                "    }\n"
+                "    os_unfair_lock_unlock(&_lock);\n",
+            ),
+            (
+                "    @synchronized(self) {\n"
+                "        if (_presented) return;\n"
+                "        _presented = YES;\n"
+                "        _presentedTime = nm_v2_uptime_sec();\n"
+                "        if (_handlers.count > 0) {\n"
+                "            toRun = [_handlers copy];\n"
+                "            [_handlers removeAllObjects];\n"
+                "        }\n"
+                "    }\n",
+                "    os_unfair_lock_lock(&_lock);\n"
+                "    if (_presented) {\n"
+                "        os_unfair_lock_unlock(&_lock);\n"
+                "        return;\n"
+                "    }\n"
+                "    _presented = YES;\n"
+                "    _presentedTime = nm_v2_uptime_sec();\n"
+                "    if (_handlers.count > 0) {\n"
+                "        toRun = [_handlers copy];\n"
+                "        [_handlers removeAllObjects];\n"
+                "    }\n"
+                "    os_unfair_lock_unlock(&_lock);\n",
+            ),
+        )
+        for old, new in mm_pairs:
+            if old not in mtext:
+                raise SystemExit(f"NativeAdrenoMetalV2.mm missing expected @synchronized anchor: {old.splitlines()[0]}")
+            mtext = mtext.replace(old, new, 1)
+        mm.write_text(mtext, encoding="utf-8")
+    print("Verified NativeMetal A840 -fno-exceptions / zero-@synchronized release compatibility")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE,
@@ -102,6 +227,7 @@ def main() -> None:
         raise SystemExit(f"NativeMetal checkout at {src_dir} is {got}, expected pinned {expected_commit}")
 
     ensure_clean_upstream_mesa_pins(WORK_UX)
+    apply_no_exceptions_release_compat(src_dir)
 
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
