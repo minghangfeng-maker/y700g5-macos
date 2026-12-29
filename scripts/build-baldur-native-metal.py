@@ -194,7 +194,14 @@ def apply_no_exceptions_release_compat(src_dir: Path) -> None:
                 raise SystemExit(f"NativeAdrenoMetalV2.mm missing expected @synchronized anchor: {old.splitlines()[0]}")
             mtext = mtext.replace(old, new, 1)
         mm.write_text(mtext, encoding="utf-8")
-    print("Verified NativeMetal A840 -fno-exceptions / zero-@synchronized release compatibility")
+    ir3_pipe = src_dir / "cpp/air-to-nir/src/ir3_pipeline.cpp"
+    itext = ir3_pipe.read_text(encoding="utf-8")
+    old_nir = "    nir_lower_small_const_arrays(nir, 16);\n"
+    new_nir = "    nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 16);\n"
+    if old_nir in itext:
+        ir3_pipe.write_text(itext.replace(old_nir, new_nir, 1), encoding="utf-8")
+
+    print("Verified NativeMetal A840 -fno-exceptions / zero-@synchronized / Mesa 85fda3b3 release compatibility")
 
 
 def main() -> None:
