@@ -23,8 +23,10 @@ uint32_t baldur_dpu_mode(void);
 void baldur_dpu_probe(uint64_t fb);
 int baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t h);
 uint32_t baldur_dpu_map(const uint64_t *pages, uint32_t npages);
-void baldur_dpu_unmap(uint32_t iova, uint32_t npages);
+bool baldur_dpu_unmap(uint32_t iova, uint32_t npages);
 bool baldur_dpu_show(uint32_t iova, uint32_t stride);
+bool baldur_dpu_show_ubwc(uint32_t pixel_iova, uint32_t pixel_stride,
+                          uint32_t meta_iova, uint32_t meta_stride);
 bool baldur_dpu_panel(void);
 bool baldur_dpu_wait(uint32_t iova, uint32_t limit_ms);
 bool baldur_dpu_ready(void);
@@ -32,8 +34,27 @@ bool baldur_dpu_on_panel(void);
 bool baldur_dpu_confirm_panel(void);
 bool baldur_dpu_is_active_iova(uint32_t addr);
 void baldur_dpu_counts(uint64_t out[8]);
+void baldur_dpu_ext_counts(uint64_t *ubwc_flips, uint64_t *cursor_sets, uint64_t *cursor_hides,
+                           bool *cursor_capable);
 void baldur_dpu_vblank_stats(uint64_t *irqs, uint32_t *armed, uint32_t *stray, uint32_t *storm);
 void sheng_dpu_vblank_arm(bool enable);
+
+/* DPU v13.0 hardware cursor plane (DMA4 left + DMA5 right across dual-LM split). */
+bool baldur_dpu_cursor_capable(void);
+uint32_t baldur_dpu_cursor_map(const uint64_t *pages, uint32_t npages, uint64_t valid_bytes);
+bool baldur_dpu_cursor_unmap(uint32_t npages);
+bool baldur_dpu_cursor_set(uint32_t iova, uint32_t stride, uint32_t surf_w, uint32_t surf_h,
+                           int32_t panel_x, int32_t panel_y, uint32_t w, uint32_t h);
+bool baldur_dpu_cursor_hide(void);
+
+struct baldur_dpu_frame_meta {
+	uint32_t fourcc;
+	uint32_t planes;
+	uint64_t base_offset;
+	uint64_t alloc_bytes;
+	uint64_t frame_seq;
+	bool valid;
+};
 
 void baldur_dpu_start(void);
 void baldur_dpu_note_prepare(void);
@@ -44,7 +65,13 @@ bool baldur_dpu_scanout_on(void);
 }
 class IOMemoryDescriptor;
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
-                                 uint32_t width, uint32_t height, uint32_t format);
+                                 uint32_t width, uint32_t height, uint32_t format,
+                                 const struct baldur_dpu_frame_meta *meta);
+extern "C" bool baldur_dpu_cursor_offer(IOMemoryDescriptor *memory, uint32_t stride,
+                                        uint32_t surf_w, uint32_t surf_h,
+                                        int32_t panel_x, int32_t panel_y,
+                                        uint32_t w, uint32_t h);
+extern "C" void baldur_dpu_cursor_clear(void);
 #endif
 
 #endif /* BALDUR_DPU_H */

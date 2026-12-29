@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Root privilege boundary helper for BaldurControl.app (Lenovo Legion Tab Y700 Gen 5 / TB323FU).
+# Strictly allowlisted subcommands only; never executes arbitrary strings.
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/bin
+export PATH
+
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+    echo "baldur-control-helper: must run as root" >&2
+    exit 1
+fi
+
+if [ "$#" -lt 1 ]; then
+    echo "Usage: baldur-control-helper {set-charge-limit <0|50..100>|set-bypass <0|1>|set-profile <0|1|2>}" >&2
+    exit 2
+fi
+
+cmd="$1"
+
+case "$cmd" in
+    set-charge-limit)
+        if [ "$#" -ne 2 ]; then
+            echo "set-charge-limit requires exactly 1 argument" >&2
+            exit 2
+        fi
+        case "$2" in
+            0|[5-9][0-9]|100) ;;
+            *)
+                echo "charge limit must be 0 or 50..100" >&2
+                exit 2
+                ;;
+        esac
+        exec /usr/sbin/sysctl -w "kern.baldur_charge_limit=$2"
+        ;;
+
+    set-bypass)
+        if [ "$#" -ne 2 ]; then
+            echo "set-bypass requires exactly 1 argument" >&2
+            exit 2
+        fi
+        case "$2" in
+            0|1) ;;
+            *)
+                echo "bypass must be 0 or 1" >&2
+                exit 2
+                ;;
+        esac
+        exec /usr/sbin/sysctl -w "kern.baldur_bypass_charge=$2"
+        ;;
+
+    set-profile)
+        if [ "$#" -ne 2 ]; then
+            echo "set-profile requires exactly 1 argument" >&2
+            exit 2
+        fi
+        case "$2" in
+            0|1|2) ;;
+            *)
+                echo "profile must be 0, 1, or 2" >&2
+                exit 2
+                ;;
+        esac
+        exec /usr/sbin/sysctl -w "kern.baldur_power_profile=$2"
+        ;;
+
+    switch-android)
+        echo "baldur-control-helper: switch-android is disabled; in-place overwrite of active boot_a is unsafe without a power-loss-safe recovery path" >&2
+        exit 1
+        ;;
+
+    *)
+        echo "Usage: baldur-control-helper {set-charge-limit <0|50..100>|set-bypass <0|1>|set-profile <0|1|2>}" >&2
+        exit 2
+        ;;
+esac

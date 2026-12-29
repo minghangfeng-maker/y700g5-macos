@@ -121,7 +121,9 @@ enum : uint32_t {
     kBusyAskMs = 1000, kBusyMs = 15000,                            // while the ports are being read: a few seconds
     kHushMs = 1000, kDeafMs = 5000,                                // the DSP does not let go of the link: into the log; only a restart may help
 };
-// TB323FU splash memory, 0xfc800000 to 0xff300000 (43 MiB): built-in 1904x3040x4 takes 0x1614800 -> reserve 0x1620000, leaving 0x14e0000 (~20.9 MiB) for external scanout.
+// TB323FU splash memory, 0xfc800000 to 0xff300000 (43 MiB): built-in 1904x3040x4 takes 0x1614800 -> reserve 0x1620000,
+// leaving 0x14e0000 (~20.9 MiB) for default external scanout (sufficient for 1080p60 / fits-checked 24bpp modes on 2 lanes;
+// 4K60 requires a larger reserved scanout buffer via wuji-dp-low=1 + wuji-dp-big + 4-lane or 2-lane DSC).
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0x1620000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
 // wuji-dp-low=1: what the kernel keeps back for the pictures instead, a block for each, and nobody has a mapping of it but us.
 enum : uint32_t {kLowBytes = 5120 * 2880 * 4};
@@ -142,7 +144,7 @@ struct Told {                                    // for the reader
     const char *state, *error;
     uint32_t detail[3], passed;
     uint32_t aux;                                // the pin's control word, its low ten bits
-    uint8_t pins, lanes, reversed;
+    uint8_t pins, lanes, negotiatedLanes, reversed;
     char maker[4], name[16];
     uint16_t product;
     uint32_t modes, pll, wrong;                  // pll: rates locked, two lanes in bits 0-3, four in 4-7
@@ -170,6 +172,7 @@ struct Dpout {
     bool resting;                                // automatic, and nothing is plugged in that is to be lit
     Flag working, cancel, quiet, busy, sealed;
     uint32_t ask;
+    uint64_t requestSeq, completedSeq;           // monotonic command generations for targeted cancel wait
     uint32_t want;                               // the mode macOS' display has, of those it has been told of
     uint64_t wanted, changed[kChanges];          // when it got it, and the ones before
     uint32_t changes;
@@ -193,7 +196,8 @@ struct Dpout {
     bool reserved, always;                       // what this run is: a reservation has a time to end
     bool late;                                   // a log line has not come to the disk in time
     const char *doing;                           // for the log
-    struct wuji_dp_link link;                    // the connection begun with, or the last one that came back
+    struct wuji_dp_link link;                    // active connection (may clamp lanes to 2 unless allow4Lane)
+    uint8_t negotiatedLanes;                     // raw Type-C negotiated lane count prior to clamp
     uint64_t lost;                               // when it was first seen to be another; 0: it is not
     bool linked, turned;                         // turned: the AUX switch's pin is ours
     struct wuji_dp_link squeezed;                // with hpd: of this plug the monitor has been told to wait for a compressed stream, and not yet that it is over: plain()
@@ -426,10 +430,15 @@ int memory() {
     for (unsigned i = 0; i <= gOut->low; ++i) for (uint64_t a = gOut->block[i].at, end = a + gOut->block[i].bytes; a < end; a += PAGE_SIZE) managed += pmap_valid_page(static_cast<ppnum_t>(a >> PAGE_SHIFT)) != 0;
     const bool tables = wuji_dpu_ready();
     uint32_t outside = 0;                        // VIG_0 and 1, both rectangles, what they are told to fetch and what they do
-    for (unsigned i = 0; i < 8; ++i) {
-        const uint32_t fetched = rd(Mdss, Out::Vig0 + (i & 1) * 0x9000 + 0x1000 + (i >> 1 & 1) * 0x2000 + (i >> 2 ? 0x64 : 0x4c));
-        const bool inDpuSlot = tables && baldur_dpu_is_active_iova(fetched);
-        outside += fetched && !inDpuSlot && (fetched < kSplash || fetched >= kTail);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        outside = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const uint32_t fetched = rd(Mdss, Out::Vig0 + (i & 1) * 0x9000 + 0x1000 + (i >> 1 & 1) * 0x2000 + (i >> 2 ? 0x64 : 0x4c));
+            const bool inDpuIova = tables && baldur_dpu_is_active_iova(fetched);
+            outside += fetched && !inDpuIova && (fetched < kSplash || fetched >= kTail);
+        }
+        if (!outside || !tables) break;
+        IOSleep(20);                             // allow one frame boundary if a desktop flip was mid-transition
     }
     WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes%s the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", gOut->block[0].at, gOut->block[0].bytes,
              gOut->low ? ", and as many at 0xe3840000, apart from" : ", behind", static_cast<unsigned long long>(at), static_cast<unsigned long long>(bytes), managed, outside, tables ? "with our tables" : "as the boot loader left it");
@@ -1247,8 +1256,8 @@ int session(uint32_t level, bool first) {
     bzero(gOut->changed, sizeof gOut->changed);
     gOut->restless = gOut->asked = false;
     IOLockUnlock(gOut->lock);
-    WUJI_LOG("wuji dp: out: plug: pins %c, %u lanes, %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
-    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; t.tried = 0; });
+    WUJI_LOG("wuji dp: out: plug: pins %c, %u active lanes (negotiated %u), %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->negotiatedLanes ? gOut->negotiatedLanes : gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
+    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.negotiatedLanes = gOut->negotiatedLanes ? gOut->negotiatedLanes : gOut->link.lanes; t.reversed = gOut->link.orientation; t.tried = 0; });
     if (gOut->link.pins < 3) {                   // A and B: other lanes, which nothing here knows
         WUJI_LOG("wuji dp: out: pins A and B are not supported\n");
         return ENOTSUP;
@@ -1428,7 +1437,7 @@ int still(uint32_t what) {
     if (const int error = windows()) return error;
     int result = 0;
     gOut->lost = 0;
-    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; });
+    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.negotiatedLanes = gOut->negotiatedLanes ? gOut->negotiatedLanes : gOut->link.lanes; t.reversed = gOut->link.orientation; });
     bool stood = false;                          // the two halves, and all as it was after them
     for (unsigned turn = 0; turn < 2; ) {
         if (gOut->cancel || gOut->sealed || timeUp() || !here()) break;
@@ -1527,22 +1536,25 @@ int reserve(uint32_t what) {
         if (!plugIn(&seen, &since) || (done.hpd && sameLink(seen, done))) continue;
         touched = true;
         if (stills(what)) told(unpassed);        // each plug stands for itself, whatever comes of it
-        gOut->link = done = seen;
+        struct wuji_dp_link active = seen;
+        gOut->negotiatedLanes = seen.lanes;
+        if (active.lanes > 2 && !gOut->allow4Lane) {
+            WUJI_LOG("wuji dp: out: clamping %u-lane plug to safe 2-lane DP (set wuji-dp-4lane=1 for 4-lane)\n", active.lanes);
+            active.lanes = 2;
+        }
+        gOut->link = active;
+        done = seen;
         gOut->linked = true;
         gOut->marks = 0;
-        if (seen.pins >= 3 && seen.lanes == 4 && !(passed() & L2b)) {
-            if (!gOut->allow4Lane) {
-                WUJI_LOG("wuji dp: out: 4-lane DP refused by default (set wuji-dp-4lane=1 to opt in)\n");
-                error = ENOTSUP;
-                continue;
-            }
+        if (active.pins >= 3 && active.lanes == 4 && !(passed() & L2b)) {
             state("level 2b: four lanes");
-            error = landed() ? lanes(true, seen.orientation) : EIO;
+            error = landed() ? lanes(true, active.orientation) : EIO;
             if (error == EAGAIN) done.hpd = false;   // the same plug again after the dark
             if (error) continue;
         }
         error = stills(what) ? still(what) : session(what, true);
         done = gOut->link;
+        done.lanes = gOut->negotiatedLanes;
         gOut->linked = false;
         since = 0;
         WUJI_LOG("wuji dp: out: the monitor's turn is over: result %d\n", error);
@@ -1557,7 +1569,7 @@ int reserve(uint32_t what) {
         IOLockWakeup(gOut->lock, &gOut->result, false);
         IOLockUnlock(gOut->lock);
         const uint64_t parkUntil = nowMs() + 15000ULL;
-        for (back = 0; !gOut->cancel && nowMs() < parkUntil; IOSleep(kWatchMs)) {
+        for (back = 0; !gOut->cancel && !gOut->quiet && nowMs() < parkUntil; IOSleep(kWatchMs)) {
             if (!returned(before)) back = 0;
             else if (!back) back = nowMs();
             else if (nowMs() - back >= 3000) break;
@@ -1637,12 +1649,20 @@ int always() {
             ask = nowMs() + (off == EBUSY ? kBusyAskMs : wait);
         }
         if (!plugIn(&seen, &since) || (done.hpd && sameLink(seen, done)) || gOut->quiet || !wuji_display_on() || !rouse()) continue;
-        if (seen.pins >= 3) error = checks(seen);   // whether the monitor stays meanwhile does not matter to them
+        struct wuji_dp_link active = seen;
+        gOut->negotiatedLanes = seen.lanes;
+        if (active.lanes > 2 && !gOut->allow4Lane) {
+            WUJI_LOG("wuji dp: out: automatic: clamping %u-lane plug to safe 2-lane DP (set wuji-dp-4lane=1 for 4-lane)\n", active.lanes);
+            active.lanes = 2;
+        }
+        if (active.pins >= 3) error = checks(active);   // whether the monitor stays meanwhile does not matter to them
         if (!error) {
-            gOut->link = done = seen;
+            gOut->link = active;
+            done = seen;
             gOut->linked = true;
             const int result = session(5, false);
             done = gOut->link;
+            done.lanes = gOut->negotiatedLanes;
             WUJI_LOG("wuji dp: out: the monitor's turn is over: result %d\n", result);
             gOut->linked = false;
             since = 0;
@@ -1775,11 +1795,13 @@ void outThread(void *, wait_result_t) {
         IOLockLock(gOut->lock);
         while (!gOut->ask) (void)IOLockSleep(gOut->lock, &gOut->ask, THREAD_UNINT);
         const uint32_t what = gOut->ask;
+        const uint64_t seq = gOut->requestSeq;
         gOut->ask = 0;
         IOLockUnlock(gOut->lock);
         const int error = run(what);
         IOLockLock(gOut->lock);
         if (!gOut->answered) { gOut->result = error; gOut->answered = true; }
+        gOut->completedSeq = seq;
         gOut->working = false;
         gOut->cancel = false;
         gOut->parked = false;
@@ -1800,10 +1822,13 @@ int command(uint32_t what) {
     IOLockLock(gOut->lock);
     int error = 0;
     if (!what) {
-        if (gOut->working) gOut->cancel = true;
-        IOLockWakeup(gOut->lock, &gOut->ask, false);
-        while (!error && gOut->working && !gOut->parked)
-            if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
+        if (gOut->working) {
+            const uint64_t targetSeq = gOut->requestSeq;
+            gOut->cancel = true;
+            IOLockWakeup(gOut->lock, &gOut->ask, false);
+            while (!error && gOut->completedSeq < targetSeq)
+                if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
+        }
     } else if (gOut->sealed || gCopy.held) {
         error = EIO;
     } else if (gOut->working || machineSleeps()) {
@@ -1813,6 +1838,7 @@ int command(uint32_t what) {
     } else if (sets) {
         gOut->big = what - kBig;
     } else {
+        const uint64_t mySeq = ++gOut->requestSeq;
         gOut->working = true;
         gOut->answered = false;
         gOut->cancel = false;
@@ -1824,12 +1850,23 @@ int command(uint32_t what) {
             const bool good = kernel_thread_start(outThread, nullptr, &t) == KERN_SUCCESS;
             if (good) thread_deallocate(t);
             IOLockLock(gOut->lock);
-            if (!good) { gOut->threaded = false; gOut->working = false; gOut->ask = 0; error = ENOMEM; }
+            if (!good) {
+                gOut->threaded = false;
+                gOut->working = false;
+                gOut->ask = 0;
+                gOut->completedSeq = mySeq;
+                gOut->result = ENOMEM;
+                gOut->answered = true;
+                error = ENOMEM;
+                IOLockWakeup(gOut->lock, &gOut->result, false);
+            }
         }
-        IOLockWakeup(gOut->lock, &gOut->ask, false);
-        while (!error && !gOut->answered)
-            if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
-        if (!error) error = gOut->result;
+        if (!error) {
+            IOLockWakeup(gOut->lock, &gOut->ask, false);
+            while (!error && !gOut->answered)
+                if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
+            if (!error) error = gOut->result;
+        }
     }
     IOLockUnlock(gOut->lock);
     return error;
@@ -1852,7 +1889,7 @@ size_t text(char *to, size_t room) {
     if (big) add("big=%u", big);
     if (big & 4) add(" tried=%u", t.tried);
     if (big) add("%s", "\n");
-    if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
+    if (t.plugs) add("plug=%u pins=%c lanes=%u(neg=%u) %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.negotiatedLanes ? t.negotiatedLanes : t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u underruns_start=%u underruns_still=%u", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED), __atomic_load_n(&gOut->early[Start], __ATOMIC_RELAXED),
                    __atomic_load_n(&gOut->early[Still], __ATOMIC_RELAXED));

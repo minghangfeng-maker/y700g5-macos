@@ -21,6 +21,7 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include "BaldurDpu.h"
+#include "GopDisplayLayout.h"
 
 SYSCTL_DECL(_kern);
 
@@ -40,8 +41,11 @@ __attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uin
 
 namespace {
 constexpr uint32_t kBgrx8888 = 1;            // NativeGOPWire.h NGP_BGRX8888
-constexpr unsigned kSlots = 6;               // <= BaldurDpu.c SC_SLOTS (8)
+constexpr uint32_t kFourccLinearBgra = 0x42475241u; // 'BGRA' (linear 32-bpp BGRA8)
+constexpr uint32_t kFourccUbwcBga = 0x26424741u;    // '&BGA' (compressed IOSurface — rejected until verified)
+constexpr unsigned kSlots = 6;               // <= BaldurDpu.c SC_DESKTOP_SLOTS (7)
 constexpr unsigned kMaxPages = 8192;         // one 32 MiB slot of 4 KiB pages
+constexpr unsigned kCursorMaxPages = 256;    // 512x512x4 = 1 MiB cursor buffer
 constexpr uint64_t kFenceNs = 50000000ull;   // 50 ms GPU fence wait before flip
 constexpr uint32_t kLatchMs = 50;
 constexpr uint64_t kPrepareNs = 4000000ull;  // restore panel if CPU prepare is not followed by offer
@@ -52,6 +56,7 @@ struct Frame {
     IOMemoryDescriptor *memory;
     uint64_t stride;
     uint32_t width, height, format, fence;
+    struct baldur_dpu_frame_meta meta;
 };
 
 struct Slot {
@@ -65,12 +70,16 @@ struct Slot {
 // [7] surfaces mapped, [8] surfaces evicted, [9] panel restores after CPU prepare.
 struct State {
     IOLock *lock;
+    IOLock *cursorLock;
     bool on, pending, presenting;
+    bool ubwcEnabled, cursorEnabled;
     uint32_t powered;
     Frame frame;
     uint64_t prepareSeq, offeredSeq, restoredSeq, prepareAt;
     uint64_t *pages;
+    uint64_t *cursorPages;
     Slot slots[kSlots];
+    Slot cursorSlot;
     int shown, previous;
     uint32_t mode, panelW, panelH;
     uint64_t clock;
@@ -99,21 +108,36 @@ static void dpuActivate(uint32_t mode, bool explicitSysctl) {
         return;
     }
     if (mode >= 2u && !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+        uint32_t ubwcArg = 0u, curArg = 0u;
+        PE_parse_boot_argn("baldur-dpu-ubwc", &ubwcArg, sizeof(ubwcArg));
+        PE_parse_boot_argn("baldur-dpu-cursor", &curArg, sizeof(curArg));
+        /* Strictly fail-closed until hardware-verified (P1-7 / P1-8). */
+        if (ubwcArg != 0u) {
+            printf("BALDUR DPU: baldur-dpu-ubwc=%u refused (ENOTSUP: unverified DPU v13 UBWC switch)\n", ubwcArg);
+        }
+        if (curArg != 0u) {
+            printf("BALDUR DPU: baldur-dpu-cursor=%u refused (ENOTSUP: requires atomic multi-layer commit queue)\n", curArg);
+        }
+        g.ubwcEnabled = false;
+        g.cursorEnabled = false;
         g.shown = g.previous = -1;
         g.mode = mode;
         __atomic_store_n(&g.powered, 1u, __ATOMIC_RELEASE);
         g.panelW = (uint32_t)video.v_width;
         g.panelH = (uint32_t)video.v_height;
         if (!g.lock) g.lock = IOLockAlloc();
+        if (!g.cursorLock) g.cursorLock = IOLockAlloc();
         if (!g.pages) g.pages = static_cast<uint64_t *>(IOMallocZeroData(kMaxPages * sizeof(uint64_t)));
+        if (!g.cursorPages) g.cursorPages = static_cast<uint64_t *>(IOMallocZeroData(kCursorMaxPages * sizeof(uint64_t)));
         thread_t thread = nullptr;
-        if (g.lock && g.pages &&
+        if (g.lock && g.cursorLock && g.pages && g.cursorPages &&
             baldur_dpu_scanout_init(fb, bytes, g.panelW, g.panelH) == 0 &&
             kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
             __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
-            printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u)\n",
-                   g.panelW, g.panelH, g.mode);
+            printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u ubwc=%u cursor=%u/%u)\n",
+                   g.panelW, g.panelH, g.mode, g.ubwcEnabled ? 1u : 0u,
+                   g.cursorEnabled ? 1u : 0u, baldur_dpu_cursor_capable() ? 1u : 0u);
         }
     }
 }
@@ -133,14 +157,17 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     }
     uint64_t c[8] = {};
     baldur_dpu_counts(c);
+    uint64_t ubwcFlips = 0, curSets = 0, curHides = 0;
+    bool curCap = false;
+    baldur_dpu_ext_counts(&ubwcFlips, &curSets, &curHides, &curCap);
     uint64_t vbIrqs = 0;
     uint32_t vbArmed = 0, vbStray = 0, vbStorm = 0;
     baldur_dpu_vblank_stats(&vbIrqs, &vbArmed, &vbStray, &vbStorm);
-    char buf[320];
+    char buf[420];
     snprintf(buf, sizeof(buf),
              "mode=%u on=%d ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
              "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
-             "vb=%llu(a=%u,s=%u,st=%u)",
+             "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
              baldur_dpu_ready() ? 1 : 0, baldur_dpu_on_panel() ? 1 : 0,
              g.panelW, g.panelH,
@@ -150,17 +177,39 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              (unsigned long long)g.stats[0], (unsigned long long)g.stats[1],
              (unsigned long long)g.stats[2], (unsigned long long)g.stats[7],
              (unsigned long long)g.stats[8],
+             g.ubwcEnabled ? 1u : 0u, (unsigned long long)ubwcFlips,
+             g.cursorEnabled ? 1u : 0u, curCap ? 1u : 0u,
+             (unsigned long long)curSets, (unsigned long long)curHides,
              (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
-void releaseSlot(Slot &s) {
-    if (!s.memory) return;
-    baldur_dpu_unmap(s.iova, s.npages);
+bool releaseSlot(Slot &s) {
+    if (!s.memory) return true;
+    if (!baldur_dpu_unmap(s.iova, s.npages)) {
+        /* Keep memory descriptor pinned & retained if SMMU TLB invalidation failed. */
+        return false;
+    }
     s.memory->complete();
     s.memory->release();
     s = {};
     g.stats[8]++;
+    return true;
+}
+
+void releaseCursorSlotLocked() {
+    if (!g.cursorSlot.memory) return;
+    if (!baldur_dpu_cursor_unmap(g.cursorSlot.npages)) return;
+    g.cursorSlot.memory->complete();
+    g.cursorSlot.memory->release();
+    g.cursorSlot = {};
+}
+
+void releaseCursorSlot() {
+    if (!g.cursorLock) return;
+    IOLockLock(g.cursorLock);
+    releaseCursorSlotLocked();
+    IOLockUnlock(g.cursorLock);
 }
 
 int slotFor(IOMemoryDescriptor *memory) {
@@ -181,7 +230,7 @@ int slotFor(IOMemoryDescriptor *memory) {
         }
     }
     if (pick < 0 || length > (uint64_t)kMaxPages * 4096u || length < 4096u) return -1;
-    releaseSlot(g.slots[pick]);
+    if (!releaseSlot(g.slots[pick])) return -1;
     if (memory->prepare() != kIOReturnSuccess) return -1;
     uint32_t count = 0;
     bool ok = true;
@@ -227,7 +276,8 @@ void toPanel() {
 void releaseAll() {
     /* Only release mapped IOSurface pages once hardware is confirmed back on GOP. */
     if (!baldur_dpu_confirm_panel()) return;
-    for (unsigned k = 0; k < kSlots; ++k) releaseSlot(g.slots[k]);
+    releaseCursorSlot();
+    for (unsigned k = 0; k < kSlots; ++k) (void)releaseSlot(g.slots[k]);
     g.previous = g.shown = -1;
 }
 
@@ -239,11 +289,22 @@ void fallback(const Frame &f) {
 
 void present(const Frame &f) {
     if (!baldur_dpu_ready() && g.stats[7] != g.stats[8]) releaseAll();
+    const uint64_t memLen = f.memory->getLength();
+    /* Use ONLY the immutable per-frame metadata captured at offer time (zero raw-pointer cache). */
+    if (!f.meta.valid || f.meta.base_offset == UINT64_MAX || f.meta.alloc_bytes != memLen ||
+        f.meta.fourcc == kFourccUbwcBga) {
+        fallback(f);
+        return;
+    }
+
     const uint64_t rowBytes = (uint64_t)f.width * 4u;
-    const bool fits = f.format == kBgrx8888 && f.width == g.panelW && f.height == g.panelH &&
-                      f.stride >= rowBytes && f.stride < 0x10000u && (f.stride & 3u) == 0u &&
-                      f.stride * (f.height - 1u) + rowBytes <= f.memory->getLength();
-    const int slot = (fits && baldur_dpu_ready()) ? slotFor(f.memory) : -1;
+    const bool linearFits = f.format == kBgrx8888 &&
+                            f.meta.fourcc == kFourccLinearBgra && f.meta.planes == 0u &&
+                            f.width == g.panelW && f.height == g.panelH &&
+                            f.stride >= rowBytes && f.stride < 0x10000u && (f.stride & 3u) == 0u &&
+                            (f.meta.base_offset & 3ull) == 0ull &&
+                            baldur_gop_plane_span(f.meta.base_offset, f.stride, f.height, memLen, nullptr, nullptr);
+    const int slot = (linearFits && baldur_dpu_ready()) ? slotFor(f.memory) : -1;
     if (slot < 0) {
         fallback(f);
         return;
@@ -268,13 +329,20 @@ void present(const Frame &f) {
             }
         }
     }
-    const uint32_t iova = g.slots[slot].iova;
-    if (!baldur_dpu_show(iova, (uint32_t)f.stride)) {
+    const uint32_t baseIova = g.slots[slot].iova;
+    uint32_t scanIova = 0u;
+    bool shown = false;
+    if (baldur_gop_plane_iova(baseIova, f.meta.base_offset, memLen, &scanIova)) {
+        shown = baldur_dpu_show(scanIova, (uint32_t)f.stride);
+    }
+    if (!shown) {
         fallback(f);
         return;
     }
-    const bool latched = baldur_dpu_wait(iova, kLatchMs);
+    const bool latched = baldur_dpu_wait(scanIova, kLatchMs);
     if (!latched) {
+        /* Preserve the late-latching slot against LRU eviction until GOP restore confirms. */
+        g.previous = slot;
         if (!baldur_dpu_ready()) releaseAll();
         fallback(f);
         return;
@@ -310,6 +378,11 @@ void worker(void *, wait_result_t) {
                 hadPending = true;
             }
             IOLockUnlock(g.lock);
+            if (g.cursorLock) {
+                IOLockLock(g.cursorLock);
+                (void)baldur_dpu_cursor_hide();
+                IOLockUnlock(g.cursorLock);
+            }
             if (!baldur_dpu_on_panel()) {
                 toPanel();
             }
@@ -421,20 +494,23 @@ extern "C" void baldur_dpu_power(bool on) {
 }
 
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
-                                 uint32_t width, uint32_t height, uint32_t format) {
+                                 uint32_t width, uint32_t height, uint32_t format,
+                                 const struct baldur_dpu_frame_meta *meta) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
-        !display || !memory ||
+        !display || !memory || !meta || !meta->valid ||
+        meta->base_offset == UINT64_MAX || meta->fourcc == kFourccUbwcBga ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
         return false;
     }
-    if ((format != kBgrx8888 || width != g.panelW || height != g.panelH || !baldur_dpu_ready()) &&
+    if ((format != kBgrx8888 || meta->fourcc != kFourccLinearBgra || meta->planes != 0u ||
+         width != g.panelW || height != g.panelH || !baldur_dpu_ready()) &&
         baldur_dpu_on_panel()) {
         static uint32_t rejectLogged = 0;
         if (!__atomic_exchange_n(&rejectLogged, 1u, __ATOMIC_RELAXED)) {
-            printf("BALDUR DPU: offer fallback (got %ux%u fmt=%u stride=%llu, want %ux%u fmt=%u ready=%d)\n",
-                   width, height, format, (unsigned long long)stride,
-                   g.panelW, g.panelH, kBgrx8888, baldur_dpu_ready() ? 1 : 0);
+            printf("BALDUR DPU: offer fallback (got %ux%u fmt=%u fourcc=%08x pl=%u stride=%llu, want %ux%u BGRA ready=%d)\n",
+                   width, height, format, meta->fourcc, meta->planes, (unsigned long long)stride,
+                   g.panelW, g.panelH, baldur_dpu_ready() ? 1 : 0);
         }
         IOLockLock(g.lock);
         g.offeredSeq = g.prepareSeq;
@@ -446,7 +522,7 @@ extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint
     if (taken) {
         memory->retain();
         const uint32_t fence = baldur_a840_issued();
-        g.frame = {display, memory, stride, width, height, format, fence};
+        g.frame = {display, memory, stride, width, height, format, fence, *meta};
         g.pending = true;
         g.offeredSeq = g.prepareSeq;
         g.stats[0]++;
@@ -454,6 +530,79 @@ extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint
     }
     IOLockUnlock(g.lock);
     return taken;
+}
+
+extern "C" bool baldur_dpu_cursor_offer(IOMemoryDescriptor *memory, uint32_t stride,
+                                        uint32_t surf_w, uint32_t surf_h,
+                                        int32_t panel_x, int32_t panel_y,
+                                        uint32_t w, uint32_t h) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
+        !g.cursorEnabled || !baldur_dpu_cursor_capable() ||
+        !memory || !g.cursorLock || !g.cursorPages ||
+        ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
+        return false;
+    }
+    const uint64_t length = memory->getLength();
+    if (length < 4096u || length > (uint64_t)kCursorMaxPages * 4096u ||
+        surf_w == 0u || surf_h == 0u || surf_w > 512u || surf_h > 512u ||
+        stride < surf_w * 4u || (stride & 3u) != 0u || stride >= 0x10000u ||
+        (uint64_t)stride * (uint64_t)surf_h > length) {
+        return false;
+    }
+    IOLockLock(g.cursorLock);
+    uint32_t iova = g.cursorSlot.iova;
+    if (g.cursorSlot.memory != memory || g.cursorSlot.length != length) {
+        releaseCursorSlotLocked();
+        if (g.cursorSlot.memory != nullptr) {
+            IOLockUnlock(g.cursorLock);
+            return false;
+        }
+        if (memory->prepare() != kIOReturnSuccess) {
+            IOLockUnlock(g.cursorLock);
+            return false;
+        }
+        uint32_t count = 0u;
+        bool ok = true;
+        for (IOByteCount offset = 0; offset < length && ok;) {
+            IOByteCount seg = 0;
+            const addr64_t pa = memory->getPhysicalSegment(offset, &seg, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfffu) || !seg) {
+                ok = false;
+                break;
+            }
+            for (IOByteCount at = 0; at < seg && offset + at < length; at += 4096u) {
+                if (count >= kCursorMaxPages) {
+                    ok = false;
+                    break;
+                }
+                g.cursorPages[count++] = pa + at;
+            }
+            offset += seg;
+        }
+        iova = ok ? baldur_dpu_cursor_map(g.cursorPages, count, length) : 0u;
+        if (!iova) {
+            memory->complete();
+            IOLockUnlock(g.cursorLock);
+            return false;
+        }
+        memory->retain();
+        g.cursorSlot = {memory, length, 0, iova, count};
+    }
+    const bool setOk = baldur_dpu_cursor_set(iova, stride, surf_w, surf_h, panel_x, panel_y, w, h);
+    IOLockUnlock(g.cursorLock);
+    return setOk;
+}
+
+extern "C" void baldur_dpu_cursor_clear(void) {
+    if (!g.cursorLock || !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
+        return;
+    }
+    IOLockLock(g.cursorLock);
+    (void)baldur_dpu_cursor_hide();
+    releaseCursorSlotLocked();
+    IOLockUnlock(g.cursorLock);
 }
 
 extern "C" bool baldur_dpu_scanout_on(void) {

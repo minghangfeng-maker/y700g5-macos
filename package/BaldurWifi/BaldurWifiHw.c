@@ -10,7 +10,7 @@
  *   - PCIe0 RC @ 0x01c00000, PHY @ 0x01c06000, CESTA v3 @ 0x01d01000/0x01d05e00,
  *     SM @ 0x01d07000, DBI @ 0x400000000, ATU @ 0x410000000, CFG @ 0x400100000,
  *     BAR0 @ 0x40400000 (2 MiB)
- *   - Isolated Apps SMMU (0x15000000, 2 MiB, 81 CBs) Stage-1 bank for SID 0x1401
+ *   - Isolated Apps SMMU (0x15000000, 1 MiB, 81 CBs) Stage-1 bank for SID 0x1401
  *     mapping a 96 MiB Normal-NC DMA arena at IOVA 0x20000000
  */
 #include <sys/param.h>
@@ -32,12 +32,46 @@
 
 #include "BaldurWifi.h"
 #include "BaldurWifiHw.h"
+#include "ArmSmmu4KProgram.h"
 #include "ArmSmmu4KStreams.h"
 #include "vendor/NezhaPcieData.h"
+
+extern bool sm8850_apps_smmu_lock(void) __attribute__((weak_import));
+extern void sm8850_apps_smmu_unlock(void) __attribute__((weak_import));
+extern boolean_t preemption_enabled(void);
 
 static LCK_GRP_DECLARE(g_wifi_plat_grp, "baldur-wifi-plat");
 static LCK_MTX_DECLARE(g_wifi_smmu_mtx, &g_wifi_plat_grp);
 static LCK_MTX_DECLARE(g_wifi_rpmh_mtx, &g_wifi_plat_grp);
+
+static bool
+wifi_can_block(void)
+{
+	return !ml_at_interrupt_context() && ml_get_interrupts_enabled() && preemption_enabled();
+}
+
+static bool
+wifi_smmu_lock_acquire(void)
+{
+	if (!wifi_can_block() || !sm8850_apps_smmu_lock) {
+		return false;
+	}
+	lck_mtx_lock(&g_wifi_smmu_mtx);
+	if (!sm8850_apps_smmu_lock()) {
+		lck_mtx_unlock(&g_wifi_smmu_mtx);
+		return false;
+	}
+	return true;
+}
+
+static void
+wifi_smmu_lock_release(void)
+{
+	if (sm8850_apps_smmu_unlock) {
+		sm8850_apps_smmu_unlock();
+	}
+	lck_mtx_unlock(&g_wifi_smmu_mtx);
+}
 
 static unsigned
 wifi_mmio_access(uintptr_t va, uint64_t *value, unsigned write, unsigned wide)
@@ -323,7 +357,7 @@ static struct wifi_window wifi_windows[W_NWIN] = {
 	{0x410000000ull, 0x1000, 0},
 	{0x400100000ull, 0x4000, 0},
 	{0x40400000, 0x200000, 0},
-	{0x15000000, 0x200000, 0}, /* TB323FU apps_smmu_size = 2 MiB (81 CBs) */
+	{0x15000000, 0x100000, 0}, /* TB323FU CanoeP v2 DTB apps-smmu@15000000 = 1 MiB (81 CBs <= 0xd1000) */
 	{0x0f110000, 0x1000, 0},   /* TLMM GPIO 16 (WLAN_EN) */
 	{0x0f112000, 0x2000, 0},   /* TLMM GPIO 18..19 (SW_CTRL) */
 	{0x0f166000, 0x3000, 0},   /* TLMM GPIO 102..104 (PERST/CLKREQ/WAKE) */
@@ -333,7 +367,7 @@ static struct wifi_window wifi_windows[W_NWIN] = {
 #define WIFI_DMA_LIMIT   0x30000000ull /* 256 MiB IOVA budget above BALDUR_WIFI_IOVA */
 #define WIFI_TABLE_BYTES 0x50000u      /* 80 pages (1 L1 + 1 L2 + up to 64 L3 = 66 pages for 128 MiB) */
 
-static int wifi_fault, wifi_wait;
+static int wifi_fault, wifi_link_faulted, wifi_wait;
 static unsigned wifi_phase, wifi_bank, wifi_slot;
 static unsigned wifi_msi_cap, wifi_pcie_cap, wifi_pm_cap;
 static uint32_t wifi_ep_id, wifi_ltssm_up, wifi_restored;
@@ -770,6 +804,28 @@ static int wifi_smmu_read64(void *c, size_t o, uint64_t *v) { (void)c; return wi
 static int wifi_smmu_write64(void *c, size_t o, uint64_t v) { (void)c; return wifi_access(W_SMMU, o, &v, 1, 1); }
 static int wifi_smmu_barrier(void *c) { (void)c; __asm__ volatile("dsb sy" ::: "memory"); return wifi_fault ? EIO : 0; }
 
+/* Fault-safe SMMU IO callbacks used exclusively during teardown/quiesce so
+ * DMA isolation still completes even after wifi_fault is latched. */
+static int wifi_smmu_q_read32(void *c, size_t o, uint32_t *v) {
+	uint64_t tmp = 0; (void)c;
+	int err = wifi_access_impl(W_SMMU, o, &tmp, 0, 0, 1);
+	*v = (uint32_t)tmp;
+	return err;
+}
+static int wifi_smmu_q_write32(void *c, size_t o, uint32_t v) {
+	uint64_t tmp = v; (void)c;
+	return wifi_access_impl(W_SMMU, o, &tmp, 1, 0, 1);
+}
+static int wifi_smmu_q_read64(void *c, size_t o, uint64_t *v) {
+	(void)c;
+	return wifi_access_impl(W_SMMU, o, v, 0, 1, 1);
+}
+static int wifi_smmu_q_write64(void *c, size_t o, uint64_t v) {
+	(void)c;
+	return wifi_access_impl(W_SMMU, o, &v, 1, 1, 1);
+}
+static int wifi_smmu_q_barrier(void *c) { (void)c; __asm__ volatile("dsb sy" ::: "memory"); return 0; }
+
 static int
 wifi_dma_locked(size_t arena_bytes, uintptr_t arena_va, const uint64_t *pa_list, unsigned npages)
 {
@@ -950,6 +1006,7 @@ wifi_link_ok(uint32_t *ltssm, uint32_t *elbi, uint32_t *link, unsigned ms)
 		if (wifi_now_us() >= end) {
 			printf("[BALDUR-WIFI] link down: LTSSM=%#x ELBI=%#x LNKSTA=%#x\n",
 			    *ltssm, *elbi, *link);
+			wifi_link_faulted = 1;
 			wifi_fault = 1;
 			return ENETDOWN;
 		}
@@ -1012,9 +1069,13 @@ baldur_wifi_hw_dma(unsigned mib, struct baldur_wifi_arena *arena)
 		return ENOMEM;
 	}
 
-	lck_mtx_lock(&g_wifi_smmu_mtx);
+	if (!wifi_smmu_lock_acquire()) {
+		printf("[BALDUR-WIFI] refusing SMMU setup: global sm8850_apps_smmu_lock unavailable\n");
+		kfree_data(pa_list, (size_t)npages * sizeof(uint64_t));
+		return EAGAIN;
+	}
 	int err = wifi_dma_locked(bytes, va, pa_list, npages);
-	lck_mtx_unlock(&g_wifi_smmu_mtx);
+	wifi_smmu_lock_release();
 	kfree_data(pa_list, (size_t)npages * sizeof(uint64_t));
 	if (err) return err;
 
@@ -1027,6 +1088,333 @@ baldur_wifi_hw_dma(unsigned mib, struct baldur_wifi_arena *arena)
 	return 0;
 }
 
+static bool
+wifi_dbi_clock_ok(void)
+{
+	if (!wifi_windows[W_DBI].va || !wifi_windows[W_GCC].va || !wifi_windows[W_PARF].va ||
+	    wifi_phase < 2u) {
+		return false;
+	}
+	uint64_t gdsc = 0, bcr = 0, id = 0;
+	if (wifi_access_impl(W_GCC, 0x6c004u, &gdsc, 0, 0, 1) != 0 ||
+	    ((uint32_t)gdsc & (1u << 16)) == 0u) {
+		return false;
+	}
+	if (wifi_access_impl(W_GCC, 0x6b000u, &bcr, 0, 0, 1) != 0 ||
+	    ((uint32_t)bcr & 1u) != 0u) {
+		return false;
+	}
+	if (wifi_access_impl(W_DBI, 0u, &id, 0, 0, 1) != 0 ||
+	    (uint32_t)id == 0u || (uint32_t)id == 0xffffffffu) {
+		return false;
+	}
+	return true;
+}
+
+int
+baldur_wifi_hw_dbi_ok(void)
+{
+	return wifi_dbi_clock_ok() ? 1 : 0;
+}
+
+static bool
+wifi_link_up_now(void)
+{
+	if (wifi_link_faulted || wifi_phase < 3u || !wifi_windows[W_CFG].va || !wifi_dbi_clock_ok()) {
+		return false;
+	}
+	uint64_t ltssm = 0, elbi = 0, link = 0;
+	if (wifi_access_impl(W_PARF, 0x1b0u, &ltssm, 0, 0, 1) != 0 ||
+	    wifi_access_impl(W_DBI, 0xf28u, &elbi, 0, 0, 1) != 0 ||
+	    wifi_access_impl(W_DBI, 0x80u, &link, 0, 0, 1) != 0) {
+		return false;
+	}
+	const uint32_t e = (uint32_t)elbi;
+	const uint32_t l = (uint32_t)link;
+	const unsigned state = (unsigned)((uint32_t)ltssm & 0x3fu);
+	return e != 0xffffffffu && (e & 0x400u) != 0u &&
+	       l != 0xffffffffu && (l & (1u << 29)) != 0u &&
+	       (state == 0x11u || state == wifi_ltssm_up || (state >= 0x12u && state <= 0x14u));
+}
+
+static int
+wifi_smmu_teardown_locked(const char **fail_stage)
+{
+	if (!wifi_windows[W_SMMU].va || !wifi_context_offset) {
+		return 0;
+	}
+	if (!wifi_smmu_lock_acquire()) {
+		*fail_stage = "smmu global lock unavailable";
+		return EAGAIN;
+	}
+
+	int err = 0;
+	uint32_t id0 = 0, id1 = 0, id2 = 0;
+	ArmSmmu4KIo qio = {
+		NULL, wifi_windows[W_SMMU].bytes,
+		wifi_smmu_q_read32, wifi_smmu_q_read64,
+		wifi_smmu_q_write32, wifi_smmu_q_write64,
+		wifi_smmu_q_barrier
+	};
+	if (wifi_smmu_q_read32(NULL, 0x20u, &id0) != 0 ||
+	    wifi_smmu_q_read32(NULL, 0x24u, &id1) != 0 ||
+	    wifi_smmu_q_read32(NULL, 0x28u, &id2) != 0) {
+		*fail_stage = "smmu id read";
+		err = EIO;
+		goto out;
+	}
+	const unsigned slots = id0 & 255u;
+	const unsigned banks = id1 & 255u;
+	const unsigned s2banks = (id1 >> 16) & 255u;
+	const uint64_t page = (id1 & (1u << 31)) ? 0x10000ull : 0x1000ull;
+	const uint64_t cbbase = page << (((id1 >> 28) & 7u) + 1u);
+	if (!slots || slots > 128u || !banks || banks > 128u || s2banks >= banks ||
+	    wifi_slot >= slots || wifi_bank < s2banks || wifi_bank >= banks ||
+	    cbbase + (uint64_t)wifi_bank * page != wifi_context_offset ||
+	    wifi_context_offset + 0x1000ull > wifi_windows[W_SMMU].bytes) {
+		*fail_stage = "smmu geometry mismatch";
+		err = EIO;
+		goto out;
+	}
+
+	/* Re-verify our SMR exact match for SID 0x1401 and S2CR currently translating to wifi_bank. */
+	uint32_t my_smr = 0, my_s2cr = 0;
+	if (wifi_smmu_q_read32(NULL, 0x800u + wifi_slot * 4u, &my_smr) != 0 ||
+	    wifi_smmu_q_read32(NULL, 0xc00u + wifi_slot * 4u, &my_s2cr) != 0) {
+		*fail_stage = "smmu stream read";
+		err = EIO;
+		goto out;
+	}
+	if (my_smr != 0x80001401u || ((my_s2cr >> 16) & 3u) != 0u || (my_s2cr & 0xffu) != wifi_bank) {
+		printf("[BALDUR-WIFI] smmu stream ownership mismatch slot=%u smr=%#x s2cr=%#x want_bank=%u\n",
+		    wifi_slot, my_smr, my_s2cr, wifi_bank);
+		*fail_stage = "smmu stream ownership mismatch";
+		err = EIO;
+		goto out;
+	}
+
+	/* Scan all SMR/S2CR entries to compute active translation references to wifi_bank. */
+	unsigned bank_refs = 0u;
+	for (unsigned s = 0u; s < slots; s++) {
+		uint32_t smr = 0, s2cr = 0;
+		if (wifi_smmu_q_read32(NULL, 0x800u + s * 4u, &smr) != 0 ||
+		    wifi_smmu_q_read32(NULL, 0xc00u + s * 4u, &s2cr) != 0) {
+			*fail_stage = "smmu stream scan";
+			err = EIO;
+			goto out;
+		}
+		if ((smr & (1u << 31)) != 0u && ((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == wifi_bank) {
+			bank_refs++;
+		}
+	}
+
+	/* Re-verify CB ownership (CBAR/CBA2R/TCR/TCR2/TTBR0/TTBR1/MAIR/SCTLR/ASID) before touching CB. */
+	ArmSmmu4KContextConfig actual = wifi_context;
+	actual.id0 = id0;
+	actual.id2 = id2;
+	ArmSmmu4KContextImage expected = {0};
+	ArmSmmu4KContextImage observed = {0};
+	bool cb_owned = false;
+	if (ArmSmmu4KEncodeContext(&actual, &expected) == ArmSmmu4KSuccess &&
+	    wifi_smmu_q_read32(NULL, (size_t)(page + wifi_bank * 4u), &observed.cbar) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)(page + 0x800u + wifi_bank * 4u), &observed.cba2r) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)(wifi_context_offset + 0x30u), &observed.tcr) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)(wifi_context_offset + 0x10u), &observed.tcr2) == 0 &&
+	    wifi_smmu_q_read64(NULL, (size_t)(wifi_context_offset + 0x20u), &observed.ttbr0) == 0 &&
+	    wifi_smmu_q_read64(NULL, (size_t)(wifi_context_offset + 0x28u), &observed.ttbr1) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)(wifi_context_offset + 0x38u), &observed.mair0) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)(wifi_context_offset + 0x3cu), &observed.mair1) == 0 &&
+	    wifi_smmu_q_read32(NULL, (size_t)wifi_context_offset, &observed.sctlr) == 0) {
+		const uint32_t tbi_set = observed.tcr2 & ~expected.tcr2 & 0x60u;
+		/* Accept ASIDPNE (bit 12) readback 0 and our intentional CFIE (bit 6) clear. */
+		const uint32_t sctlr_tol = (expected.sctlr & ~observed.sctlr & 0x1040u);
+		cb_owned = (observed.cbar == expected.cbar) &&
+		           (observed.cba2r == expected.cba2r) &&
+		           (observed.tcr == expected.tcr) &&
+		           (((expected.tcr2 ^ observed.tcr2) & ~tbi_set) == 0u) &&
+		           (observed.ttbr0 == expected.ttbr0) &&
+		           (observed.ttbr1 == expected.ttbr1) &&
+		           (observed.mair0 == expected.mair0) &&
+		           (observed.mair1 == expected.mair1) &&
+		           (((expected.sctlr ^ observed.sctlr) & ~sctlr_tol) == 0u);
+	}
+
+	/* Isolate ONLY our verified SID 0x1401 stream slot: write S2CR = FAULT, barrier, readback verify. */
+	const uint32_t fault_s2cr = 2u << 16;
+	uint32_t s2cr_rb = 0;
+	if (wifi_smmu_q_write32(NULL, 0xc00u + wifi_slot * 4u, fault_s2cr) != 0 ||
+	    wifi_smmu_q_barrier(NULL) != 0 ||
+	    wifi_smmu_q_read32(NULL, 0xc00u + wifi_slot * 4u, &s2cr_rb) != 0 ||
+	    s2cr_rb != fault_s2cr) {
+		printf("[BALDUR-WIFI] smmu FAULT readback failed slot=%u rb=%#x\n", wifi_slot, s2cr_rb);
+		*fail_stage = "smmu stream fault verify";
+		err = EIO;
+		goto out;
+	}
+
+	/* NEVER touch CB registers if bank is shared (bank_refs != 1) or CB ownership is unverified. */
+	if (bank_refs != 1u || !cb_owned) {
+		printf("[BALDUR-WIFI] smmu SID 0x1401 faulted; CB %u left untouched (bank_refs=%u cb_owned=%u ttbr0=%#llx)\n",
+		    wifi_bank, bank_refs, cb_owned ? 1u : 0u, (unsigned long long)observed.ttbr0);
+		*fail_stage = "smmu cb not exclusively owned";
+		err = EBUSY;
+		goto out;
+	}
+
+	/* Exclusively owned CB: disable SCTLR (M=0, CFIE=0), verify readback, then TLBIALL + TLBSYNC. */
+	uint32_t sctlr_rb = 0xffffffffu;
+	if (wifi_smmu_q_write32(NULL, (size_t)wifi_context_offset, 0u) != 0 ||
+	    wifi_smmu_q_barrier(NULL) != 0 ||
+	    wifi_smmu_q_read32(NULL, (size_t)wifi_context_offset, &sctlr_rb) != 0 ||
+	    sctlr_rb != 0u) {
+		printf("[BALDUR-WIFI] smmu CB %u disable readback failed sctlr=%#x (tables retained)\n",
+		    wifi_bank, sctlr_rb);
+		*fail_stage = "smmu cb disable verify";
+		err = EIO;
+		goto out;
+	}
+
+	ArmSmmu4KProgramResult r;
+	const ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(
+	    &qio, wifi_context_offset, wifi_context.asid, 1u, 1000u, &r);
+	if (st != ArmSmmu4KSuccess || !r.tlb_synchronized) {
+		printf("[BALDUR-WIFI] smmu CB %u TLBIALL sync failed st=%d synced=%u (tables retained)\n",
+		    wifi_bank, (int)st, r.tlb_synchronized);
+		*fail_stage = "smmu tlbiall sync";
+		err = ETIMEDOUT;
+		goto out;
+	}
+
+out:
+	wifi_smmu_lock_release();
+	return err;
+}
+
+int
+baldur_wifi_hw_quiesce_ex(int assert_reset, int emergency)
+{
+	uint64_t raw = 0;
+	int first_err = 0;
+	const char *fail_stage = NULL;
+
+	/* Latch wifi_fault BEFORE teardown so no concurrent path can re-enable DMA or MMIO. */
+	wifi_fault = 1;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	const bool dbi_ok = wifi_dbi_clock_ok();
+
+	/* 1. Disable DesignWare PCIe0 DBI iMSI generation (only if DBI clock is verified on). */
+	if (dbi_ok) {
+		raw = 0u;
+		(void)wifi_access_impl(W_DBI, 0x828u, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_EN = 0 */
+		raw = 0xffffffffu;
+		(void)wifi_access_impl(W_DBI, 0x82cu, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_MASK = all */
+		raw = 0xffffffffu;
+		(void)wifi_access_impl(W_DBI, 0x830u, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_STATUS W1C */
+	}
+
+	/* 2. Clear endpoint BME + disable INTx ONLY if PCIe link is confirmed up (skip W_CFG on link-down). */
+	if (wifi_link_up_now()) {
+		uint64_t id = 0;
+		if (wifi_access_impl(W_CFG, 0u, &id, 0, 0, 1) == 0 &&
+		    (uint32_t)id == 0x110e17cbu) {
+			raw = 0;
+			if (wifi_access_impl(W_CFG, 4u, &raw, 0, 0, 1) == 0 &&
+			    (uint32_t)raw != 0xffffffffu) {
+				/* Write low 16-bit Command only (upper 16 bits zero so W1C status bits are untouched). */
+				raw = (((uint32_t)raw) & 0xfffbu) | 0x400u;
+				(void)wifi_access_impl(W_CFG, 4u, &raw, 1, 0, 1);
+				uint64_t ep_rb = 0;
+				if (wifi_access_impl(W_CFG, 4u, &ep_rb, 0, 0, 1) != 0 ||
+				    ((uint32_t)ep_rb & 4u) != 0u) {
+					if (!first_err) { first_err = EIO; fail_stage = "ep bme clear"; }
+				}
+			}
+		}
+	}
+
+	/* 3. Clear Root Complex Bus Master Enable (low 16-bit Command ONLY; never clobber W1C Status bits)
+	 *    with readback confirmation and upstream DMA drain delay. */
+	if (dbi_ok && wifi_phase >= 3u) {
+		raw = 0;
+		if (wifi_access_impl(W_DBI, 4u, &raw, 0, 0, 1) == 0 &&
+		    (uint32_t)raw != 0xffffffffu) {
+			raw = ((uint32_t)raw) & 0xfffbu; /* mask low 16 bits, clear bit 2 (BME), high 16 bits = 0 */
+			(void)wifi_access_impl(W_DBI, 4u, &raw, 1, 0, 1);
+			uint64_t rc_rb = 0;
+			if (wifi_access_impl(W_DBI, 4u, &rc_rb, 0, 0, 1) != 0 ||
+			    ((uint32_t)rc_rb & 4u) != 0u) {
+				if (!first_err) { first_err = EIO; fail_stage = "rc bme clear"; }
+			} else {
+				delay(1000); /* Allow in-flight upstream DMA transactions to drain */
+			}
+		} else if (!first_err) {
+			first_err = EIO;
+			fail_stage = "rc command read";
+		}
+	}
+
+	/* 4. On full shutdown/fault reset, assert PERST# low with verified readback + hold delay
+	 *    BEFORE pulling WLAN_EN low for clean board power-down/cold reboot. */
+	if (assert_reset) {
+		if (wifi_windows[W_PERST].va) {
+			raw = 0;
+			if (wifi_access_impl(W_PERST, 4u, &raw, 0, 0, 1) == 0) {
+				raw &= ~2ull;
+				(void)wifi_access_impl(W_PERST, 4u, &raw, 1, 0, 1);
+				uint64_t p_rb = 0;
+				if (wifi_access_impl(W_PERST, 4u, &p_rb, 0, 0, 1) != 0 ||
+				    ((uint32_t)p_rb & 2u) != 0u) {
+					if (!first_err) { first_err = EIO; fail_stage = "perst assert"; }
+				}
+			}
+			delay(5000); /* Hold PERST# low before de-asserting WLAN_EN */
+		}
+		if (wifi_windows[W_EN].va) {
+			raw = 0;
+			if (wifi_access_impl(W_EN, 4u, &raw, 0, 0, 1) == 0) {
+				raw &= ~2ull;
+				(void)wifi_access_impl(W_EN, 4u, &raw, 1, 0, 1);
+				uint64_t e_rb = 0;
+				if (wifi_access_impl(W_EN, 4u, &e_rb, 0, 0, 1) != 0 ||
+				    ((uint32_t)e_rb & 2u) != 0u) {
+					if (!first_err) { first_err = EIO; fail_stage = "wlan_en low"; }
+				}
+			}
+		}
+		wifi_link_faulted = 1;
+	}
+
+	/* 5. Shared Apps SMMU teardown: ONLY in schedulable normal mode under sm8850_apps_smmu_lock.
+	 *    In non-preemptible/terminal emergency context, NEVER touch shared SMMU registers. */
+	if (!emergency && wifi_windows[W_SMMU].va && wifi_context_offset) {
+		const char *smmu_stage = NULL;
+		const int smmu_err = wifi_smmu_teardown_locked(&smmu_stage);
+		if (smmu_err && !first_err) {
+			first_err = smmu_err;
+			fail_stage = smmu_stage ? smmu_stage : "smmu teardown";
+		}
+	}
+
+	if (assert_reset) {
+		wifi_phase = 0u;
+	} else if (wifi_phase > 4u) {
+		wifi_phase = 4u;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (first_err) {
+		printf("[BALDUR-WIFI] hw quiesce(reset=%d,emerg=%d) failed at stage '%s' (err=%d)\n",
+		    assert_reset, emergency, fail_stage ? fail_stage : "unknown", first_err);
+	}
+	return first_err;
+}
+
+void
+baldur_wifi_hw_quiesce(int assert_reset)
+{
+	(void)baldur_wifi_hw_quiesce_ex(assert_reset, wifi_can_block() ? 0 : 1);
+}
+
 int
 baldur_wifi_hw_master(int on)
 {
@@ -1034,16 +1422,28 @@ baldur_wifi_hw_master(int on)
 	uint32_t value, check;
 	wifi_step = "endpoint bus master";
 	if (on && (wifi_fault || !wifi_context_offset)) return EPERM;
-	/* Always permit disabling bus-master DMA (on == 0) even after wifi_fault. */
+	/* Never touch W_CFG when link is down/faulted; caller's single stop owner performs isolation. */
+	if (!on && (wifi_fault || !wifi_link_up_now())) {
+		return EIO;
+	}
 	const int allow_fault = (on == 0) ? 1 : 0;
-	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault));
+	if (wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault) != 0 ||
+	    (uint32_t)raw == 0xffffffffu) {
+		return EIO;
+	}
 	value = ((uint32_t)raw & 0xfffbu) | 2u | (on ? 4u : 0u);
 	raw = value;
-	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 1, 0, allow_fault));
+	if (wifi_access_impl(W_CFG, 4, &raw, 1, 0, allow_fault) != 0) {
+		return EIO;
+	}
 	raw = 0;
-	WIFI_TRY(wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault));
+	if (wifi_access_impl(W_CFG, 4, &raw, 0, 0, allow_fault) != 0) {
+		return EIO;
+	}
 	check = (uint32_t)raw;
-	if ((check & 0x406u) != (value & 0x406u)) return EIO;
+	if ((check & 0x406u) != (value & 0x406u)) {
+		return EIO;
+	}
 	wifi_phase = on ? 5 : 4;
 	printf("[BALDUR-WIFI] endpoint command %#x (bus master %u)\n", check & 0xffffu, on ? 1u : 0u);
 	return 0;
@@ -1102,14 +1502,25 @@ baldur_wifi_hw_health(void)
 	WIFI_TRY(wifi_rd(W_CFG, 4, &cmd));
 	WIFI_TRY(wifi_rd(W_CFG, 0x10, &bar0));
 	WIFI_TRY(wifi_rd(W_CFG, 0x14, &bar1));
-	uint32_t want = wifi_phase >= 5 ? 6u : 2u;
-	if (id == 0x110e17cbu && cmd != ~0u &&
-	    ((bar0 & ~15u) != 0x40400000u || bar1 != 0u || (cmd & 6u) != want)) {
+	if (id != 0x110e17cbu || cmd == ~0u) {
+		printf("[BALDUR-WIFI] endpoint gone in health check: id=%#x cmd=%#x\n", id, cmd);
+		wifi_fault = 1;
+		return EIO;
+	}
+	const bool cfg_lost = ((bar0 & ~15u) != 0x40400000u || bar1 != 0u || (cmd & 6u) != (wifi_phase >= 5 ? 6u : 2u));
+	if (cfg_lost) {
+		if (wifi_phase >= 5u) {
+			/* Never blindly re-enable BME after an unexpected endpoint reset with live MHI rings. */
+			printf("[BALDUR-WIFI] unexpected endpoint reset while BME active (bar0=%#x/%#x cmd=%#x)\n",
+			    bar0, bar1, cmd);
+			wifi_fault = 1;
+			return EIO;
+		}
 		WIFI_TRY(wifi_wr(W_CFG, 0x10, 0x40400000u | (bar0 & 15u)));
 		WIFI_TRY(wifi_wr(W_CFG, 0x14, 0));
-		WIFI_TRY(wifi_wr(W_CFG, 4, (cmd & 0xfff8u) | want));
+		WIFI_TRY(wifi_wr(W_CFG, 4, (cmd & 0xfff8u) | 2u));
 		if (++wifi_restored <= 4 || !(wifi_restored & 63)) {
-			printf("[BALDUR-WIFI] restored BAR0 %#x/%#x cmd %#x after endpoint reset (#%u)\n",
+			printf("[BALDUR-WIFI] restored BAR0 %#x/%#x cmd %#x before BME (#%u)\n",
 			    bar0, bar1, cmd, wifi_restored);
 		}
 	}

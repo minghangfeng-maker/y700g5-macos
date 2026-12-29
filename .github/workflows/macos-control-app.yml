@@ -1,0 +1,76 @@
+name: Baldur Control Center (4K arm64e)
+
+on:
+  push:
+    branches:
+      - feat/m11-power-display-wifi
+    paths:
+      - userland/BaldurControl/**
+      - .github/workflows/macos-control-app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+
+      - name: Require Xcode 26.6 toolchain
+        run: |
+          set -euo pipefail
+          if [ ! -d /Applications/Xcode_26.6.app ]; then
+            echo "ERROR: Required /Applications/Xcode_26.6.app is missing on runner" >&2
+            ls -la /Applications >&2 || true
+            exit 1
+          fi
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcode_ver="$(xcodebuild -version)"
+          echo "${xcode_ver}"
+          echo "${xcode_ver}" | grep -q "Xcode 26.6"
+          xcrun --show-sdk-path
+          xcrun --show-sdk-version
+          clang --version
+
+      - name: Compile, package & verify 4 KiB arm64e BaldurControl.app
+        run: |
+          set -euo pipefail
+          bash userland/BaldurControl/build.sh out
+          file out/BaldurControl.app/Contents/MacOS/BaldurControl | grep -q "arm64e"
+          codesign -dvvv out/BaldurControl.app 2>&1 | grep -q "Page size=4096"
+          mkdir -p out/stage
+          cp -R out/BaldurControl.app out/stage/BaldurControl.app
+          cp userland/BaldurControl/install.sh \
+             userland/BaldurControl/uninstall.sh \
+             userland/BaldurControl/org.baldur.control.plist \
+             userland/BaldurControl/baldur-control-helper \
+             out/stage/
+          chmod 0755 out/stage/install.sh out/stage/uninstall.sh out/stage/baldur-control-helper
+          tar -czf out/baldur-control-arm64.tar.gz -C out/stage \
+            BaldurControl.app install.sh uninstall.sh org.baldur.control.plist baldur-control-helper
+          shasum -a 256 out/baldur-control-arm64.tar.gz
+
+          # Re-verify unpacked tarball bundle signature, architecture, page size & helper integrity.
+          rm -rf out/verify
+          mkdir -p out/verify
+          tar -xzf out/baldur-control-arm64.tar.gz -C out/verify
+          codesign --verify --deep --strict --verbose=2 out/verify/BaldurControl.app
+          file out/verify/BaldurControl.app/Contents/MacOS/BaldurControl | grep -q "arm64e"
+          codesign -dvvv out/verify/BaldurControl.app 2>&1 | grep -q "Page size=4096"
+          test -x out/verify/baldur-control-helper
+          test -x out/verify/install.sh
+          test -x out/verify/uninstall.sh
+          cmp -s out/verify/baldur-control-helper \
+            out/verify/BaldurControl.app/Contents/Resources/baldur-control-helper
+          rm -rf out/verify
+
+      - name: Upload BaldurControl.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-control-arm64
+          path: out/baldur-control-arm64.tar.gz
+          retention-days: 14

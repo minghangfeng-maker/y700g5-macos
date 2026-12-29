@@ -38,9 +38,11 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -55,8 +57,8 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <sys/errno.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiPmicGlink.h"   // the USB-C ports' messages on this channel, and a reading when it asks
 #endif
 
@@ -120,6 +122,76 @@ uint32_t gAskTaken, gAskCycle, gAskDone;
 IOInterruptEventSource *gInbox;
 volatile uint32_t gUsbMa;       // kern.wuji_usb_ma's wish, 0 none: the work loop takes it
 #endif
+// BALDUR M11: Firmware-native charge control limit (0x48) and bypass charging (0x31 BATT_CHG_CTRL_LIM).
+constexpr uint32_t kChargeLimitMin = 50u, kChargeLimitMax = 100u;
+constexpr uint32_t kChargeLimitDelta = 3u, kChargeUnlimitedDelta = 5u;
+constexpr int kBypassMinSoc = 20;                // safety floor: never engage bypass at <= 20% SoC
+constexpr uint32_t kBypassCurrentUa = 100000u;   // 100 mA keeps 9V/45W PD contract up on TB323FU (patch 0132)
+constexpr uint32_t kBypassCurrConfirmMaxUa = 150000u;
+constexpr uint32_t kMaxBypassRestarts = 3u;
+constexpr uint64_t kBypassRestartCooldownNs = 15000000000ull;
+constexpr uint64_t kRetryBaseNs = 1000000000ull;
+constexpr uint64_t kRetryMaxNormalNs = 15000000000ull;
+constexpr uint64_t kRetryMaxRestoreNs = 5000000000ull;
+constexpr uint32_t kShutdownDeadlineMs = 1500u;
+constexpr uint32_t kShutdownReqMs = 400u;
+
+enum BypassStatus : uint32_t {
+    BypassOff = 0u,
+    BypassPending = 1u,
+    BypassCurrLimit = 2u,
+    BypassAtLimit = 3u,
+    BypassFailed = 4u,
+};
+enum CtrlStatus : uint32_t {
+    CtrlIdle = 0u,
+    CtrlPending = 1u,
+    CtrlConfirmed = 2u,
+    CtrlFailed = 3u,
+};
+enum ShutdownRestoreState : uint32_t {
+    ShutdownIdle = 0u,
+    ShutdownRequested = 1u,
+    ShutdownDone = 2u,
+    ShutdownFailed = 3u,
+};
+
+struct BattInfoSnap {
+    uint32_t seq;
+    int32_t  stage;
+    int32_t  pct;
+    int32_t  mv;
+    int32_t  ma;
+    int32_t  tempRaw;
+    int32_t  tempValid;
+    int32_t  flags;
+    int32_t  usbType;
+    int32_t  usbMv;
+    int32_t  usbMa;
+    uint32_t limit;
+    uint32_t bypassReq;
+    uint32_t bypassAct;
+    uint32_t bypassState;
+    uint32_t ctrlState;
+    int32_t  chgLimMa;
+    int32_t  chgMaxMa;
+    int32_t  pmicRc;
+    uint32_t policyGen;
+    uint32_t quiesceMask;
+};
+
+volatile uint32_t gChargeLimit = 0u;             // 0 = off/100%, or 50..100
+volatile uint32_t gBypassWanted = 0u;            // 0 = normal, 1 = bypass requested
+volatile uint32_t gBypassActive = 0u;            // 1 = hardware bypass confirmed active
+volatile uint32_t gPolicyGen = 0u;               // monotonic generation bumped on every policy/safety/shutdown change
+volatile int32_t  gLastPmicRc = 0;               // last PMIC GLINK write result (0 ok, -60 timeout, -5 send fail)
+volatile uint32_t gQuiesceRestoreNeeded = 0u;    // bit 0: chg_ctrl modified, bit 1: chg_curr lowered
+volatile uint32_t gShutdownRequested = 0u;       // 1 once IOPMrootDomain signals WillPowerOff/WillRestart
+volatile uint32_t gShutdownState = ShutdownIdle;
+volatile uint32_t gShutdownMaskRemaining = 0u;
+
+IOSimpleLock *gSnapLock = nullptr;
+BattInfoSnap  gBattSnap = {};
 }
 extern "C" void boot_reset_watchdog_stop(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035 (bsd/kern/kern_xxx.c): reset 5 s later
@@ -198,6 +270,44 @@ class WujiBattery : public IOPMPowerSource {
     int32_t askedPort = -1;      // and what limit_port was then
     uint8_t qtiIds = 1;  // wuji: ShengBattmgr.h qti_ids, kept across the codec's re-inits as sheng keeps sdpLimit
     ShengAdspChannel *channel = nullptr;
+    IONotifier *pmNotifier = nullptr;
+    // Policy & charge control state (work-loop owned).
+    uint32_t sessionEpoch = 0;
+    uint32_t policySeenGen = 0;
+    uint32_t savedInitChgLimUa = 0;       // prop 10 observed before first modification
+    uint32_t sessionMaxChgUa = 0;         // prop 11 observed in current GLINK session
+    uint32_t sessionCurChgLimUa = 0;      // latest prop 10 observed in current GLINK session
+    bool sessionMaxValid = false;
+    bool sessionLimValid = false;
+    bool savedInitCtrlValid = false;
+    uint8_t savedInitCtrlEn = 1u;
+    uint8_t savedInitCtrlEnd = 100u;
+    uint8_t savedInitCtrlDelta = (uint8_t)kChargeUnlimitedDelta;
+    uint8_t ctrlDesiredTarget = 100u, ctrlDesiredDelta = (uint8_t)kChargeUnlimitedDelta;
+    uint32_t currDesiredUa = 0;
+    uint32_t ctrlFailCount = 0, currFailCount = 0;
+    uint64_t ctrlNextRetryNs = 0, currNextRetryNs = 0;
+    bool chgCtrlModified = false;
+    bool bypassCurrLowered = false;
+    uint32_t bypassRestartCount = 0;
+    uint64_t lastBypassRestartNs = 0;
+    uint32_t bypassStatus = BypassOff;
+    uint32_t ctrlStatus = CtrlIdle;
+    // Early PM shutdown/restart restore state machine (work-loop owned).
+    enum SdPhase : uint8_t {
+        SdNone = 0,
+        SdDrain = 1,
+        SdRestoreCurr = 2,
+        SdReadbackCurr = 3,
+        SdRestoreCtrl = 4,
+        SdReadbackCtrl = 5,
+        SdDone = 6,
+    };
+    SdPhase sdPhase = SdNone;
+    uint64_t sdDeadlineNs = 0;
+    uint8_t sdCurrRetries = 0;
+    uint8_t sdCtrlRetries = 0;
+    bool sdCtrlReadbackTried = false;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     struct wuji_cell cell = {};                 // the last cycle's, and when it ended; 0: it lacked a part, or the channel went. With ringLock
     uint64_t cellAt = 0;
@@ -205,12 +315,14 @@ class WujiBattery : public IOPMPowerSource {
     // For the sleep's judgement only. The codec takes a question's answer by its name; one that was given up on may still come, and is then taken for
     // the next question's of that name. So the answers still owed are counted, and a reading taken while another was owed is in doubt.
     struct {uint32_t opcode, property, count;} owed[BmFields] = {};
-    uint32_t doubted = 0;
-    static constexpr uint32_t kCellFields = 1u << BmCapacity | 1u << BmGauge1Remaining | 1u << BmGauge1Full | 1u << BmGauge2Remaining |
-                                            1u << BmGauge2Full | 1u << BmVoltage | 1u << BmTemperature | 1u << BmUsbOnline;
+    uint64_t doubted = 0;
+    static constexpr uint64_t kCellFields = 1ull << BmCapacity | 1ull << BmGauge1Remaining | 1ull << BmGauge1Full | 1ull << BmGauge2Remaining |
+                                            1ull << BmGauge2Full | 1ull << BmVoltage | 1ull << BmTemperature | 1ull << BmUsbOnline;
     void questionSent(const uint8_t *out) {
         if (!bm.in_flight) return;              // it was a setting
-        auto &o = owed[bm.cursor];
+        const uint8_t fld = (bm.readback_field != 0xffu) ? bm.readback_field : bm.cursor;
+        if (fld >= BmFields) return;
+        auto &o = owed[fld];
         memcpy(&o.opcode, out + 8, 4);
         memcpy(&o.property, out + 16, 4);
         o.count++;
@@ -220,11 +332,12 @@ class WujiBattery : public IOPMPowerSource {
         if (length < sizeof w) return;
         memcpy(w, data, sizeof w);
         if (w[0] != SHENG_BATTMGR_OWNER || w[1] != SHENG_BATTMGR_TYPE_REQUEST) return;
+        const uint8_t activeFld = (bm.readback_field != 0xffu) ? bm.readback_field : bm.cursor;
         for (unsigned i = 0; i < BmFields; ++i) {
             auto &o = owed[i];
             if (!o.count || o.opcode != w[2] || o.property != w[3]) continue;
             o.count--;
-            if (bm.in_flight && bm.cursor == i) doubted = o.count ? doubted | 1u << i : doubted & ~(1u << i);
+            if (bm.in_flight && activeFld == i) doubted = o.count ? doubted | 1ull << i : doubted & ~(1ull << i);
             return;
         }
     }
@@ -236,11 +349,26 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_init(&bm);
         bm.sdp_limit_ua = sdpLimit;
         bm.qti_ids = qtiIds;
+        sessionEpoch++;
+        sessionMaxValid = false;
+        sessionLimValid = false;
+        sessionMaxChgUa = 0;
+        sessionCurChgLimUa = 0;
+        currFailCount = 0;
+        ctrlFailCount = 0;
+        currNextRetryNs = 0;
+        ctrlNextRetryNs = 0;
+        bypassRestartCount = 0;
+        bypassStatus = __atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE) ? BypassPending : BypassOff;
+        ctrlStatus = (__atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE) >= kChargeLimitMin &&
+                      __atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE) < kChargeLimitMax) ? CtrlPending : CtrlIdle;
+        __atomic_store_n(&gBypassActive, 0u, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         memset(owed, 0, sizeof owed);           // what the old connection owed does not come any more
         doubted = 0;
 #endif
         __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);
+        publishTelemetrySnap(nullptr);
     }
     // At the end of a cycle, whose unanswered fields are not valid any more, and after the statistics words.
     // Not after a drop (dspState, another thread) that the work loop has not answered with resetCodec: these values are from before it.
@@ -316,20 +444,543 @@ class WujiBattery : public IOPMPowerSource {
         uint32_t asked = 1;
         return __atomic_compare_exchange_n(&gQuiet, &asked, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || asked;
     }
+    static uint64_t backoffNs(uint32_t fails, uint64_t maxNs) {
+        if (!fails) return 0;
+        uint32_t shift = fails > 5u ? 5u : (fails - 1u);
+        uint64_t d = kRetryBaseNs << shift;
+        return d > maxNs ? maxNs : d;
+    }
+    bool sessionFresh() const {
+        if (!wasUp || bm.cycles_done == 0 || __atomic_load_n(&channelLost, __ATOMIC_ACQUIRE) != 0u) return false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!cellSure()) return false;
+#endif
+        return true;
+    }
+    bool freshCap(const ShengBatterySnapshot &s) const {
+        if (!s.charge_known) return false;
+        const bool g = ((bm.valid >> BmGauge1Remaining) & 1ull) && ((bm.valid >> BmGauge1Full) & 1ull) &&
+                       ((bm.valid >> BmGauge2Remaining) & 1ull) && ((bm.valid >> BmGauge2Full) & 1ull);
+        return g || (((bm.valid >> BmCapacity) & 1ull) != 0);
+    }
+    uint32_t restoreCurrUa() const {
+        if (savedInitChgLimUa >= 1000000u && sessionMaxValid && sessionMaxChgUa >= 1000000u)
+            return savedInitChgLimUa < sessionMaxChgUa ? savedInitChgLimUa : sessionMaxChgUa;
+        if (savedInitChgLimUa >= 1000000u) return savedInitChgLimUa;
+        if (sessionMaxValid && sessionMaxChgUa >= 1000000u) return sessionMaxChgUa;
+        return 0u;
+    }
+    void restoreCtrlParams(uint8_t &en, uint8_t &target, uint8_t &delta) const {
+        if (savedInitCtrlValid) {
+            en = savedInitCtrlEn ? 1u : 0u;
+            target = savedInitCtrlEnd;
+            delta = savedInitCtrlDelta;
+        } else {
+            en = 1u;
+            target = 100u;
+            delta = (uint8_t)kChargeUnlimitedDelta;
+        }
+        if (target < kChargeLimitMin) target = (uint8_t)kChargeLimitMin;
+        if (target > kChargeLimitMax) target = (uint8_t)kChargeLimitMax;
+        if (delta < 1u) delta = (uint8_t)kChargeUnlimitedDelta;
+        if (delta > 50u) delta = 50u;
+    }
+    bool sendNextLocked(uint32_t timeoutMs) {
+        uint8_t out[SHENG_BATTMGR_REQUEST_BYTES];
+        const uint32_t n = sheng_battmgr_next(&bm, out);
+        if (!n) return false;
+        const bool wasCurr = bm.chg_curr_in_flight != 0u;
+        const bool wasCtrl = bm.chg_ctrl_in_flight != 0u;
+        if (sheng_adsp_send(channel, out, n) != 0) {
+            native_battery_stats[15] = native_battery_stats[15] + 1;
+            sheng_battmgr_send_failed(&bm);
+            const uint64_t now = uptimeNs();
+            if (wasCurr) {
+                currFailCount++;
+                const bool restoring = (bm.chg_curr_if_ua >= 1000000u);
+                currNextRetryNs = now + backoffNs(currFailCount, restoring ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+                __atomic_store_n(&gLastPmicRc, -5, __ATOMIC_RELEASE);
+            } else if (wasCtrl) {
+                ctrlFailCount++;
+                const bool restoring = (bm.chg_ctrl_if_target >= 100u);
+                ctrlNextRetryNs = now + backoffNs(ctrlFailCount, restoring ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+                __atomic_store_n(&gLastPmicRc, -5, __ATOMIC_RELEASE);
+            }
+            return false;
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        questionSent(out);
+#endif
+        request->setTimeoutMS(timeoutMs);
+        return true;
+    }
+    // Re-validate queued policy writes right before emitting on the wire (P0-4).
+    void validatePendingWritesBeforeSend() {
+        if (!bm.chg_curr_due && !bm.chg_ctrl_due) return;
+        ShengBatterySnapshot snap;
+        sheng_battmgr_snapshot(&bm, &snap);
+        const uint32_t curGen = __atomic_load_n(&gPolicyGen, __ATOMIC_ACQUIRE);
+        const bool fresh = sessionFresh();
+        const bool freshUsb = fresh && (((bm.valid >> BmUsbOnline) & 1ull) != 0);
+        const bool acOnline = freshUsb && snap.external;
+        const bool capOk = fresh && freshCap(snap) && (snap.percent > kBypassMinSoc);
+        const uint32_t bypassReq = __atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE);
+        bool needReconcile = false;
+
+        if (bm.chg_curr_due) {
+            const uint32_t restUa = restoreCurrUa();
+            const bool isLowering = (restUa == 0u) || (bm.chg_curr_ua < restUa);
+            if (isLowering &&
+                (bm.chg_curr_gen != curGen || !bypassReq || !acOnline || !capOk ||
+                 __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u)) {
+                sheng_battmgr_cancel_chg_current(&bm);
+                needReconcile = true;
+            }
+        }
+        if (bm.chg_ctrl_due) {
+            if (bm.chg_ctrl_target_soc < kChargeLimitMin || bm.chg_ctrl_target_soc > kChargeLimitMax) {
+                sheng_battmgr_cancel_chg_ctrl(&bm);
+                needReconcile = true;
+            } else if (bm.chg_ctrl_target_soc < kChargeLimitMax &&
+                       (bm.chg_ctrl_gen != curGen || !fresh ||
+                        __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u)) {
+                sheng_battmgr_cancel_chg_ctrl(&bm);
+                needReconcile = true;
+            }
+        }
+        if (needReconcile && __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) == 0u) {
+            reconcileChargeControl(snap);
+        }
+    }
+    void stepShutdownRestore() {
+        if (sdPhase == SdNone) {
+            sdPhase = SdDrain;
+            sdDeadlineNs = uptimeNs() + (uint64_t)kShutdownDeadlineMs * 1000000ull;
+            sdCurrRetries = 0;
+            sdCtrlRetries = 0;
+            sdCtrlReadbackTried = false;
+            sheng_battmgr_cancel_chg_current(&bm);
+            sheng_battmgr_cancel_chg_ctrl(&bm);
+            bm.limit_due = 0;
+            bm.readback_mask = 0;
+            bm.cursor = 0xffu;
+            bm.refresh_wanted = 0;
+            refresh->cancelTimeout();
+        }
+        if (sdPhase == SdDone) return;
+        if (!wasUp || uptimeNs() >= sdDeadlineNs) {
+            sdPhase = SdDone;
+        }
+        if (sdPhase != SdDone && sheng_battmgr_busy(&bm)) return;
+
+        for (;;) {
+            if (sdPhase == SdDrain) {
+                sdPhase = SdRestoreCurr;
+            }
+            if (sdPhase == SdRestoreCurr) {
+                if (!bypassCurrLowered) {
+                    sdPhase = SdRestoreCtrl;
+                } else {
+                    const uint32_t targetUa = restoreCurrUa();
+                    if (targetUa < 1000000u || sdCurrRetries >= 3u) {
+                        sdPhase = SdRestoreCtrl;
+                    } else {
+                        sdCurrRetries++;
+                        sheng_battmgr_set_chg_current(&bm, targetUa, ++policySeenGen);
+                        sdPhase = SdReadbackCurr;
+                        if (sendNextLocked(kShutdownReqMs)) return;
+                        sdPhase = SdRestoreCurr;
+                        continue;
+                    }
+                }
+            }
+            if (sdPhase == SdReadbackCurr) {
+                const uint32_t targetUa = restoreCurrUa();
+                const uint32_t tolUa = targetUa > 100000u ? targetUa - 100000u : targetUa;
+                const bool prop10Valid = ((bm.valid >> BmThermalLevel) & 1ull) != 0;
+                if (!bm.chg_curr_needs_readback && prop10Valid &&
+                    bm.value[BmThermalLevel] >= (int32_t)tolUa) {
+                    bypassCurrLowered = false;
+                    const uint32_t qMask = (chgCtrlModified ? 1u : 0u);
+                    __atomic_store_n(&gQuiesceRestoreNeeded, qMask, __ATOMIC_RELEASE);
+                    sdPhase = SdRestoreCtrl;
+                } else if (bm.chg_curr_needs_readback) {
+                    bm.readback_mask = 0;
+                    sheng_battmgr_request_readback(&bm, 1ull << BmThermalLevel);
+                    if (sendNextLocked(kShutdownReqMs)) return;
+                    sdPhase = SdRestoreCurr;
+                    continue;
+                } else {
+                    sdPhase = SdRestoreCurr;
+                    continue;
+                }
+            }
+            if (sdPhase == SdRestoreCtrl) {
+                if (!chgCtrlModified || sdCtrlRetries >= 3u) {
+                    sdPhase = SdDone;
+                } else {
+                    uint8_t en = 1u, target = 100u, delta = (uint8_t)kChargeUnlimitedDelta;
+                    restoreCtrlParams(en, target, delta);
+                    sdCtrlRetries++;
+                    sdCtrlReadbackTried = false;
+                    sheng_battmgr_set_chg_ctrl(&bm, en, target, delta, ++policySeenGen);
+                    sdPhase = SdReadbackCtrl;
+                    if (sendNextLocked(kShutdownReqMs)) return;
+                    sdPhase = SdRestoreCtrl;
+                    continue;
+                }
+            }
+            if (sdPhase == SdReadbackCtrl) {
+                uint8_t en = 1u, target = 100u, delta = (uint8_t)kChargeUnlimitedDelta;
+                restoreCtrlParams(en, target, delta);
+                if (bm.qti_ids && bm.chg_ctrl_needs_readback && !sdCtrlReadbackTried) {
+                    sdCtrlReadbackTried = true;
+                    bm.readback_mask = 0;
+                    sheng_battmgr_request_readback(&bm, 1ull << BmChgCtrlEnd);
+                    if (sendNextLocked(kShutdownReqMs)) return;
+                }
+                const bool prop26Valid = ((bm.valid >> BmChgCtrlEnd) & 1ull) != 0;
+                const bool readbackOk = prop26Valid && (bm.value[BmChgCtrlEnd] == (int32_t)target);
+                const bool ackFallbackOk = !prop26Valid && (!bm.qti_ids || sdCtrlReadbackTried) &&
+                                           bm.chg_ctrl_acked_valid && bm.chg_ctrl_acked_target == target;
+                if (readbackOk || ackFallbackOk) {
+                    chgCtrlModified = false;
+                    const uint32_t qMask = (bypassCurrLowered ? 2u : 0u);
+                    __atomic_store_n(&gQuiesceRestoreNeeded, qMask, __ATOMIC_RELEASE);
+                    sdPhase = SdDone;
+                } else {
+                    sdPhase = SdRestoreCtrl;
+                    continue;
+                }
+            }
+            if (sdPhase == SdDone) {
+                const uint32_t rem = (chgCtrlModified ? 1u : 0u) | (bypassCurrLowered ? 2u : 0u);
+                __atomic_store_n(&gQuiesceRestoreNeeded, rem, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBypassActive, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gQuiet, 2u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gShutdownMaskRemaining, rem, __ATOMIC_RELEASE);
+                __atomic_store_n(&gShutdownState,
+                                 rem == 0u ? (uint32_t)ShutdownDone : (uint32_t)ShutdownFailed,
+                                 __ATOMIC_RELEASE);
+                publishTelemetrySnap(nullptr);
+                return;
+            }
+        }
+    }
     void pump() {
+        if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) {
+            stepShutdownRestore();
+            return;
+        }
         if (!wasUp) return;
-        if (bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (sheng_battmgr_busy(&bm)) return;
         if (quiet()) return;
         // wuji: without usb-sdp-ma no limit goes out at all; the codec still asks for 1.5 A on a charging downstream port (CDP).
         if (!sdpLimit) bm.limit_due = 0;
-        uint8_t out[SHENG_BATTMGR_REQUEST_BYTES];
-        const uint32_t n = sheng_battmgr_next(&bm, out);
-        if (!n) return;
-        if (sheng_adsp_send(channel, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        else questionSent(out);
-#endif
-        request->setTimeoutMS(kRequestMs);
+        validatePendingWritesBeforeSend();
+        (void)sendNextLocked(kRequestMs);
+    }
+    void publishTelemetrySnap(const ShengBatterySnapshot *snapPtr) {
+        if (!gSnapLock) return;
+        ShengBatterySnapshot localSnap;
+        if (!snapPtr) {
+            sheng_battmgr_snapshot(&bm, &localSnap);
+            snapPtr = &localSnap;
+        }
+        const ShengBatterySnapshot &s = *snapPtr;
+        const int32_t stage = __atomic_load_n(&native_battery_stats[0], __ATOMIC_ACQUIRE);
+        const int32_t usbType = ((bm.valid >> BmUsbType) & 1ull) ? bm.value[BmUsbType] : -1;
+        const int32_t usbMv = ((bm.valid >> BmUsbVoltage) & 1ull) ? bm.value[BmUsbVoltage] / 1000 : -1;
+        const int32_t usbMa = ((bm.valid >> BmUsbCurrent) & 1ull) ? bm.value[BmUsbCurrent] / 1000 : -1;
+        const uint32_t qMask = (chgCtrlModified ? 1u : 0u) | (bypassCurrLowered ? 2u : 0u);
+        const uint32_t bAct = (bypassStatus == BypassCurrLimit || bypassStatus == BypassAtLimit) ? 1u : 0u;
+
+        IOSimpleLockLock(gSnapLock);
+        gBattSnap.seq++;
+        gBattSnap.stage = stage;
+        gBattSnap.pct = s.percent;
+        gBattSnap.mv = s.voltage_mv;
+        gBattSnap.ma = s.current_ma;
+        gBattSnap.tempRaw = s.temperature_valid ? s.temperature : -9990;
+        gBattSnap.tempValid = s.temperature_valid ? 1 : 0;
+        gBattSnap.flags = s.present | (s.external << 1) | (s.charging << 2) | (s.fully_charged << 3) | (bm.enabled << 4);
+        gBattSnap.usbType = usbType;
+        gBattSnap.usbMv = usbMv;
+        gBattSnap.usbMa = usbMa;
+        gBattSnap.limit = __atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE);
+        gBattSnap.bypassReq = __atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE);
+        gBattSnap.bypassAct = bAct;
+        gBattSnap.bypassState = bypassStatus;
+        gBattSnap.ctrlState = ctrlStatus;
+        gBattSnap.chgLimMa = sessionLimValid ? (int32_t)(sessionCurChgLimUa / 1000u) : -1;
+        gBattSnap.chgMaxMa = sessionMaxValid ? (int32_t)(sessionMaxChgUa / 1000u) : -1;
+        gBattSnap.pmicRc = __atomic_load_n(&gLastPmicRc, __ATOMIC_ACQUIRE);
+        gBattSnap.policyGen = __atomic_load_n(&gPolicyGen, __ATOMIC_ACQUIRE);
+        gBattSnap.quiesceMask = qMask;
+        IOSimpleLockUnlock(gSnapLock);
+    }
+    // BALDUR M11: Reconcile firmware-native charge limit (0x48) & bypass charging (0x31 BATT_CHG_CTRL_LIM).
+    // Runs only on the work loop; never blocks and emits zero writes when stock defaults are untouched.
+    void reconcileChargeControl(const ShengBatterySnapshot &s) {
+        if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) return;
+
+        // 1. Update session-fresh readings & capture initial firmware defaults BEFORE first modification.
+        if (((bm.valid >> BmChargeLimitMax) & 1ull) && bm.value[BmChargeLimitMax] >= 1000000) {
+            sessionMaxChgUa = (uint32_t)bm.value[BmChargeLimitMax];
+            sessionMaxValid = true;
+        }
+        if (((bm.valid >> BmThermalLevel) & 1ull) && bm.value[BmThermalLevel] >= 0) {
+            sessionCurChgLimUa = (uint32_t)bm.value[BmThermalLevel];
+            sessionLimValid = true;
+            if (!savedInitChgLimUa && !bypassCurrLowered && bm.value[BmThermalLevel] >= 1000000) {
+                savedInitChgLimUa = (uint32_t)bm.value[BmThermalLevel];
+            }
+        }
+        if (!savedInitCtrlValid && !chgCtrlModified &&
+            ((bm.valid >> BmChgCtrlEnd) & 1ull) &&
+            bm.value[BmChgCtrlEnd] >= (int32_t)kChargeLimitMin &&
+            bm.value[BmChgCtrlEnd] <= (int32_t)kChargeLimitMax) {
+            savedInitCtrlEnd = (uint8_t)bm.value[BmChgCtrlEnd];
+            savedInitCtrlEn = ((bm.valid >> BmChgCtrlEn) & 1ull) ? (bm.value[BmChgCtrlEn] != 0 ? 1u : 0u) : 1u;
+            uint8_t d = (uint8_t)kChargeUnlimitedDelta;
+            if (((bm.valid >> BmChgCtrlStart) & 1ull) &&
+                bm.value[BmChgCtrlStart] >= 0 && bm.value[BmChgCtrlStart] < bm.value[BmChgCtrlEnd]) {
+                int diff = bm.value[BmChgCtrlEnd] - bm.value[BmChgCtrlStart];
+                if (diff >= 1 && diff <= 50) d = (uint8_t)diff;
+            }
+            savedInitCtrlDelta = d;
+            savedInitCtrlValid = true;
+        }
+
+        // 2. React immediately to any policy generation change (replace pending due writes, reset backoff).
+        uint32_t curGen = __atomic_load_n(&gPolicyGen, __ATOMIC_ACQUIRE);
+        if (curGen != policySeenGen) {
+            policySeenGen = curGen;
+            currFailCount = 0;
+            ctrlFailCount = 0;
+            currNextRetryNs = 0;
+            ctrlNextRetryNs = 0;
+            bypassRestartCount = 0;
+            bm.chg_curr_needs_readback = 0u;
+            bm.chg_ctrl_needs_readback = 0u;
+            sheng_battmgr_cancel_chg_current(&bm);
+            sheng_battmgr_cancel_chg_ctrl(&bm);
+        }
+
+        // 3. Require current-session freshness before trusting AC online or SoC.
+        const bool fresh = sessionFresh();
+        const bool freshUsb = fresh && (((bm.valid >> BmUsbOnline) & 1ull) != 0);
+        const bool freshStatus = fresh && (((bm.valid >> BmStatus) & 1ull) != 0);
+        const bool capFresh = fresh && freshCap(s);
+        const bool external = freshUsb && s.external;
+        const int rawStatus = freshStatus ? bm.value[BmStatus] : 0;
+
+        if (!external) {
+            bypassRestartCount = 0;
+        }
+
+        const uint32_t limit = __atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE);
+        uint32_t bypassReq = __atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE);
+
+        // Safety invariant: auto-disengage bypass at critically low SoC (<= 20%).
+        if (bypassReq && capFresh && s.percent <= kBypassMinSoc) {
+            WUJI_LOG("baldur battery: SoC %d%% <= %d%%; auto-disengaging bypass charging\n", s.percent, kBypassMinSoc);
+            __atomic_store_n(&gBypassWanted, 0u, __ATOMIC_RELEASE);
+            curGen = __atomic_add_fetch(&gPolicyGen, 1u, __ATOMIC_ACQ_REL);
+            policySeenGen = curGen;
+            bypassReq = 0u;
+            currFailCount = 0;
+            currNextRetryNs = 0;
+            sheng_battmgr_cancel_chg_current(&bm);
+        }
+
+        // 4. Compute desired charge_limit ceiling (NEVER let bypass overwrite a stricter active charge_limit!).
+        uint8_t baseTarget = 100u;
+        uint8_t baseDelta = (uint8_t)kChargeUnlimitedDelta;
+        uint8_t baseEn = 1u;
+        if (limit >= kChargeLimitMin && limit < kChargeLimitMax) {
+            baseTarget = (uint8_t)limit;
+            baseDelta = (uint8_t)kChargeLimitDelta;
+            baseEn = 1u;
+        } else if (savedInitCtrlValid) {
+            restoreCtrlParams(baseEn, baseTarget, baseDelta);
+        }
+
+        const bool wantBypassHw = (bypassReq != 0u) && external && capFresh && (s.percent > kBypassMinSoc);
+        const uint32_t restUa = restoreCurrUa();
+        const uint64_t now = uptimeNs();
+
+        bool wantLowerCurr = false;
+        bool wantRestoreCurr = false;
+        uint8_t wantEn = baseEn;
+        uint8_t wantTarget = baseTarget;
+        uint8_t wantDelta = baseDelta;
+        uint32_t nextBypassStatus = BypassOff;
+
+        if (!wantBypassHw) {
+            // Unplugged, unknown, low battery (<= 20%), or disabled: ALWAYS prioritize restoring charge current!
+            if (bypassCurrLowered || (sessionLimValid && restUa >= 1000000u && sessionCurChgLimUa < 500000u)) {
+                wantRestoreCurr = true;
+            }
+            nextBypassStatus = bypassReq ? BypassPending : BypassOff;
+        } else {
+            // Bypass wanted on AC with fresh SoC > 20%.
+            if (!sessionMaxValid || restUa < 1000000u) {
+                // Must read prop 10 & 11 first before lowering current; never fake active status.
+                sheng_battmgr_request_readback(&bm, (1ull << BmThermalLevel) | (1ull << BmChargeLimitMax));
+                nextBypassStatus = BypassPending;
+            } else {
+                const bool atStricterLimit = (limit >= kChargeLimitMin && limit < kChargeLimitMax && s.percent >= (int)limit);
+                if (atStricterLimit) {
+                    // Respect active stricter charge limit; restore fast-charge current while held at limit.
+                    if (bypassCurrLowered) wantRestoreCurr = true;
+                    nextBypassStatus = BypassAtLimit;
+                } else if (rawStatus == 4 || s.percent >= 98) {
+                    // Near-full: hold at min(baseTarget, clamped SoC in 50..98) without ever violating charge_limit or <50%.
+                    int holdSoc = (s.percent >= 99) ? 98 : s.percent;
+                    if (holdSoc < (int)kChargeLimitMin) holdSoc = (int)kChargeLimitMin;
+                    if (holdSoc > (int)baseTarget) holdSoc = (int)baseTarget;
+                    wantEn = 1u;
+                    wantTarget = (uint8_t)holdSoc;
+                    wantDelta = (uint8_t)kChargeLimitDelta;
+                    if (bypassCurrLowered) wantRestoreCurr = true;
+                    nextBypassStatus = BypassAtLimit;
+                } else if (rawStatus == 1) {
+                    // Preferred TB323FU bypass (patch 0132): 100 mA fast-charge current keeps 9V/45W USB-C PD up,
+                    // while keeping baseTarget (e.g. 80% charge_limit) intact!
+                    wantLowerCurr = true;
+                    const bool readbackConfirmed = sessionLimValid && !bm.chg_curr_needs_readback &&
+                                                   sessionCurChgLimUa <= kBypassCurrConfirmMaxUa;
+                    const bool ackConfirmed = bm.chg_curr_acked_valid &&
+                                              bm.chg_curr_acked_ua == kBypassCurrentUa &&
+                                              bm.chg_curr_acked_gen == curGen &&
+                                              !bm.chg_curr_needs_readback;
+                    if (readbackConfirmed || ackConfirmed) {
+                        nextBypassStatus = BypassCurrLimit;
+                    } else if (currFailCount > 0u && !bm.chg_curr_in_flight) {
+                        nextBypassStatus = BypassFailed;
+                    } else {
+                        nextBypassStatus = BypassPending;
+                    }
+                } else {
+                    // Plugged in, below limit, not charging: bounded restart attempts so we don't oscillate forever.
+                    if (bypassCurrLowered && bypassRestartCount < kMaxBypassRestarts &&
+                        (!lastBypassRestartNs || now - lastBypassRestartNs >= kBypassRestartCooldownNs)) {
+                        lastBypassRestartNs = now;
+                        bypassRestartCount++;
+                        wantRestoreCurr = true;
+                    }
+                    nextBypassStatus = BypassPending;
+                }
+            }
+        }
+
+        // 5. Execute fast-charge current limit reconciliation (restore ALWAYS has priority over lowering!).
+        if (wantRestoreCurr) {
+            if (restUa < 1000000u) {
+                sheng_battmgr_request_readback(&bm, (1ull << BmThermalLevel) | (1ull << BmChargeLimitMax));
+            } else {
+                const uint32_t tolUa = restUa > 100000u ? restUa - 100000u : restUa;
+                const bool readbackRestored = sessionLimValid && !bm.chg_curr_needs_readback &&
+                                              sessionCurChgLimUa >= tolUa;
+                if (readbackRestored) {
+                    bypassCurrLowered = false;
+                    currFailCount = 0;
+                    currNextRetryNs = 0;
+                    sheng_battmgr_cancel_chg_current(&bm);
+                } else {
+                    if (currDesiredUa != restUa) {
+                        currDesiredUa = restUa;
+                        currFailCount = 0;
+                        currNextRetryNs = 0;
+                        bm.chg_curr_needs_readback = 0u;
+                        sheng_battmgr_cancel_chg_current(&bm);
+                    }
+                    // Never permanently give up restoring: bounded exponential backoff (max 5s).
+                    if (!bm.chg_curr_in_flight && !bm.chg_curr_due && !bm.chg_curr_needs_readback && now >= currNextRetryNs) {
+                        sheng_battmgr_set_chg_current(&bm, restUa, curGen);
+                    }
+                }
+            }
+        } else if (wantLowerCurr) {
+            const bool readbackLow = sessionLimValid && !bm.chg_curr_needs_readback &&
+                                     sessionCurChgLimUa <= kBypassCurrConfirmMaxUa;
+            if (readbackLow) {
+                bypassCurrLowered = true;
+                currFailCount = 0;
+                currNextRetryNs = 0;
+                sheng_battmgr_cancel_chg_current(&bm);
+            } else {
+                if (currDesiredUa != kBypassCurrentUa) {
+                    currDesiredUa = kBypassCurrentUa;
+                    currFailCount = 0;
+                    currNextRetryNs = 0;
+                    bm.chg_curr_needs_readback = 0u;
+                    sheng_battmgr_cancel_chg_current(&bm);
+                }
+                if (!bm.chg_curr_in_flight && !bm.chg_curr_due && !bm.chg_curr_needs_readback && now >= currNextRetryNs) {
+                    sheng_battmgr_set_chg_current(&bm, kBypassCurrentUa, curGen);
+                    bypassCurrLowered = true;
+                }
+            }
+        } else {
+            sheng_battmgr_cancel_chg_current(&bm);
+        }
+
+        // 6. Execute charge control threshold reconciliation (0x48), strictly clamped to [50, 100].
+        if (wantTarget < kChargeLimitMin) wantTarget = (uint8_t)kChargeLimitMin;
+        if (wantTarget > kChargeLimitMax) wantTarget = (uint8_t)kChargeLimitMax;
+
+        const bool isRestoringCtrl = (limit == 0u || limit >= kChargeLimitMax) && (wantTarget >= baseTarget) && !wantBypassHw;
+        const bool needCtrlWrite = chgCtrlModified || (wantTarget < kChargeLimitMax);
+        uint32_t nextCtrlStatus = CtrlIdle;
+        if (needCtrlWrite) {
+            if (ctrlDesiredTarget != wantTarget || ctrlDesiredDelta != wantDelta) {
+                ctrlDesiredTarget = wantTarget;
+                ctrlDesiredDelta = wantDelta;
+                ctrlFailCount = 0;
+                ctrlNextRetryNs = 0;
+                bm.chg_ctrl_needs_readback = 0u;
+                sheng_battmgr_cancel_chg_ctrl(&bm);
+            }
+            const bool prop26Valid = ((bm.valid >> BmChgCtrlEnd) & 1ull) != 0;
+            const bool readbackMatched = prop26Valid && !bm.chg_ctrl_needs_readback &&
+                                         bm.value[BmChgCtrlEnd] == (int32_t)wantTarget;
+            const bool ackMatched = bm.chg_ctrl_acked_valid &&
+                                    bm.chg_ctrl_acked_enable == wantEn &&
+                                    bm.chg_ctrl_acked_target == wantTarget &&
+                                    bm.chg_ctrl_acked_delta == wantDelta &&
+                                    bm.chg_ctrl_acked_gen == curGen &&
+                                    !bm.chg_ctrl_needs_readback;
+            if (readbackMatched || (!prop26Valid && ackMatched)) {
+                ctrlFailCount = 0;
+                ctrlNextRetryNs = 0;
+                sheng_battmgr_cancel_chg_ctrl(&bm);
+                if (isRestoringCtrl) chgCtrlModified = false;
+                nextCtrlStatus = (wantTarget < kChargeLimitMax) ? CtrlConfirmed : CtrlIdle;
+            } else {
+                if (!bm.chg_ctrl_in_flight && !bm.chg_ctrl_due && !bm.chg_ctrl_needs_readback && now >= ctrlNextRetryNs) {
+                    sheng_battmgr_set_chg_ctrl(&bm, wantEn, wantTarget, wantDelta, curGen);
+                    chgCtrlModified = true;
+                }
+                nextCtrlStatus = (ctrlFailCount > 0u && !bm.chg_ctrl_in_flight) ? CtrlFailed : CtrlPending;
+            }
+        } else {
+            sheng_battmgr_cancel_chg_ctrl(&bm);
+            nextCtrlStatus = CtrlIdle;
+        }
+
+        // 7. Publish honest status & quiesce restore mask.
+        bypassStatus = nextBypassStatus;
+        ctrlStatus = nextCtrlStatus;
+        const bool confirmedBypass = (bypassStatus == BypassCurrLimit || bypassStatus == BypassAtLimit);
+        __atomic_store_n(&gBypassActive, confirmedBypass ? 1u : 0u, __ATOMIC_RELEASE);
+        const uint32_t qMask = (chgCtrlModified ? 1u : 0u) | (bypassCurrLowered ? 2u : 0u);
+        __atomic_store_n(&gQuiesceRestoreNeeded, qMask, __ATOMIC_RELEASE);
+        if (bm.chg_curr_result != 0) __atomic_store_n(&gLastPmicRc, bm.chg_curr_result, __ATOMIC_RELEASE);
+        else if (bm.chg_ctrl_result != 0) __atomic_store_n(&gLastPmicRc, bm.chg_ctrl_result, __ATOMIC_RELEASE);
+        else if (bm.chg_curr_sets || bm.chg_ctrl_sets) __atomic_store_n(&gLastPmicRc, 0, __ATOMIC_RELEASE);
+        publishTelemetrySnap(&s);
     }
     void number(const char *key, int64_t value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
@@ -345,8 +996,9 @@ class WujiBattery : public IOPMPowerSource {
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
-        native_battery_raw[7] = (int32_t)bm.valid;
+        native_battery_raw[7] = (int32_t)(bm.valid & 0xffffffffull);
         native_battery_raw[8] = bm.last_timeout;
+        native_battery_raw[9] = (int32_t)(bm.valid >> 32);
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
@@ -458,9 +1110,15 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_snapshot(&bm, &s);
         // wuji: the firmware says "charging" whenever the input is on. On a computer's port (4.4 W) a busy system takes more than that and
         // the cell runs down: then this is "plugged in, not charging". Averaged over about four readings, with a gap, so that it does not flicker.
-        if ((bm.valid >> BmCurrent) & 1) gCharge = (gCharge * 3 + s.current_ma) / 4;
+        if ((bm.valid >> BmCurrent) & 1ull) gCharge = (gCharge * 3 + s.current_ma) / 4;
         gDraining = gDraining ? gCharge < 50 : gCharge < -150;
-        s.charging = s.charging && !gDraining;
+        reconcileChargeControl(s);
+        const bool bypassNow = __atomic_load_n(&gBypassActive, __ATOMIC_ACQUIRE) != 0u;
+        const uint32_t curLimit = __atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE);
+        const bool idleCell = s.current_ma >= -300 && s.current_ma <= 300;
+        const bool heldAtLimit = s.external && curLimit >= kChargeLimitMin && curLimit < kChargeLimitMax &&
+                                 s.charge_known && s.percent >= (int)curLimit && idleCell;
+        s.charging = s.charging && !gDraining && !(bypassNow && s.external && idleCell) && !heldAtLimit;
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
@@ -525,6 +1183,7 @@ class WujiBattery : public IOPMPowerSource {
             WUJI_LOG("wuji battery: published: %d%%, %d mV, %d mA, %s\n", s.percent, s.voltage_mv, s.current_ma,
                   s.external ? (s.charging ? "charging" : "plugged in") : "on battery");
         }
+        publishTelemetrySnap(&s);
         updateStatus();
     }
     void counters() {
@@ -547,8 +1206,10 @@ class WujiBattery : public IOPMPowerSource {
         }
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
-        // The current as the snapshot has it: positive while the cell takes charge.
-        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, s.charge_known && s.temperature_valid && cellSure(),
+        // The current as the snapshot has it: positive while the cell takes charge; widen before negation to avoid UB on INT32_MIN.
+        const int64_t rawCurr = (int64_t)v[1];
+        const int32_t curMa = (rawCurr >= -50000000ll && rawCurr <= 50000000ll) ? (int32_t)(-rawCurr / 1000ll) : 0;
+        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, curMa, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, s.charge_known && s.temperature_valid && cellSure(),
                                      connection};
         wuji_pmic_power(&p);
     }
@@ -633,6 +1294,17 @@ class WujiBattery : public IOPMPowerSource {
         const bool woke = __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) == 3;
         if (!woke) {self->takeAsk(); self->takeLimit();}
 #endif
+        if (self->wasUp && self->bm.cycles_done > 0 &&
+            __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&gPolicyGen, __ATOMIC_ACQUIRE) != self->policySeenGen) {
+            ShengBatterySnapshot snap;
+            sheng_battmgr_snapshot(&self->bm, &snap);
+            self->reconcileChargeControl(snap);
+            self->pump();
+        }
+        if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) {
+            self->pump();
+        }
         for (;;) {
             uint8_t data[kMessage];
             uint32_t length = 0;
@@ -649,8 +1321,45 @@ class WujiBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             self->answerCame(data, length);
 #endif
+            const bool wasCurr = self->bm.chg_curr_in_flight != 0u;
+            const bool wasCtrl = self->bm.chg_ctrl_in_flight != 0u;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
-            if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
+            if (result == BmAnswer || result == BmCycleDone) {
+                self->request->cancelTimeout();
+                const uint64_t now = uptimeNs();
+                if (wasCurr && !self->bm.chg_curr_in_flight) {
+                    if (self->bm.chg_curr_result != 0) {
+                        self->currFailCount++;
+                        const bool rest = self->bm.chg_curr_if_ua >= 1000000u;
+                        self->currNextRetryNs = now + backoffNs(self->currFailCount, rest ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+                        __atomic_store_n(&gLastPmicRc, self->bm.chg_curr_result, __ATOMIC_RELEASE);
+                    } else if (self->bm.chg_curr_acked_valid) {
+                        self->currFailCount = 0;
+                        self->currNextRetryNs = 0;
+                    }
+                }
+                if (wasCtrl && !self->bm.chg_ctrl_in_flight) {
+                    if (self->bm.chg_ctrl_result != 0) {
+                        self->ctrlFailCount++;
+                        const bool rest = self->bm.chg_ctrl_if_target >= 100u;
+                        self->ctrlNextRetryNs = now + backoffNs(self->ctrlFailCount, rest ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+                        __atomic_store_n(&gLastPmicRc, self->bm.chg_ctrl_result, __ATOMIC_RELEASE);
+                    } else if (self->bm.chg_ctrl_acked_valid) {
+                        self->ctrlFailCount = 0;
+                        self->ctrlNextRetryNs = 0;
+                    }
+                }
+                if (result == BmAnswer && self->wasUp && self->bm.cycles_done > 0 &&
+                    __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) == 0u &&
+                    (wasCurr || wasCtrl ||
+                     ((self->bm.valid >> BmThermalLevel) & 1ull) ||
+                     ((self->bm.valid >> BmChargeLimitMax) & 1ull) ||
+                     ((self->bm.valid >> BmChgCtrlEnd) & 1ull))) {
+                    ShengBatterySnapshot snap;
+                    sheng_battmgr_snapshot(&self->bm, &snap);
+                    self->reconcileChargeControl(snap);
+                }
+            }
             self->handle(result);
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -663,21 +1372,92 @@ class WujiBattery : public IOPMPowerSource {
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         WujiBattery *self = OSDynamicCast(WujiBattery, owner);
         if (!self || !self->wasUp) return;
+        const bool wasCurr = self->bm.chg_curr_in_flight != 0u;
+        const bool wasCtrl = self->bm.chg_ctrl_in_flight != 0u;
         const uint32_t before = self->bm.cycles_done;
         sheng_battmgr_timeout(&self->bm);
+        const uint64_t now = uptimeNs();
+        if (wasCurr) {
+            self->currFailCount++;
+            const bool rest = self->bm.chg_curr_if_ua >= 1000000u;
+            self->currNextRetryNs = now + backoffNs(self->currFailCount, rest ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+            __atomic_store_n(&gLastPmicRc, -60, __ATOMIC_RELEASE);
+        } else if (wasCtrl) {
+            self->ctrlFailCount++;
+            const bool rest = self->bm.chg_ctrl_if_target >= 100u;
+            self->ctrlNextRetryNs = now + backoffNs(self->ctrlFailCount, rest ? kRetryMaxRestoreNs : kRetryMaxNormalNs);
+            __atomic_store_n(&gLastPmicRc, -60, __ATOMIC_RELEASE);
+        }
+        if ((wasCurr || wasCtrl) && self->bm.cycles_done > 0 &&
+            __atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) == 0u) {
+            ShengBatterySnapshot snap;
+            sheng_battmgr_snapshot(&self->bm, &snap);
+            self->reconcileChargeControl(snap);
+        }
         self->handle(self->bm.cycles_done != before ? BmCycleDone : BmAnswer);
     }
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         WujiBattery *self = OSDynamicCast(WujiBattery, owner);
         if (!self || !self->wasUp) return;
+        if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) return;
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
         sender->setTimeoutMS(gGuardFast ? kLowRefreshMs : kRefreshMs);   // wuji b11: every 10 s while low on battery power
+    }
+    static IOReturn pmShutdownHandler(void *target, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+        if (messageType != kIOMessageSystemWillPowerOff && messageType != kIOMessageSystemWillRestart) {
+            return kIOReturnSuccess;
+        }
+        WujiBattery *self = static_cast<WujiBattery *>(target);
+        if (self) {
+            self->runShutdownRestore(messageType == kIOMessageSystemWillPowerOff ? "PowerOff" : "Restart");
+        }
+        return kIOReturnSuccess;
     }
 
 public:
     void poke() {inbox->interruptOccurred(nullptr, nullptr, 0);}
     bool up() {return __atomic_load_n(&channelUp, __ATOMIC_ACQUIRE);}
+    // Early schedulable PM shutdown/restart restore: freezes new policy writes and dispatches onto
+    // the original WujiBattery work loop to drain in-flight GLINK traffic, serially restore saved
+    // charge limits, and confirm readback within a bounded deadline.
+    void runShutdownRestore(const char *reason) {
+        uint32_t expected = ShutdownIdle;
+        if (!__atomic_compare_exchange_n(&gShutdownState, &expected, (uint32_t)ShutdownRequested,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        const uint32_t initMask = __atomic_load_n(&gQuiesceRestoreNeeded, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gShutdownRequested, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gPolicyGen, 1u, __ATOMIC_ACQ_REL);
+        WUJI_LOG("baldur battery: PM %s restore start (mask=0x%x up=%u)\n", reason, initMask, up() ? 1u : 0u);
+
+        if (!up()) {
+            __atomic_store_n(&gQuiet, 2u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gShutdownMaskRemaining, initMask, __ATOMIC_RELEASE);
+            __atomic_store_n(&gShutdownState, initMask == 0u ? (uint32_t)ShutdownDone : (uint32_t)ShutdownFailed, __ATOMIC_RELEASE);
+            return;
+        }
+
+        poke();
+        const uint64_t deadline = uptimeNs() + (uint64_t)kShutdownDeadlineMs * 1000000ull;
+        while (uptimeNs() < deadline) {
+            const uint32_t st = __atomic_load_n(&gShutdownState, __ATOMIC_ACQUIRE);
+            if (st == ShutdownDone || st == ShutdownFailed) break;
+            if (!up()) break;
+            IOSleep(10);
+        }
+        uint32_t st = __atomic_load_n(&gShutdownState, __ATOMIC_ACQUIRE);
+        if (st == ShutdownRequested) {
+            const uint32_t rem = __atomic_load_n(&gQuiesceRestoreNeeded, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gQuiet, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gShutdownMaskRemaining, rem, __ATOMIC_RELEASE);
+            __atomic_store_n(&gShutdownState, rem == 0u ? (uint32_t)ShutdownDone : (uint32_t)ShutdownFailed, __ATOMIC_RELEASE);
+            st = __atomic_load_n(&gShutdownState, __ATOMIC_ACQUIRE);
+        }
+        WUJI_LOG("baldur battery: PM %s restore finished (state=%u remaining_mask=0x%x)\n",
+                 reason, st, __atomic_load_n(&gQuiesceRestoreNeeded, __ATOMIC_ACQUIRE));
+    }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     uint64_t lastCell(struct wuji_cell *c) {
         IOSimpleLockLock(ringLock);
@@ -695,16 +1475,25 @@ public:
         uint32_t qti = 1;
         PE_parse_boot_argn("wuji-battery-qti", &qti, sizeof qti);
         qtiIds = qti != 0;
+        uint32_t limitArg = 0;
+        if (PE_parse_boot_argn("baldur-charge-limit", &limitArg, sizeof limitArg)) {
+            if (limitArg == 0u || (limitArg >= kChargeLimitMin && limitArg <= kChargeLimitMax)) {
+                __atomic_store_n(&gChargeLimit, limitArg, __ATOMIC_RELEASE);
+                WUJI_LOG("baldur battery: boot-arg baldur-charge-limit=%u\n", limitArg);
+            }
+        }
         resetCodec();
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
+        if (!gSnapLock) gSnapLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &WujiBattery::inboxAction);
         request = IOTimerEventSource::timerEventSource(this, &WujiBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &WujiBattery::refreshAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || loop->addEventSource(inbox) != kIOReturnSuccess ||
+        if (!loop || !ringLock || !gSnapLock || !inbox || !request || !refresh || loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess)
             return false;
         native_battery_stats[0] = 1;
+        publishTelemetrySnap(nullptr);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         wuji_pmic_start();
         __atomic_store_n(&gInbox, inbox, __ATOMIC_RELEASE);
@@ -723,6 +1512,9 @@ public:
         // The channel may have come up (dspState) before `channel` was set, when inboxAction returned without consuming the event:
         // look again now (channelChanged is still set in that case; otherwise the action only drains the empty ring).
         poke();
+        if (IOService::getPMRootDomain()) {
+            pmNotifier = registerPrioritySleepWakeInterest(&WujiBattery::pmShutdownHandler, this, nullptr);
+        }
         __atomic_store_n(&gBattery, this, __ATOMIC_RELEASE);
         return true;
     }
@@ -817,3 +1609,148 @@ extern "C" void wuji_battery_wake(void) {
     if (WujiBattery *battery = __atomic_load_n(&gBattery, __ATOMIC_ACQUIRE)) battery->poke();
 }
 #endif
+
+// ---- BALDUR M11 Charge Control, Bypass Charging & Telemetry C API ----
+extern "C" int baldur_battery_get_charge_limit(void) {
+    return (int)__atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int baldur_battery_set_charge_limit(int value) {
+    if (value != 0 && (value < (int)kChargeLimitMin || value > (int)kChargeLimitMax)) {
+        return EINVAL;
+    }
+    if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+    __atomic_store_n(&gChargeLimit, (uint32_t)value, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gPolicyGen, 1u, __ATOMIC_ACQ_REL);
+    WUJI_LOG("baldur battery: charge_limit=%d\n", value);
+    if (WujiBattery *battery = __atomic_load_n(&gBattery, __ATOMIC_ACQUIRE)) {
+        battery->poke();
+    }
+    return 0;
+}
+
+extern "C" int baldur_battery_get_bypass_charge(void) {
+    return (int)__atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int baldur_battery_set_bypass_charge(int value) {
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    if (__atomic_load_n(&gShutdownRequested, __ATOMIC_ACQUIRE) != 0u) {
+        return EBUSY;
+    }
+    if (value == 1) {
+        int32_t stage = 0, pct = 100;
+        if (gSnapLock) {
+            IOSimpleLockLock(gSnapLock);
+            stage = gBattSnap.stage;
+            pct = gBattSnap.pct;
+            IOSimpleLockUnlock(gSnapLock);
+        } else {
+            stage = __atomic_load_n(&native_battery_stats[0], __ATOMIC_ACQUIRE);
+            pct = __atomic_load_n(&native_battery_stats[1], __ATOMIC_ACQUIRE);
+        }
+        if (stage >= 4 && pct <= kBypassMinSoc) {
+            WUJI_LOG("baldur battery: bypass_charge=1 rejected (SoC %d%% <= %d%%)\n", pct, kBypassMinSoc);
+            return EAGAIN;
+        }
+    }
+    __atomic_store_n(&gBypassWanted, (uint32_t)value, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gPolicyGen, 1u, __ATOMIC_ACQ_REL);
+    WUJI_LOG("baldur battery: bypass_charge=%d\n", value);
+    if (WujiBattery *battery = __atomic_load_n(&gBattery, __ATOMIC_ACQUIRE)) {
+        battery->poke();
+    }
+    return 0;
+}
+
+// Terminal PE_halt_restart hook: lock-free, allocation-free, no GLINK sends.
+// Actual PMIC restore runs earlier in schedulable IOPMrootDomain WillPowerOff/WillRestart context.
+extern "C" void baldur_battery_quiesce(void) {
+    const uint32_t st = __atomic_load_n(&gShutdownState, __ATOMIC_ACQUIRE);
+    const uint32_t rem = __atomic_load_n(&gQuiesceRestoreNeeded, __ATOMIC_ACQUIRE);
+    const uint32_t act = __atomic_load_n(&gBypassActive, __ATOMIC_ACQUIRE);
+    if (st == ShutdownIdle && rem == 0u && act == 0u) return;
+    printf("BALDUR Battery: terminal quiesce state=%u remaining_mask=0x%x bypass_act=%u\n",
+           st, rem, act);
+}
+
+static const char *bypassStateName(uint32_t st) {
+    switch (st) {
+    case BypassPending:   return "pending";
+    case BypassCurrLimit: return "curr_limit";
+    case BypassAtLimit:   return "at_limit";
+    case BypassFailed:    return "failed";
+    default:              return "off";
+    }
+}
+
+static const char *ctrlStateName(uint32_t st) {
+    switch (st) {
+    case CtrlPending:   return "pending";
+    case CtrlConfirmed: return "confirmed";
+    case CtrlFailed:    return "failed";
+    default:            return "idle";
+    }
+}
+
+extern "C" size_t baldur_battery_info_text(char *buf, size_t room) {
+    if (!buf || room == 0) return 0;
+    BattInfoSnap snap = {};
+    snap.chgLimMa = -1;
+    snap.chgMaxMa = -1;
+    snap.usbType = -1;
+    snap.tempValid = 0;
+    if (gSnapLock) {
+        IOSimpleLockLock(gSnapLock);
+        snap = gBattSnap;
+        IOSimpleLockUnlock(gSnapLock);
+    } else {
+        snap.stage = __atomic_load_n(&native_battery_stats[0], __ATOMIC_ACQUIRE);
+        snap.limit = __atomic_load_n(&gChargeLimit, __ATOMIC_ACQUIRE);
+        snap.bypassReq = __atomic_load_n(&gBypassWanted, __ATOMIC_ACQUIRE);
+        snap.bypassAct = __atomic_load_n(&gBypassActive, __ATOMIC_ACQUIRE);
+        snap.pmicRc = __atomic_load_n(&gLastPmicRc, __ATOMIC_ACQUIRE);
+    }
+
+    const int ac = (snap.flags >> 1) & 1;
+    const int chg = (snap.flags >> 2) & 1;
+    const int full = (snap.flags >> 3) & 1;
+    const int64_t mw = (snap.mv > 0) ? ((int64_t)snap.mv * (int64_t)snap.ma / 1000) : 0;
+    const int64_t usbMw = (snap.usbMv > 0 && snap.usbMa > 0) ? ((int64_t)snap.usbMv * (int64_t)snap.usbMa / 1000) : 0;
+    const int32_t tempDc = snap.tempValid ? (snap.tempRaw / 10) : -999;
+
+    const char *state = "offline";
+    if (snap.stage >= 4) {
+        if (!ac) state = "discharging";
+        else if (snap.bypassState == BypassCurrLimit) state = "bypass";
+        else if (snap.bypassState == BypassAtLimit) state = "limit";
+        else if (full) state = "full";
+        else if (snap.limit >= kChargeLimitMin && snap.limit < kChargeLimitMax &&
+                 snap.pct >= (int32_t)snap.limit && snap.ma >= -300 && snap.ma <= 300) state = "limit";
+        else if (chg) state = "charging";
+        else state = "idle";
+    }
+
+    int n = snprintf(buf, room,
+                     "stage=%d pct=%d mv=%d ma=%d mw=%lld temp_valid=%d temp_dc=%d ac=%d chg=%d full=%d "
+                     "usb_mv=%d usb_ma=%d usb_mw=%lld usb_type=%d state=%s "
+                     "bypass_req=%u bypass_act=%u bypass_state=%s ctrl_state=%s "
+                     "limit=%u chg_lim_ma=%d chg_max_ma=%d pmic_rc=%d gen=%u qmask=%u\n",
+                     snap.stage, snap.pct, snap.mv, snap.ma, (long long)mw,
+                     snap.tempValid, tempDc, ac, chg, full,
+                     snap.usbMv > 0 ? snap.usbMv : 0, snap.usbMa > 0 ? snap.usbMa : 0,
+                     (long long)usbMw, snap.usbType, state,
+                     snap.bypassReq, snap.bypassAct,
+                     bypassStateName(snap.bypassState), ctrlStateName(snap.ctrlState),
+                     snap.limit, snap.chgLimMa, snap.chgMaxMa, snap.pmicRc,
+                     snap.policyGen, snap.quiesceMask);
+    if (n < 0) {
+        buf[0] = '\0';
+        return 1;
+    }
+    return ((size_t)n < room) ? (size_t)n + 1 : room;
+}

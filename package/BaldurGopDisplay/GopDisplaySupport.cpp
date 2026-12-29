@@ -14,6 +14,7 @@
 // checked before use, so a fileset that moves the code degrades to the pl46
 // down-grade instead of trapping.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -528,10 +529,108 @@ extern "C" uint64_t native_legacy_surface_base_offset(OSObject *surface)
     return baseOffset;
 }
 
+extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_format(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_planes(OSObject *surface);
+
+namespace {
+/* Per-thread synchronous handoff from NativeLegacyDisplay::transfer() surface inspection
+ * directly into native_legacy_gpu_offer() on the same thread (never a raw-pointer cache
+ * reused across frames). Consumed & cleared immediately when native_legacy_gpu_offer runs. */
+constexpr unsigned kThreadMetaSlots = 8u;
+struct ThreadSurfaceHandoff {
+    thread_t owner;
+    IOMemoryDescriptor *memory;
+    uint64_t width;
+    uint64_t height;
+    uint64_t stride;
+    struct baldur_dpu_frame_meta meta;
+};
+IOLock *gHandoffLock = nullptr;
+ThreadSurfaceHandoff gHandoff[kThreadMetaSlots] = {};
+uint64_t gHandoffSeq = 0;
+
+IOLock *handoffLock()
+{
+    IOLock *lock = __atomic_load_n(&gHandoffLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *cand = IOLockAlloc();
+        if (!cand) return nullptr;
+        if (__atomic_compare_exchange_n(&gHandoffLock, &lock, cand,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lock = cand;
+        } else {
+            IOLockFree(cand);
+        }
+    }
+    return lock;
+}
+
+void stashThreadSurfaceMeta(OSObject *surface, IOMemoryDescriptor *memory, uint64_t allocBytes)
+{
+    if (!surface || !memory || !allocBytes) return;
+    IOLock *lock = handoffLock();
+    if (!lock) return;
+    const thread_t self = current_thread();
+    const uint32_t fourcc = native_legacy_surface_format(surface);
+    const uint32_t planes = native_legacy_surface_planes(surface);
+    const uint64_t baseOff = native_legacy_surface_base_offset(surface);
+    const uint64_t w = native_legacy_surface_width(surface);
+    const uint64_t h = native_legacy_surface_height(surface);
+    const uint64_t st = native_legacy_surface_stride(surface);
+    IOLockLock(lock);
+    unsigned pick = 0u;
+    for (unsigned i = 0u; i < kThreadMetaSlots; ++i) {
+        if (gHandoff[i].owner == self) {
+            pick = i;
+            break;
+        }
+        if (!gHandoff[i].owner || gHandoff[i].meta.frame_seq < gHandoff[pick].meta.frame_seq) {
+            pick = i;
+        }
+    }
+    gHandoff[pick] = {
+        self, memory, w, h, st,
+        { fourcc, planes, baseOff, allocBytes, ++gHandoffSeq, baseOff != UINT64_MAX }
+    };
+    IOLockUnlock(lock);
+}
+
+struct baldur_dpu_frame_meta consumeThreadSurfaceMeta(IOMemoryDescriptor *memory,
+                                                      uint64_t stride,
+                                                      uint32_t width,
+                                                      uint32_t height)
+{
+    struct baldur_dpu_frame_meta out = {};
+    IOLock *lock = __atomic_load_n(&gHandoffLock, __ATOMIC_ACQUIRE);
+    if (!lock || !memory) return out;
+    const thread_t self = current_thread();
+    const uint64_t memLen = static_cast<uint64_t>(memory->getLength());
+    IOLockLock(lock);
+    for (unsigned i = 0u; i < kThreadMetaSlots; ++i) {
+        if (gHandoff[i].owner == self) {
+            const ThreadSurfaceHandoff h = gHandoff[i];
+            gHandoff[i] = {};
+            if (h.meta.valid && h.memory == memory && h.stride == stride &&
+                h.width >= width && h.height >= height && h.meta.alloc_bytes == memLen) {
+                out = h.meta;
+            }
+            break;
+        }
+    }
+    IOLockUnlock(lock);
+    return out;
+}
+}  // namespace
+
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface)
 {
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
-    return memory ? (uint64_t)memory->getLength() : 0;
+    const uint64_t len = memory ? (uint64_t)memory->getLength() : 0;
+    if (surface && memory && len) {
+        stashThreadSurfaceMeta(surface, memory, len);
+    }
+    return len;
 }
 
 extern "C" uint32_t native_legacy_surface_format(OSObject *surface)
@@ -700,8 +799,8 @@ extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned r
      * 5 accepted blank swap, 0 accepted. */
     if (accepted) {
         if (!gAcceptLogged) {
-            gAcceptLogged = true;
             OSObject *object = (OSObject *)const_cast<void *>(surface);
+            gAcceptLogged = true;
             printf("BALDUR GopDisplay: first swap accepted reason=%u request=%p surface=%p "
                    "%llux%llu fmt=%08x planes=%u stride=%llu alloc=%llu\n",
                    reason, request, surface,
@@ -1036,7 +1135,8 @@ extern "C" void baldur_gop_display_report(void)
 extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                         uint32_t width, uint32_t height, uint32_t format)
 {
-    return baldur_dpu_offer(display, memory, stride, width, height, format);
+    const struct baldur_dpu_frame_meta meta = consumeThreadSurfaceMeta(memory, stride, width, height);
+    return baldur_dpu_offer(display, memory, stride, width, height, format, &meta);
 }
 
 extern "C" void native_legacy_gpu_fallback_observed(int status)

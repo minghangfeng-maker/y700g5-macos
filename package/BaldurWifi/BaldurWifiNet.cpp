@@ -268,6 +268,7 @@ uint32_t gNetStartCalled = 0;
 
 ifnet_t gIf = nullptr;
 volatile uint32_t gRadioReady = 0;
+volatile uint32_t gNetQuiescing = 0;
 uint64_t gRadioReadyMs = 0;
 volatile bool gAnnounceDriver = false;
 bool gPower = true;
@@ -542,7 +543,12 @@ void cachedScanDone(thread_call_param_t, thread_call_param_t)
     if (!__atomic_compare_exchange_n(&gScanning, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
-    if (!gPower) return;
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gPower, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gRadioReady, __ATOMIC_ACQUIRE) ||
+        !gCtrl) {
+        return;
+    }
     static unsigned completed = 0;
     if (++completed <= 16u || completed % 64u == 0u) {
         printf("[BALDUR-WIFI] cached scan done #%u (bss=%d)\n", completed, nw_wifi_bss_count());
@@ -552,6 +558,7 @@ void cachedScanDone(thread_call_param_t, thread_call_param_t)
 
 int completeFromCache(uint32_t delayMs)
 {
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return ESHUTDOWN;
     thread_call_t call = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
     if (!call) {
         thread_call_t candidate = thread_call_allocate(cachedScanDone, nullptr);
@@ -562,6 +569,7 @@ int completeFromCache(uint32_t delayMs)
             thread_call_free(candidate);
         }
     }
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return ESHUTDOWN;
     gScanCursor = 0;
     gResultsShown = 24;
     unsigned idle = 0u;
@@ -672,7 +680,7 @@ void flushRx(void)
             gRxErrors += count;
         } else {
             ifnet_stat_increment_in(ifp, count, bytes, 0);
-            gRxFrames += count;
+            __atomic_fetch_add(&gRxFrames, count, __ATOMIC_RELAXED);
         }
     } else if (gRxHead) {
         freeRxList(gRxHead);
@@ -1236,6 +1244,7 @@ int apple80211(bool set, apple80211req &rq)
             }
             if (mode > 2u) return EINVAL;
             __atomic_store_n(&gPowerSaveMode, mode, __ATOMIC_RELEASE);
+            baldur_wifi_runtime_ps_hint(mode);
             return 0;
         }
         case kScanCacheClear:
@@ -1864,6 +1873,16 @@ bool wifi_start(void *self, IOService *provider)
 void wifi_stop(void *self, IOService *provider)
 {
     BaldurWifiNetObj *obj = reinterpret_cast<BaldurWifiNetObj *>(self);
+    if (gCtrl == obj) {
+        baldur_wifi_net_quiesce_sync(1);
+        thread_call_t call = __atomic_exchange_n(&gCachedScan, nullptr, __ATOMIC_ACQ_REL);
+        if (call) {
+            (void)thread_call_cancel_wait(call);
+            thread_call_free(call);
+        }
+        gIf = nullptr;
+        gCtrl = nullptr;
+    }
     if (obj->iface) {
         typedef void (*DetachIfFn)(void *, IOService *, bool);
         familySlot<DetachIfFn>(kSlotDetachInterface)(self, obj->iface, true);
@@ -2051,8 +2070,37 @@ void wifiNetWorker(void *, wait_result_t)
 
 extern "C" {
 
+void baldur_wifi_net_quiesce_sync(int can_wait)
+{
+    __atomic_store_n(&gNetQuiescing, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRadioReady, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPower, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    thread_call_t call = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
+    if (call) {
+        if (can_wait) {
+            (void)thread_call_cancel_wait(call);
+        } else {
+            (void)thread_call_cancel(call);
+        }
+    }
+}
+
+void baldur_wifi_net_quiesce(void)
+{
+    baldur_wifi_net_quiesce_sync(0);
+}
+
+void baldur_wifi_net_stats(uint64_t *tx_frames, uint64_t *rx_frames, uint32_t *ps_hint)
+{
+    if (tx_frames) *tx_frames = __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED);
+    if (rx_frames) *rx_frames = __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED);
+    if (ps_hint)   *ps_hint   = __atomic_load_n(&gPowerSaveMode, __ATOMIC_RELAXED);
+}
+
 void baldur_wifi_net_start(void)
 {
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return;
     if (__atomic_exchange_n(&gNetStartCalled, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiNetWorker, nullptr, &thread) == KERN_SUCCESS) {
@@ -2062,16 +2110,20 @@ void baldur_wifi_net_start(void)
 
 void baldur_wifi_net_radio_ready(const uint8_t mac[6])
 {
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return;
     baldur_wifi_net_start();
     BaldurWifiNetObj *ctrl = gCtrl;
     for (unsigned waited = 0; !ctrl && waited < 10000u; waited += 100u) {
+        if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return;
         IOSleep(100);
         ctrl = gCtrl;
     }
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return;
     if (ctrl && mac && memcmp(mac, "\0\0\0\0\0\0", 6) != 0) {
         memcpy(ctrl->mac, mac, 6);
     }
     nw_wifi_set_events(&gNwEvents);
+    if (__atomic_load_n(&gNetQuiescing, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&gPower, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gRadioReadyMs, continuousMs(), __ATOMIC_RELEASE);
     __atomic_store_n(&gRadioReady, 1u, __ATOMIC_RELEASE);

@@ -10,6 +10,8 @@
 
 extern "C" {
 void wuji_audio_quiesce(void) __attribute__((weak_import));
+void baldur_wifi_quiesce(void) __attribute__((weak_import));
+void baldur_battery_quiesce(void) __attribute__((weak_import));
 void baldur_backlight_sleep(bool dark) __attribute__((weak_import));
 int native_ufs_store_sync(void) __attribute__((weak_import));
 void baldur_platform_power_probe(void);
@@ -53,6 +55,12 @@ int platformHaltRestart(unsigned type) {
     if (wuji_audio_quiesce) {
         wuji_audio_quiesce();
     }
+    if (baldur_wifi_quiesce) {
+        baldur_wifi_quiesce();
+    }
+    if (baldur_battery_quiesce) {
+        baldur_battery_quiesce();
+    }
     if (isHalt && baldur_backlight_sleep) {
         baldur_backlight_sleep(true);
     }
@@ -87,8 +95,9 @@ extern "C" void baldur_platform_power_probe(void) {
     gResetAvailable = ((int32_t)psciCall(kPsciFeatures, kPsciSystemReset) >= 0);
 
     int (*expected)(unsigned) = nullptr;
+    int (*desired)(unsigned) = &platformHaltRestart;
     const bool swapped = __atomic_compare_exchange_n(
-        &PE_halt_restart, &expected, platformHaltRestart,
+        &PE_halt_restart, &expected, desired,
         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 
     printf("BALDUR Power: PSCI v%u.%u handler %s (off=%u reset=%u)\n",

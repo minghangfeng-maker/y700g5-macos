@@ -45,6 +45,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
     [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2a, 0},
+    [BmChargeLimitMax] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_CHG_CTRL_LIM_MAX, 1},
+    /* qti_ids standard props 24, 25, 26 (property_of subtracts 1 for p > 12 when qti_ids != 0). */
+    [BmChgCtrlEn] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_CHG_CTRL_EN + 1u, 1},
+    [BmChgCtrlStart] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_CHG_CTRL_START + 1u, 1},
+    [BmChgCtrlEnd] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_CHG_CTRL_END + 1u, 1},
 };
 #define NO_CYCLE 0xff
 
@@ -61,6 +66,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
 {
     for (unsigned i = 0; i < sizeof *b; ++i) ((uint8_t *)b)[i] = 0;
     b->cursor = NO_CYCLE;
+    b->readback_field = NO_CYCLE;
     b->last_timeout = -1;
     b->sdp_limit_ua = 900000;  /* a configured USB 3 port's 900 mA; the firmware's current limiting backs off if the port sags */
     b->limit_port = -1;
@@ -94,12 +100,22 @@ static uint32_t property_of(const ShengBattmgr *b, unsigned field)
     return b->qti_ids && kFields[field].opcode == SHENG_BATTMGR_OP_BATTERY_GET && p > 12 ? p - 1 : p;
 }
 
+static int field_supported(const ShengBattmgr *b, unsigned field)
+{
+    if (field >= BmFields) return 0;
+    if (field == BmChargeLimitMax || field == BmChgCtrlEn || field == BmChgCtrlStart || field == BmChgCtrlEnd)
+        return b->qti_ids != 0;
+    if (b->qti_ids && (kFields[field].opcode == SHENG_BATTMGR_OP_BOARD_GET || field == BmChargeCurrent))
+        return 0;
+    return 1;
+}
+
 /* wuji: with qti_ids the fields Qualcomm's firmware does not have are never asked (each would wait out the owner's request timer):
  * the board owner opcode 0x50 and the charge current at 12, which is the temperature there. */
 static int unwanted(const ShengBattmgr *b, unsigned field)
 {
     if (kFields[field].slow && !b->slow_due) return 1;
-    return b->qti_ids && (kFields[field].opcode == SHENG_BATTMGR_OP_BOARD_GET || field == BmChargeCurrent);
+    return !field_supported(b, field);
 }
 
 static void skip_to_wanted(ShengBattmgr *b)
@@ -118,15 +134,76 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 {
     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
-    b->slow_due = slow || !(b->valid & (1u << BmFull));
+    b->slow_due = slow || !(b->valid & (1ull << BmFull));
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
 }
 
+int sheng_battmgr_busy(const ShengBattmgr *b)
+{
+    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 || b->chg_ctrl_in_flight || b->chg_curr_in_flight;
+}
+
+uint32_t sheng_battmgr_encode_chg_ctrl(uint8_t out[SHENG_BATTMGR_REQUEST_BYTES],
+                                       uint8_t enable, uint8_t target_soc, uint8_t delta_soc)
+{
+    header(out, SHENG_BATTMGR_OP_CHG_CTRL_LIMIT_EN);
+    put32(out + 12, enable ? 1u : 0u);
+    put32(out + 16, (uint32_t)target_soc);
+    put32(out + 20, (uint32_t)delta_soc);
+    return SHENG_BATTMGR_REQUEST_BYTES;
+}
+
+uint32_t sheng_battmgr_encode_chg_current(uint8_t out[SHENG_BATTMGR_REQUEST_BYTES], uint32_t ua)
+{
+    header(out, SHENG_BATTMGR_OP_BATTERY_SET);
+    put32(out + 12, 0u);
+    put32(out + 16, SHENG_BATTMGR_PROP_CHG_CTRL_LIM);
+    put32(out + 20, ua);
+    return SHENG_BATTMGR_REQUEST_BYTES;
+}
+
+void sheng_battmgr_set_chg_ctrl(ShengBattmgr *b, uint8_t enable, uint8_t target_soc, uint8_t delta_soc, uint32_t gen)
+{
+    b->chg_ctrl_enable = enable ? 1u : 0u;
+    b->chg_ctrl_target_soc = target_soc;
+    b->chg_ctrl_delta_soc = delta_soc;
+    b->chg_ctrl_gen = gen;
+    b->chg_ctrl_due = 1u;
+    /* Invalidate prior confirmation immediately so stale ACKs can never mask a pending write. */
+    b->chg_ctrl_acked_valid = 0u;
+    b->chg_ctrl_receipt = 0u;
+}
+
+void sheng_battmgr_cancel_chg_ctrl(ShengBattmgr *b)
+{
+    b->chg_ctrl_due = 0u;
+}
+
+void sheng_battmgr_set_chg_current(ShengBattmgr *b, uint32_t ua, uint32_t gen)
+{
+    b->chg_curr_ua = ua;
+    b->chg_curr_gen = gen;
+    b->chg_curr_due = 1u;
+    /* Invalidate prior confirmation immediately so stale ACKs can never prevent restoration. */
+    b->chg_curr_acked_valid = 0u;
+    b->chg_curr_receipt = 0u;
+}
+
+void sheng_battmgr_cancel_chg_current(ShengBattmgr *b)
+{
+    b->chg_curr_due = 0u;
+}
+
+void sheng_battmgr_request_readback(ShengBattmgr *b, uint64_t mask)
+{
+    b->readback_mask |= mask;
+}
+
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0) return 0;
+    if (sheng_battmgr_busy(b)) return 0;
     if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
@@ -135,6 +212,45 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->keyboard_in_flight = b->keyboard_wanted;
         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->keyboard_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->chg_curr_due) {
+        b->chg_curr_in_flight = 1u;
+        b->chg_curr_due = 0u;
+        b->chg_curr_if_ua = b->chg_curr_ua;
+        b->chg_curr_if_gen = b->chg_curr_gen;
+        b->chg_curr_acked_valid = 0u;
+        b->chg_curr_receipt = 0u;
+        b->valid &= ~(1ull << BmThermalLevel);
+        return sheng_battmgr_encode_chg_current(out, b->chg_curr_if_ua);
+    }
+    if (b->chg_ctrl_due) {
+        b->chg_ctrl_in_flight = 1u;
+        b->chg_ctrl_due = 0u;
+        b->chg_ctrl_if_enable = b->chg_ctrl_enable;
+        b->chg_ctrl_if_target = b->chg_ctrl_target_soc;
+        b->chg_ctrl_if_delta = b->chg_ctrl_delta_soc;
+        b->chg_ctrl_if_gen = b->chg_ctrl_gen;
+        b->chg_ctrl_acked_valid = 0u;
+        b->chg_ctrl_receipt = 0u;
+        b->valid &= ~((1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd));
+        return sheng_battmgr_encode_chg_ctrl(out, b->chg_ctrl_if_enable, b->chg_ctrl_if_target, b->chg_ctrl_if_delta);
+    }
+    while (b->readback_mask) {
+        unsigned fld = 0;
+        while (fld < BmFields && !((b->readback_mask >> fld) & 1ull)) fld++;
+        if (fld >= BmFields) {
+            b->readback_mask = 0;
+            break;
+        }
+        b->readback_mask &= ~(1ull << fld);
+        if (!field_supported(b, fld)) continue;
+        header(out, kFields[fld].opcode);
+        put32(out + 12, 0);
+        put32(out + 16, property_of(b, fld));
+        put32(out + 20, 0);
+        b->readback_field = (uint8_t)fld;
+        b->in_flight = 1;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
@@ -152,6 +268,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     put32(out + 12, 0);
     put32(out + 16, property_of(b, b->cursor));  /* wuji: the firmware's numbering (qti_ids) */
     put32(out + 20, 0);
+    b->readback_field = NO_CYCLE;
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
 }
@@ -189,14 +306,76 @@ static int finish(ShengBattmgr *b)
     return 1;
 }
 
+void sheng_battmgr_send_failed(ShengBattmgr *b)
+{
+    if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -5; return;}
+    if (b->chg_curr_in_flight) {
+        b->chg_curr_in_flight = 0;
+        b->chg_curr_acked_valid = 0;
+        b->chg_curr_receipt = 0;
+        b->chg_curr_result = -5;
+        return;
+    }
+    if (b->chg_ctrl_in_flight) {
+        b->chg_ctrl_in_flight = 0;
+        b->chg_ctrl_acked_valid = 0;
+        b->chg_ctrl_receipt = 0;
+        b->chg_ctrl_result = -5;
+        return;
+    }
+    if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -5; return;}
+    if (!b->in_flight) return;
+    if (b->readback_field != NO_CYCLE) {
+        b->valid &= ~(1ull << b->readback_field);
+        b->readback_field = NO_CYCLE;
+        b->in_flight = 0;
+        return;
+    }
+    if (b->cursor == NO_CYCLE) {b->in_flight = 0; return;}
+    b->valid &= ~(1ull << b->cursor);
+    advance(b);
+    finish(b);
+}
+
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
+    if (b->chg_curr_in_flight) {
+        b->chg_curr_in_flight = 0;
+        b->chg_curr_acked_valid = 0;
+        b->chg_curr_receipt = 0;
+        b->chg_curr_needs_readback = 1;
+        if (b->chg_curr_stale_owed < 255u) b->chg_curr_stale_owed++;
+        b->readback_mask |= (1ull << BmThermalLevel) | (1ull << BmChargeLimitMax);
+        b->chg_curr_result = -60;
+        b->timeouts++;
+        return;
+    }
+    if (b->chg_ctrl_in_flight) {
+        b->chg_ctrl_in_flight = 0;
+        b->chg_ctrl_acked_valid = 0;
+        b->chg_ctrl_receipt = 0;
+        b->chg_ctrl_needs_readback = 1;
+        if (b->chg_ctrl_stale_owed < 255u) b->chg_ctrl_stale_owed++;
+        if (b->qti_ids)
+            b->readback_mask |= (1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd);
+        b->chg_ctrl_result = -60;
+        b->timeouts++;
+        return;
+    }
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
-    if (b->cursor == NO_CYCLE || !b->in_flight) return;
+    if (!b->in_flight) return;
     b->timeouts++;
+    if (b->readback_field != NO_CYCLE) {
+        b->last_timeout = b->readback_field;
+        b->valid &= ~(1ull << b->readback_field);
+        b->readback_field = NO_CYCLE;
+        b->in_flight = 0;
+        return;
+    }
+    if (b->cursor == NO_CYCLE) {b->in_flight = 0; return;}
     b->last_timeout = b->cursor;
-    b->valid &= ~(1u << b->cursor);
+    b->valid &= ~(1ull << b->cursor);
     advance(b);
     finish(b);
 }
@@ -225,6 +404,115 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         b->keyboard_in_flight = -1;
         return BmAnswer;
     }
+    if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
+        /* Exact length whitelist: 12 (header-only receipt), 16 (hdr+rc), or 24 (hdr+prop+val+rc). */
+        if (length != 12u && length != 16u && length != 24u) {b->ignored++; return BmIgnored;}
+        if (length == 24u && le32(data + 12) != SHENG_BATTMGR_PROP_CHG_CTRL_LIM) {b->ignored++; return BmIgnored;}
+        if (!b->chg_curr_in_flight) {
+            if (b->chg_curr_stale_owed > 0u) {
+                b->chg_curr_stale_owed--;
+                b->chg_curr_needs_readback = 1u;
+                b->readback_mask |= (1ull << BmThermalLevel) | (1ull << BmChargeLimitMax);
+            }
+            b->ignored++;
+            return BmIgnored;
+        }
+        if (b->chg_curr_stale_owed > 0u) {
+            /* Late reply after timeout cannot be attributed safely: force GET readback to confirm state. */
+            b->chg_curr_stale_owed--;
+            b->chg_curr_in_flight = 0u;
+            b->chg_curr_acked_valid = 0u;
+            b->chg_curr_receipt = 1u;
+            b->chg_curr_needs_readback = 1u;
+            b->readback_mask |= (1ull << BmThermalLevel) | (1ull << BmChargeLimitMax);
+            return BmAnswer;
+        }
+        if (length == 12u) {
+            /* Header-only ACK counts at most as receipt; hardware readback is required to confirm. */
+            b->chg_curr_result = 0;
+            b->chg_curr_receipt = 1u;
+            b->chg_curr_acked_valid = 0u;
+            b->chg_curr_needs_readback = 1u;
+            b->readback_mask |= (1ull << BmThermalLevel);
+            b->chg_curr_in_flight = 0u;
+            return BmAnswer;
+        }
+        const int32_t rc = (length == 24u) ? (int32_t)le32(data + 20) : (int32_t)le32(data + 12);
+        b->chg_curr_result = rc;
+        if (!rc) {
+            b->chg_curr_acked_ua = b->chg_curr_if_ua;
+            b->chg_curr_acked_gen = b->chg_curr_if_gen;
+            b->chg_curr_acked_valid = 1u;
+            b->chg_curr_receipt = 1u;
+            b->chg_curr_needs_readback = 1u;
+            b->chg_curr_sets++;
+        } else {
+            b->chg_curr_acked_valid = 0u;
+            b->chg_curr_receipt = 0u;
+            b->chg_curr_needs_readback = 1u;
+            b->errors++;
+        }
+        b->readback_mask |= (1ull << BmThermalLevel);
+        b->chg_curr_in_flight = 0u;
+        return BmAnswer;
+    }
+    if (opcode == SHENG_BATTMGR_OP_CHG_CTRL_LIMIT_EN) {
+        /* Exact length whitelist: 12 (header-only receipt), 16 (hdr+rc), or 24 (hdr+...+rc). */
+        if (length != 12u && length != 16u && length != 24u) {b->ignored++; return BmIgnored;}
+        if (!b->chg_ctrl_in_flight) {
+            if (b->chg_ctrl_stale_owed > 0u) {
+                b->chg_ctrl_stale_owed--;
+                b->chg_ctrl_needs_readback = 1u;
+                if (b->qti_ids)
+                    b->readback_mask |= (1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd);
+            }
+            b->ignored++;
+            return BmIgnored;
+        }
+        if (b->chg_ctrl_stale_owed > 0u) {
+            /* Late reply after timeout cannot be attributed safely: force readback. */
+            b->chg_ctrl_stale_owed--;
+            b->chg_ctrl_in_flight = 0u;
+            b->chg_ctrl_acked_valid = 0u;
+            b->chg_ctrl_receipt = 1u;
+            b->chg_ctrl_needs_readback = 1u;
+            if (b->qti_ids)
+                b->readback_mask |= (1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd);
+            return BmAnswer;
+        }
+        if (length == 12u) {
+            /* Header-only ACK counts at most as receipt; readback required for confirmation. */
+            b->chg_ctrl_result = 0;
+            b->chg_ctrl_receipt = 1u;
+            b->chg_ctrl_acked_valid = 0u;
+            b->chg_ctrl_needs_readback = 1u;
+            if (b->qti_ids)
+                b->readback_mask |= (1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd);
+            b->chg_ctrl_in_flight = 0u;
+            return BmAnswer;
+        }
+        const int32_t rc = (length == 24u) ? (int32_t)le32(data + 20) : (int32_t)le32(data + 12);
+        b->chg_ctrl_result = rc;
+        if (!rc) {
+            b->chg_ctrl_acked_enable = b->chg_ctrl_if_enable;
+            b->chg_ctrl_acked_target = b->chg_ctrl_if_target;
+            b->chg_ctrl_acked_delta = b->chg_ctrl_if_delta;
+            b->chg_ctrl_acked_gen = b->chg_ctrl_if_gen;
+            b->chg_ctrl_acked_valid = 1u;
+            b->chg_ctrl_receipt = 1u;
+            b->chg_ctrl_needs_readback = b->qti_ids ? 1u : 0u;
+            b->chg_ctrl_sets++;
+        } else {
+            b->chg_ctrl_acked_valid = 0u;
+            b->chg_ctrl_receipt = 0u;
+            b->chg_ctrl_needs_readback = b->qti_ids ? 1u : 0u;
+            b->errors++;
+        }
+        if (b->qti_ids)
+            b->readback_mask |= (1ull << BmChgCtrlEn) | (1ull << BmChgCtrlStart) | (1ull << BmChgCtrlEnd);
+        b->chg_ctrl_in_flight = 0u;
+        return BmAnswer;
+    }
     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);
@@ -233,17 +521,26 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         sheng_battmgr_refresh(b, 0);  /* read the limit back */
         return BmAnswer;
     }
-    if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
+    const uint8_t fld = (b->readback_field != NO_CYCLE) ? b->readback_field : b->cursor;
+    if (fld == NO_CYCLE || fld >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
-    if (opcode != kFields[b->cursor].opcode || property != property_of(b, b->cursor)) {b->ignored++; return BmIgnored;}  /* wuji: qti_ids */
+    if (opcode != kFields[fld].opcode || property != property_of(b, fld)) {b->ignored++; return BmIgnored;}  /* wuji: qti_ids */
     b->responses++;
     if (result) {
         b->errors++;
-        b->valid &= ~(1u << b->cursor);
+        b->valid &= ~(1ull << fld);
+        if (fld == BmChgCtrlEnd) b->chg_ctrl_needs_readback = 0u;
     } else {
-        b->value[b->cursor] = (int32_t)value;
-        b->valid |= 1u << b->cursor;
-        b->charge_known |= (1u << b->cursor) & ((1u << BmStatus) | (1u << BmUsbOnline));
+        b->value[fld] = (int32_t)value;
+        b->valid |= 1ull << fld;
+        b->charge_known |= (1ull << fld) & ((1ull << BmStatus) | (1ull << BmUsbOnline));
+        if (fld == BmThermalLevel) b->chg_curr_needs_readback = 0u;
+        if (fld == BmChgCtrlEnd) b->chg_ctrl_needs_readback = 0u;
+    }
+    if (b->readback_field != NO_CYCLE) {
+        b->readback_field = NO_CYCLE;
+        b->in_flight = 0;
+        return BmAnswer;
     }
     advance(b);
     return finish(b) ? BmCycleDone : BmAnswer;
@@ -265,7 +562,7 @@ static uint32_t family(int type)
 
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
 {
-#define HAS(f) (((b->valid | b->charge_known) >> (f)) & 1u)
+#define HAS(f) (((b->valid | b->charge_known) >> (f)) & 1ull)
 #define V(f) (b->value[(f)])
     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
     s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
@@ -282,7 +579,13 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    if (HAS(BmCurrent)) {
+        /* Widen before negation to avoid UB on INT32_MIN and reject bogus sentinel readings (>50 A). */
+        const int64_t raw_ua = (int64_t)V(BmCurrent);
+        s->current_ma = (raw_ua >= -50000000ll && raw_ua <= 50000000ll) ? (int)(-raw_ua / 1000ll) : 0;
+    } else {
+        s->current_ma = 0;
+    }
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;

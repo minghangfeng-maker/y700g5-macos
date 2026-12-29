@@ -17,12 +17,18 @@
 //   cpufreq-cap=<MHz>    optional frequency cap
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
+
+SYSCTL_DECL(_kern);
 
 extern "C" {
 void baldur_cpufreq_probe(void);
@@ -49,6 +55,62 @@ volatile uint32_t gCpuLiveMaxMHz[2]   = { 0u, 0u };
 volatile uint32_t gCpuLiveUtilPct[2]  = { 0u, 0u };
 volatile int32_t  gCpuLiveTempDeci[2] = { -1000, -1000 };
 volatile uint32_t gPanelHwHz          = 0u;
+volatile uint32_t gPowerProfile       = 0u;  // 0=balanced (default), 1=performance, 2=powersave
+
+struct CpuTelemetrySnapshot {
+    uint32_t seq;
+    uint32_t ready;
+    uint32_t mhz[2];
+    uint32_t maxMHz[2];
+    uint32_t utilPct[2];
+    int32_t  tempDeci[2];
+    uint32_t profile;
+    uint32_t panelHz;
+};
+IOSimpleLock *gCpuSnapLock = nullptr;
+CpuTelemetrySnapshot gCpuSnap = {
+    0u, 0u, { 0u, 0u }, { 0u, 0u }, { 0u, 0u }, { -1000, -1000 }, 0u, 0u
+};
+
+void publishCpuSnap(uint32_t ready, const uint32_t mhz[2], const uint32_t maxMHz[2],
+                    const uint32_t util[2], const int32_t tempDeci[2],
+                    uint32_t profile, uint32_t panelHz) {
+    if (!gCpuSnapLock) return;
+    IOSimpleLockLock(gCpuSnapLock);
+    gCpuSnap.seq++;
+    gCpuSnap.ready = ready;
+    gCpuSnap.mhz[0] = mhz[0];
+    gCpuSnap.mhz[1] = mhz[1];
+    gCpuSnap.maxMHz[0] = maxMHz[0];
+    gCpuSnap.maxMHz[1] = maxMHz[1];
+    gCpuSnap.utilPct[0] = util[0];
+    gCpuSnap.utilPct[1] = util[1];
+    gCpuSnap.tempDeci[0] = tempDeci[0];
+    gCpuSnap.tempDeci[1] = tempDeci[1];
+    gCpuSnap.profile = profile;
+    gCpuSnap.panelHz = panelHz;
+    IOSimpleLockUnlock(gCpuSnapLock);
+}
+
+CpuTelemetrySnapshot readCpuSnap() {
+    CpuTelemetrySnapshot snap = {
+        0u, 0u, { 0u, 0u }, { 0u, 0u }, { 0u, 0u }, { -1000, -1000 }, 0u, 0u
+    };
+    if (gCpuSnapLock) {
+        IOSimpleLockLock(gCpuSnapLock);
+        snap = gCpuSnap;
+        IOSimpleLockUnlock(gCpuSnapLock);
+    } else {
+        snap.ready = __atomic_load_n(&gCpuWorkerReady, __ATOMIC_ACQUIRE);
+        snap.profile = __atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE);
+        snap.panelHz = __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE);
+    }
+    return snap;
+}
+
+constexpr uint32_t kProfileBalanced    = 0u;
+constexpr uint32_t kProfilePerformance = 1u;
+constexpr uint32_t kProfilePowersave   = 2u;
 
 uint64_t nowNs() {
     uint64_t ns = 0;
@@ -356,9 +418,19 @@ void cpufreqWorker(void *arg, wait_result_t) {
         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
         const uint32_t bootCapLvl[2]    = { pctLvl(0, 82u), pctLvl(1, 74u) };
+        const uint32_t perfInputFloor[2]    = { pctLvl(0, 88u), pctLvl(1, 80u) };
+        const uint32_t perfGpuLightFloor[2] = { pctLvl(0, 74u), pctLvl(1, 56u) };
+        const uint32_t perfGpuHeavyFloor[2] = { pctLvl(0, 92u), pctLvl(1, 90u) };
+        const uint32_t perfMinFloor[2]      = { pctLvl(0, 35u), pctLvl(1, 25u) };
+        const uint32_t saveCapLvl[2]        = { pctLvl(0, 72u), pctLvl(1, 62u) };
+        const uint32_t saveInputFloor[2]    = { pctLvl(0, 52u), pctLvl(1, 35u) };
+        const uint32_t saveGpuLightFloor[2] = { pctLvl(0, 48u), pctLvl(1, 30u) };
+        const uint32_t saveGpuHeavyFloor[2] = { pctLvl(0, 66u), pctLvl(1, 55u) };
         bool throttled[2] = { false, false };
+        bool tsensBad[2] = { false, false };
         uint32_t downHold[2] = { 0, 0 };
         uint32_t lastUtil[2] = { 0, 0 };
+        int32_t lastTempDeci[2] = { -1000, -1000 };
         uint64_t hotHoldUntilNs[2] = { 0, 0 };
 
         const bool hasCpuLoad = (&processor_array != nullptr) && (&processor_cpu_load_info != nullptr);
@@ -430,14 +502,21 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint64_t lastThermalUpNs = 0;
         uint64_t lastLogNs = 0;
         __atomic_store_n(&gBootBoostUntilNs, nowNs() + 12000000000ULL, __ATOMIC_RELEASE);
+        uint32_t initMHz[2] = { 0u, 0u };
+        uint32_t initMaxMHz[2] = { 0u, 0u };
         for (unsigned d = 0; d < scanDomains; ++d) {
-            __atomic_store_n(&gCpuLiveMaxMHz[d], domMHz(d, domTarget[d]), __ATOMIC_RELEASE);
-            __atomic_store_n(&gCpuLiveMHz[d], domMHz(d, domCur[d]), __ATOMIC_RELEASE);
+            initMaxMHz[d] = domMHz(d, domTarget[d]);
+            initMHz[d] = domMHz(d, domCur[d]);
+            __atomic_store_n(&gCpuLiveMaxMHz[d], initMaxMHz[d], __ATOMIC_RELEASE);
+            __atomic_store_n(&gCpuLiveMHz[d], initMHz[d], __ATOMIC_RELEASE);
         }
         printf("BALDUR CpuFreq: dual-cluster DVFS active (load=%d d0_max=%uMHz d1_max=%uMHz panel=%uHz)\n",
                hasCpuLoad ? 1 : 0, domMHz(0, domTarget[0]), domMHz(1, domTarget[1]),
                __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
         __atomic_store_n(&gCpuWorkerReady, 1u, __ATOMIC_RELEASE);
+        publishCpuSnap(1u, initMHz, initMaxMHz, lastUtil, lastTempDeci,
+                       __atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE),
+                       __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
 
         for (;;) {
             const uint64_t now0 = nowNs();
@@ -455,6 +534,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
             thread_block(THREAD_CONTINUE_NULL);
 
             const uint64_t tNs = nowNs();
+            const uint32_t profile = __atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE);
             const bool bootBoost  = (tNs < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE));
             const bool inputBoost = (tNs < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE));
             const bool gpuLight   = (tNs < __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_ACQUIRE));
@@ -474,8 +554,14 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 1000000000ULL);
                 if (allowClimb) lastThermalUpNs = tNs;
                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
-                if (temp[0] > -1000) __atomic_store_n(&gCpuLiveTempDeci[0], temp[0], __ATOMIC_RELEASE);
-                if (temp[1] > -1000) __atomic_store_n(&gCpuLiveTempDeci[1], temp[1], __ATOMIC_RELEASE);
+                if (temp[0] > -1000) {
+                    lastTempDeci[0] = temp[0];
+                    __atomic_store_n(&gCpuLiveTempDeci[0], temp[0], __ATOMIC_RELEASE);
+                }
+                if (temp[1] > -1000) {
+                    lastTempDeci[1] = temp[1];
+                    __atomic_store_n(&gCpuLiveTempDeci[1], temp[1], __ATOMIC_RELEASE);
+                }
                 int32_t maxT = (temp[0] > temp[1]) ? temp[0] : temp[1];
                 if (maxT > -1000) __atomic_store_n(&gSocMaxTempDeci, maxT, __ATOMIC_RELEASE);
 
@@ -484,7 +570,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     if (!domTarget[d]) continue;
                     uint32_t cap = thermalCap[d];
                     if (temp[d] <= -1000) {
-                        /* Conservative fail-safe if TSENS reads invalid repeatedly. */
+                        /* Bad TSENS read: forbid step-up immediately; after 5 consecutive bad reads drop to conservative floor. */
+                        tsensBad[d] = true;
                         if (++badTsensStreak[d] >= 5u && cap > floorLvl[d]) {
                             cap = floorLvl[d];
                             thermalCap[d] = cap;
@@ -494,27 +581,32 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         }
                         continue;
                     }
+                    tsensBad[d] = false;
                     badTsensStreak[d] = 0u;
                     const uint32_t severeFloor = severeFloorLvl[d];
                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
+                    const int32_t hotDeci  = (profile == kProfilePerformance) ? 840
+                                           : (profile == kProfilePowersave)   ? 750 : kHotDeci;
+                    const int32_t coolDeci = (profile == kProfilePerformance) ? 760
+                                           : (profile == kProfilePowersave)   ? 680 : kCoolDeci;
                     if (temp[d] >= kEmergDeci) {
                         const uint32_t emergMin = (d == 0u) ? 12u : 10u;
                         hotHoldUntilNs[d] = tNs + 10000000000ULL;
                         if (cap > emergMin) cap = emergMin;
                     } else if (temp[d] >= kTooHotDeci) {
+                        /* Hard thermal clamp at >= 86.0 C: immediately clamp to min(cap, severeFloor)
+                         * and forbid thermal-zone step-up so a stricter >= 92.0 C cap is preserved. */
                         hotHoldUntilNs[d] = tNs + 10000000000ULL;
                         if (cap > severeFloor) {
-                            cap = (cap > severeFloor + 4u) ? (cap - 4u) : severeFloor;
-                        } else if (allowClimb && cap < severeFloor) {
-                            cap = cap + 1u;
+                            cap = severeFloor;
                         }
-                    } else if (temp[d] >= kHotDeci) {
+                    } else if (temp[d] >= hotDeci) {
                         if (cap > floorLvl[d]) {
                             cap = (cap > floorLvl[d] + 2u) ? (cap - 2u) : floorLvl[d];
                         } else if (allowClimb && cap < floorLvl[d]) {
                             cap = cap + 1u;
                         }
-                    } else if (allowClimb && temp[d] <= kCoolDeci && cap < domTarget[d]) {
+                    } else if (allowClimb && temp[d] <= coolDeci && cap < domTarget[d]) {
                         const uint32_t maxRecov = holdActive ? floorLvl[d] : domTarget[d];
                         if (cap < maxRecov) {
                             cap = (cap + 1u <= maxRecov) ? (cap + 1u) : maxRecov;
@@ -546,21 +638,34 @@ void cpufreqWorker(void *arg, wait_result_t) {
             for (unsigned d = 0; d < scanDomains; ++d) {
                 if (!domTarget[d]) continue;
                 uint32_t effCap = thermalCap[d];
+                if (profile == kProfilePowersave && saveCapLvl[d] < effCap) effCap = saveCapLvl[d];
                 if (bootBoost && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
                 uint32_t floor = idleLvl[d];
+                const uint32_t curUtil = utilOk ? util[d] : 0u;
+                if (profile == kProfilePerformance && curUtil >= 10u && perfMinFloor[d] > floor) {
+                    floor = perfMinFloor[d];
+                }
                 if (bootBoost) {
                     floor = effCap;
                 } else {
-                    if (inputBoost && inputFloor[d] > floor) floor = inputFloor[d];
-                    if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
-                    if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
+                    const uint32_t inFl = (profile == kProfilePerformance) ? perfInputFloor[d]
+                                        : (profile == kProfilePowersave)   ? saveInputFloor[d] : inputFloor[d];
+                    const uint32_t glFl = (profile == kProfilePerformance) ? perfGpuLightFloor[d]
+                                        : (profile == kProfilePowersave)   ? saveGpuLightFloor[d] : gpuLightFloor[d];
+                    const uint32_t ghFl = (profile == kProfilePerformance) ? perfGpuHeavyFloor[d]
+                                        : (profile == kProfilePowersave)   ? saveGpuHeavyFloor[d] : gpuHeavyFloor[d];
+                    if (inputBoost && inFl > floor) floor = inFl;
+                    if (gpuLight && glFl > floor) floor = glFl;
+                    if (gpuHeavy && ghFl > floor) floor = ghFl;
                 }
                 if (floor > effCap) floor = effCap;
 
                 uint32_t want = floor;
-                const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    const uint32_t maxBoostThresh = (d == 1u) ? 70u : 65u;
+                    const uint32_t maxBoostThresh =
+                        (profile == kProfilePerformance) ? ((d == 1u) ? 55u : 50u)
+                      : (profile == kProfilePowersave)   ? ((d == 1u) ? 85u : 80u)
+                                                         : ((d == 1u) ? 70u : 65u);
                     if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;
@@ -578,31 +683,41 @@ void cpufreqWorker(void *arg, wait_result_t) {
 
                 if (want > effCap) want = effCap;
                 if (domCur[d] > effCap) {
-                    /* Thermal or boot cap breach: drop immediately, never delay behind downHold. */
+                    /* Thermal, powersave, or boot cap breach: drop immediately, never delay behind downHold. */
                     want = effCap;
                     downHold[d] = 0u;
                 } else if (want < domCur[d]) {
                     const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
-                    const uint32_t holdNeed = trulyIdle ? 1u : 2u;
+                    const uint32_t holdNeed =
+                        (profile == kProfilePerformance) ? (trulyIdle ? 2u : 4u)
+                      : (profile == kProfilePowersave)   ? 1u
+                                                         : (trulyIdle ? 1u : 2u);
                     if (++downHold[d] < holdNeed) {
                         want = domCur[d];
                     } else {
                         downHold[d] = 0u;
                         const uint32_t diff = domCur[d] - want;
-                        uint32_t step = trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
+                        uint32_t step = (profile == kProfilePowersave)
+                            ? (diff > 10u ? 10u : diff)
+                            : (trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u));
                         want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
                     }
                 } else {
                     downHold[d] = 0u;
                 }
-                /* Final safety invariant: no smoothing branch may ever exceed active cap. */
+                /* Final safety invariants: never exceed active cap, and never step up on invalid TSENS read. */
                 if (want > effCap) want = effCap;
+                if (tsensBad[d] && want > domCur[d]) want = domCur[d];
 
                 if (want != domCur[d]) {
                     if (fcSetLevel(d, want)) domCur[d] = want;
                 }
                 __atomic_store_n(&gCpuLiveMHz[d], domMHz(d, domCur[d]), __ATOMIC_RELEASE);
             }
+            const uint32_t liveMHz[2] = { domMHz(0, domCur[0]), domMHz(1, domCur[1]) };
+            const uint32_t maxMHz[2]  = { domMHz(0, domTarget[0]), domMHz(1, domTarget[1]) };
+            publishCpuSnap(1u, liveMHz, maxMHz, lastUtil, lastTempDeci,
+                           profile, __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
         }
     }
 
@@ -616,14 +731,15 @@ extern "C" uint32_t baldur_panel_hw_hz(void) {
 
 extern "C" void baldur_cpu_telemetry(uint32_t out[8]) {
     if (!out) return;
-    out[0] = __atomic_load_n(&gCpuLiveMHz[0], __ATOMIC_ACQUIRE);
-    out[1] = __atomic_load_n(&gCpuLiveMaxMHz[0], __ATOMIC_ACQUIRE);
-    out[2] = __atomic_load_n(&gCpuLiveUtilPct[0], __ATOMIC_ACQUIRE);
-    out[3] = (uint32_t)__atomic_load_n(&gCpuLiveTempDeci[0], __ATOMIC_ACQUIRE);
-    out[4] = __atomic_load_n(&gCpuLiveMHz[1], __ATOMIC_ACQUIRE);
-    out[5] = __atomic_load_n(&gCpuLiveMaxMHz[1], __ATOMIC_ACQUIRE);
-    out[6] = __atomic_load_n(&gCpuLiveUtilPct[1], __ATOMIC_ACQUIRE);
-    out[7] = (uint32_t)__atomic_load_n(&gCpuLiveTempDeci[1], __ATOMIC_ACQUIRE);
+    const CpuTelemetrySnapshot snap = readCpuSnap();
+    out[0] = snap.mhz[0];
+    out[1] = snap.maxMHz[0];
+    out[2] = snap.utilPct[0];
+    out[3] = (uint32_t)snap.tempDeci[0];
+    out[4] = snap.mhz[1];
+    out[5] = snap.maxMHz[1];
+    out[6] = snap.utilPct[1];
+    out[7] = (uint32_t)snap.tempDeci[1];
 }
 
 extern "C" void baldur_input_boost(uint32_t ms) {
@@ -659,9 +775,91 @@ extern "C" void baldur_gpu_activity_notify(uint32_t busyPct) {
     }
 }
 
+static int baldur_power_profile_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = (int)__atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE);
+    const int err = SYSCTL_OUT(req, &val, sizeof(val));
+    if (err || !req->newptr) return err;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (req->newlen != sizeof(val)) return EINVAL;
+    const int inErr = SYSCTL_IN(req, &val, sizeof(val));
+    if (inErr) return inErr;
+    if (val < (int)kProfileBalanced || val > (int)kProfilePowersave) return EINVAL;
+    if (__atomic_load_n(&gCpuWorkerReady, __ATOMIC_ACQUIRE) == 0u) return ENXIO;
+    __atomic_store_n(&gPowerProfile, (uint32_t)val, __ATOMIC_RELEASE);
+    if (gCpuSnapLock) {
+        IOSimpleLockLock(gCpuSnapLock);
+        gCpuSnap.profile = (uint32_t)val;
+        IOSimpleLockUnlock(gCpuSnapLock);
+    }
+    thread_wakeup(event_t(&gBoostWait));
+    printf("BALDUR CpuFreq: power_profile=%d (%s)\n",
+           val, val == (int)kProfilePerformance ? "performance"
+              : val == (int)kProfilePowersave   ? "powersave" : "balanced");
+    return 0;
+}
+
+static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    const CpuTelemetrySnapshot snap = readCpuSnap();
+    char text[224];
+    int n = snprintf(text, sizeof(text),
+                     "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
+                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u\n",
+                     snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
+                     snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
+                     snap.profile, snap.panelHz, snap.ready);
+    if (n < 0) {
+        text[0] = '\0';
+        n = 0;
+    }
+    const size_t len = ((size_t)n < sizeof(text)) ? (size_t)n + 1 : sizeof(text);
+    return SYSCTL_OUT(req, text, len);
+}
+
+static struct sysctl_oid gPowerProfileOid;
+static struct sysctl_oid gCpuInfoOid;
+static bool gCpuSysctlsReg = false;
+
+static void registerCpuSysctls() {
+    if (gCpuSysctlsReg) return;
+    gPowerProfileOid.oid_parent = &sysctl__kern_children;
+    gPowerProfileOid.oid_number = OID_AUTO;
+    gPowerProfileOid.oid_kind = (int)(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gPowerProfileOid.oid_name = "baldur_power_profile";
+    gPowerProfileOid.oid_handler = baldur_power_profile_sysctl;
+    gPowerProfileOid.oid_fmt = "I";
+    gPowerProfileOid.oid_descr = "BALDUR CPU power profile (0=balanced, 1=performance, 2=powersave)";
+    gPowerProfileOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gPowerProfileOid);
+
+    gCpuInfoOid.oid_parent = &sysctl__kern_children;
+    gCpuInfoOid.oid_number = OID_AUTO;
+    gCpuInfoOid.oid_kind = (int)(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gCpuInfoOid.oid_name = "baldur_cpu_info";
+    gCpuInfoOid.oid_handler = baldur_cpu_info_sysctl;
+    gCpuInfoOid.oid_fmt = "A";
+    gCpuInfoOid.oid_descr = "BALDUR CPU frequency, thermal and profile telemetry";
+    gCpuInfoOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCpuInfoOid);
+    gCpuSysctlsReg = true;
+}
+
 extern "C" void baldur_cpufreq_probe(void) {
     static volatile uint32_t gStarted = 0;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+
+    if (!gCpuSnapLock) gCpuSnapLock = IOSimpleLockAlloc();
+    unsigned profArg = 0u;
+    if (PE_parse_boot_argn("baldur-power-profile", &profArg, sizeof(profArg)) &&
+        profArg <= kProfilePowersave) {
+        __atomic_store_n(&gPowerProfile, profArg, __ATOMIC_RELEASE);
+        if (gCpuSnapLock) {
+            IOSimpleLockLock(gCpuSnapLock);
+            gCpuSnap.profile = profArg;
+            IOSimpleLockUnlock(gCpuSnapLock);
+        }
+    }
+    registerCpuSysctls();
 
     unsigned mode = 2u;  // Default ON: SM8850P dual-cluster DVFS + thermal guard
     (void)PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));

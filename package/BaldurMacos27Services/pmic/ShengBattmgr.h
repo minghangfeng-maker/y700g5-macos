@@ -19,31 +19,39 @@ extern "C" {
 #define SHENG_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define SHENG_BATTMGR_OP_NOTIFICATION 0x07u
 #define SHENG_BATTMGR_OP_BATTERY_GET 0x30u
+#define SHENG_BATTMGR_OP_BATTERY_SET 0x31u
 #define SHENG_BATTMGR_OP_USB_GET 0x32u
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
+#define SHENG_BATTMGR_OP_CHG_CTRL_LIMIT_EN 0x48u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
+#define SHENG_BATTMGR_PROP_CHG_CTRL_LIM 10u      /* BATT_CHG_CTRL_LIM (uA), Qualcomm & vendor layouts */
+#define SHENG_BATTMGR_PROP_CHG_CTRL_LIM_MAX 11u  /* BATT_CHG_CTRL_LIM_MAX (uA), Qualcomm & vendor layouts */
+#define SHENG_BATTMGR_PROP_CHG_CTRL_EN 24u       /* BATT_CHG_CTRL_EN (QTI standard numbering) */
+#define SHENG_BATTMGR_PROP_CHG_CTRL_START 25u    /* BATT_CHG_CTRL_START_THR (QTI standard numbering) */
+#define SHENG_BATTMGR_PROP_CHG_CTRL_END 26u      /* BATT_CHG_CTRL_END_THR (QTI standard numbering) */
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 
-/* The fields one refresh reads, in order (at most 32: valid has a bit per field). */
+/* The fields one refresh reads, in order (at most 64: valid has a bit per field). */
 enum {
     BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge, BmUsbOnline, BmUsbType, BmUsbVoltage,
     BmUsbCurrent, BmTimeToEmpty, BmTimeToFull, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmFull, BmDesign,
     BmCycles,
     /* the charger's state: port type as charger detection saw it, input current limit and the most the port offers (uA), charge type,
-     * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
-     * authentication of both cells, input suspended */
+     * thermal level / BATT_CHG_CTRL_LIM, the charge current the charger runs, the board's view of the adapter (type, watts, PD
+     * authenticated), battery authentication of both cells, input suspended, BATT_CHG_CTRL_LIM_MAX & charge control readback (qti_ids) */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmChargeLimitMax, BmChgCtrlEn, BmChgCtrlStart, BmChgCtrlEnd, BmFields
 };
 
 typedef struct {
     int32_t value[BmFields];
-    uint32_t valid;               /* bit per field in the latest refresh */
-    uint32_t charge_known;        /* last successful status/USB-online readings survive transient errors */
-    uint8_t cursor, in_flight, enabled, slow_due;
+    uint64_t valid;               /* bit per field in the latest refresh */
+    uint64_t charge_known;        /* last successful status/USB-online readings survive transient errors */
+    uint64_t readback_mask;       /* targeted high-priority GET readback mask (e.g. after SET or during shutdown) */
+    uint8_t cursor, readback_field, in_flight, enabled, slow_due;
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     /* wuji: the firmware is Qualcomm's own battery charger (Lenovo's build on the SOCCP, DT qcom,battery-charger), not Xiaomi's: the
@@ -62,6 +70,22 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
+    /* Charge control threshold write (BATTMGR_CHG_CTRL_LIMIT_EN 0x48: enable, target_soc, delta_soc). */
+    uint8_t chg_ctrl_due, chg_ctrl_in_flight;
+    uint8_t chg_ctrl_enable, chg_ctrl_target_soc, chg_ctrl_delta_soc;
+    uint8_t chg_ctrl_if_enable, chg_ctrl_if_target, chg_ctrl_if_delta;
+    uint32_t chg_ctrl_gen, chg_ctrl_if_gen, chg_ctrl_acked_gen;
+    uint8_t chg_ctrl_acked_valid, chg_ctrl_acked_enable, chg_ctrl_acked_target, chg_ctrl_acked_delta;
+    uint8_t chg_ctrl_receipt, chg_ctrl_needs_readback, chg_ctrl_stale_owed;
+    uint32_t chg_ctrl_sets;
+    int32_t chg_ctrl_result;
+    /* Fast-charge current limit write (BATTMGR_BAT_PROPERTY_SET 0x31, BATT_CHG_CTRL_LIM=10, uA). */
+    uint8_t chg_curr_due, chg_curr_in_flight, chg_curr_acked_valid;
+    uint8_t chg_curr_receipt, chg_curr_needs_readback, chg_curr_stale_owed;
+    uint32_t chg_curr_ua, chg_curr_if_ua, chg_curr_acked_ua;
+    uint32_t chg_curr_gen, chg_curr_if_gen, chg_curr_acked_gen;
+    uint32_t chg_curr_sets;
+    int32_t chg_curr_result;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -98,6 +122,24 @@ void sheng_battmgr_timeout(ShengBattmgr *b);
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length);
 /* The power source values from the fields read so far. */
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+/* Non-zero while any read or write request is awaiting a response. */
+int sheng_battmgr_busy(const ShengBattmgr *b);
+/* Send failed locally (e.g. GLINK queue full): clear in-flight state immediately instead of waiting for timeout. */
+void sheng_battmgr_send_failed(ShengBattmgr *b);
+/* Queue or replace a BATTMGR_CHG_CTRL_LIMIT_EN (0x48) threshold update; invalidates previous ACK. */
+void sheng_battmgr_set_chg_ctrl(ShengBattmgr *b, uint8_t enable, uint8_t target_soc, uint8_t delta_soc, uint32_t gen);
+/* Cancel an unsent queued 0x48 write. */
+void sheng_battmgr_cancel_chg_ctrl(ShengBattmgr *b);
+/* Queue or replace a BATTMGR_BAT_PROPERTY_SET (0x31, BATT_CHG_CTRL_LIM=10) fast-charge current limit update (uA); invalidates previous ACK. */
+void sheng_battmgr_set_chg_current(ShengBattmgr *b, uint32_t ua, uint32_t gen);
+/* Cancel an unsent queued 0x31 write. */
+void sheng_battmgr_cancel_chg_current(ShengBattmgr *b);
+/* Queue high-priority targeted GET readbacks for the bits set in mask (e.g. BmThermalLevel, BmChargeLimitMax, BmChgCtrl*). */
+void sheng_battmgr_request_readback(ShengBattmgr *b, uint64_t mask);
+/* Encode standalone 24-byte control requests. */
+uint32_t sheng_battmgr_encode_chg_ctrl(uint8_t out[SHENG_BATTMGR_REQUEST_BYTES],
+                                       uint8_t enable, uint8_t target_soc, uint8_t delta_soc);
+uint32_t sheng_battmgr_encode_chg_current(uint8_t out[SHENG_BATTMGR_REQUEST_BYTES], uint32_t ua);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 bool wuji_dpout_busy(void);   /* WujiDp.cpp */
 
+static bool mdp_standby_seen;
+
 #define MDP_CC_PA    0x9ba2000u
 #define MDP_CMD      0x8164u   /* bit 0: update, 1: root on whatever hangs on it, 4: written and not updated, 31: the root is off */
 #define MDP_CFG      0x8168u   /* 12:8 of it the source, 1: PLL0; 4:0: twice the divider, less one */
@@ -254,6 +256,7 @@ mdp_less(const struct mdp_clock *m)
 bool
 wuji_mdp_due(void)
 {
+	__atomic_store_n(&mdp_standby_seen, true, __ATOMIC_RELEASE);
 	struct mdp_clock *m = __atomic_load_n(&mdp, __ATOMIC_ACQUIRE);
 	if (!m) {
 		return false;
@@ -293,6 +296,7 @@ wuji_mdp_change(bool still)
 void
 wuji_mdp_told(bool going)
 {
+	__atomic_store_n(&mdp_standby_seen, true, __ATOMIC_RELEASE);
 	struct mdp_clock *m = __atomic_load_n(&mdp, __ATOMIC_ACQUIRE);
 	if (!m) {
 		return;
@@ -324,6 +328,25 @@ wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz)
 	}
 	if (!m && !(m = mdp_get())) {
 		return ENOMEM;
+	}
+	const bool has_standby = __atomic_load_n(&mdp_standby_seen, __ATOMIC_ACQUIRE);
+	if (!has_standby && who == MdpExternal) {
+		IOLockLock(m->lock);
+		const uint32_t target_khz = steps[mdp_step(kHz)].khz;
+		if (kHz == 0u || target_khz <= 337000u) {
+			/* <= 337 MHz requires no PLL/divider change: immediate and safe without standby thread. */
+			m->want[who] = kHz;
+			IOLockUnlock(m->lock);
+			return 0;
+		}
+		if (m->stuck) {
+			IOLockUnlock(m->lock);
+			return ETIMEDOUT;
+		}
+		/* Without a real hardware DSI stop-scan standby handshake, refuse any >337 MHz PLL change. */
+		IOLockUnlock(m->lock);
+		WUJI_LOG("wuji mdp: refusing >337 MHz PLL change (%u kHz): no hardware DSI stop-scan handshake\n", kHz);
+		return ENOTSUP;
 	}
 	IOLockLock(m->lock);
 	const uint32_t was = m->want[who];

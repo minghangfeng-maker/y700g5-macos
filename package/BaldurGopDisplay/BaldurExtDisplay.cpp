@@ -4,7 +4,8 @@
 // frames go into ordinary memory (compose()). Without a monitor that is all, and they are reported done at 60 Hz; with one the picture then goes
 // to its scanout, and is reported done once that has taken it, by its own frames.
 //
-// Boot-arg wuji-dp=2 (3: and WujiDp.cpp lights monitors by itself) makes it, unplugged; without it nothing here runs, not even the class's registration.
+// Boot-arg wuji-dp defaults to 3 (second display registered and WujiDp.cpp automatically lights plugged monitors);
+// pass wuji-dp=2 to register unplugged/manual-only, or wuji-dp=0 to disable the external display driver completely.
 // kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 40 a 3840 x 2160 and 50 a 5120 x 2880 one (112.5 MiB while it
 // is in), 0 takes it out; read: state and counters. A change is made
 // on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. All but 0 are EAGAIN until
@@ -72,6 +73,7 @@ void flush_dcache64(addr64_t addr, unsigned count, int phys);
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
 uint64_t native_legacy_surface_stride(OSObject *), native_legacy_surface_allocation(OSObject *);
+uint64_t native_legacy_surface_base_offset(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
 void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
 bool native_legacy_set_refresh_properties(void *display);
@@ -391,6 +393,8 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         memcpy(&surface, q + kRequestSurfaces, sizeof surface);
         IOMemoryMap *map = nullptr;
         if (surface) {
+            /* Explicitly refuse compressed '&BGA' or unsupported layouts before linear CPU read. */
+            if (!isBgra(surface) && !isHalf(surface)) return false;
             uint32_t from[4], to[4];
             memcpy(from, q + kRequestRect0, sizeof from);
             memcpy(to, q + kRequestRect1, sizeof to);
@@ -398,14 +402,24 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             f.stride = native_legacy_surface_stride(surface);
             if (isHalf(surface) && !(f.half = halfTable())) return false;
             IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+            const uint64_t baseOffset = native_legacy_surface_base_offset(surface);
+            if (baseOffset == UINT64_MAX) return false;
             map = memory ? memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache) : nullptr;
-            if (!map || !map->getVirtualAddress() || map->getLength() < native_legacy_surface_allocation(surface)) {
+            if (!map || !map->getVirtualAddress() || map->getLength() < native_legacy_surface_allocation(surface) ||
+                baseOffset >= map->getLength()) {
                 OSSafeReleaseNULL(map);
                 return false;
             }
-            f.src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
+            const uint64_t bpp = f.half ? 8ull : 4ull;
+            const uint64_t needBytes = (uint64_t)f.sy * f.stride + ((uint64_t)f.h ? ((uint64_t)(f.h - 1u) * f.stride + (uint64_t)(f.sx + f.w) * bpp) : 0ull);
+            if (needBytes > map->getLength() - baseOffset) {
+                OSSafeReleaseNULL(map);
+                return false;
+            }
+            f.src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + baseOffset;
             // Lines of the frame before, in a surface the GPU wrote (NativeLegacyDisplay's copy does the same).
-            flush_dcache64(static_cast<addr64_t>(map->getVirtualAddress()), static_cast<unsigned>(map->getLength()), false);
+            flush_dcache64(static_cast<addr64_t>(map->getVirtualAddress() + baseOffset),
+                           static_cast<unsigned>(map->getLength() - baseOffset), false);
         }
         uint64_t digest = 0;                     // not of a monitor's: nobody compares it, and every frame would pay for it
         if (ext_compose(&f, reinterpret_cast<uint32_t *>(buffers[!front]), shown ? reinterpret_cast<uint32_t *>(buffers[front]) : nullptr, mode == EXT_REAL ? nullptr : &digest)) {
@@ -423,8 +437,9 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     }
     static bool isHalf(OSObject *surface) { return native_legacy_surface_format(surface) == 0x52476841 && !native_legacy_surface_planes(surface); }
     static bool isBgra(OSObject *surface) {
+        /* Strictly accept linear 'BGRA' only; reject compressed '&BGA' (0x26424741) from linear CPU reads. */
         const uint32_t format = native_legacy_surface_format(surface), planes = native_legacy_surface_planes(surface);
-        return (format == 0x42475241 && !planes) || (format == 0x26424741 && planes <= 1);
+        return format == 0x42475241u && planes == 0u;
     }
     const uint8_t *halfTable() {
         if (half || !(half = static_cast<uint8_t *>(IOMallocData(32768)))) return half;

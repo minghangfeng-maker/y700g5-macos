@@ -45,6 +45,7 @@ struct Undo {
 
 struct Out {
     static constexpr unsigned kEntries = 512, kStages = 6, kSameRate = 3;   // tries at training before it goes on slower
+    static uint32_t &phyBcrGen() { static uint32_t gen = 0u; return gen; }
     Undo entry[kEntries];
     uint32_t entries, from[kStages], stages;
     bool full;                                   // a change was not made, there was no room to remember it
@@ -54,6 +55,8 @@ struct Out {
     uint32_t detail[3];
 
     bool reverse, four;
+    bool releasedUsb3Bcr, releasedDpBcr;         // explicit BCR ownership (never blindly undo USB3_PHY_PRIM_BCR)
+    uint32_t usb3BcrGen;
     DpcdCaps dpcd;
     EdidSummary edid;
     uint8_t dpcdRaw[16], edidRaw[256], status[8], mstCap;   // DPCD 0x21, bit 0: a dock that can split one link between screens
@@ -246,14 +249,25 @@ struct Out {
             if (!wait(GccPhy, at + 4, 1u << 16, 1u << 16, 2000, 10) || !wait(GccPhy, at, kGdscPwrOnBit, kGdscPwrOnBit, 2000, 10))
                 return fail("PHY domain", rd(GccPhy, at), rd(GccPhy, at + 4));
         }
-        /* TB323FU bootloader leaves GCC_USB3_PHY_PRIM_BCR (0x0) asserted when USB3 is unused;
-         * journaled set() releases PHY/common BCRs and automatically restores them on undo(). */
+        /* TB323FU bootloader leaves GCC_USB3_PHY_PRIM_BCR (0x0) asserted when USB3 is unused.
+         * Track BCR release explicitly with a generation counter rather than in the blind undo
+         * journal so phyOff() NEVER re-asserts reset on an active or shared USB3 PHY. */
+        releasedUsb3Bcr = false;
+        releasedDpBcr = false;
+        usb3BcrGen = 0u;
         const uint32_t resets[3] = {rd(GccPhy, 0x0), rd(GccPhy, 0x4), rd(GccPhy, 0x8)};   // USB3_PHY, USB3PHY_PHY, USB3_DP_PHY
         if (resets[1] & 1u) return fail("USB3PHY_PHY is held in reset", resets[0], resets[1], resets[2]);
-        if (resets[0] & 1u) set(GccPhy, 0x0, 1u, 0u);
-        if (resets[2] & 1u) set(GccPhy, 0x8, 1u, 0u);
+        if (resets[0] & 1u) {
+            wr(GccPhy, 0x0, resets[0] & ~1u);
+            releasedUsb3Bcr = true;
+            usb3BcrGen = __atomic_add_fetch(&phyBcrGen(), 1u, __ATOMIC_ACQ_REL);
+        }
+        if (resets[2] & 1u) {
+            wr(GccPhy, 0x8, resets[2] & ~1u);
+            releasedDpBcr = true;
+        }
         if ((resets[0] | resets[2]) & 1u) {
-            delay(20);
+            pause(20);
             const uint32_t after0 = rd(GccPhy, 0x0), after2 = rd(GccPhy, 0x8);
             if ((after0 | after2) & 1u) return fail("PHY reset did not release", after0, resets[1], after2);
         }
@@ -262,7 +276,10 @@ struct Out {
         if (!clockOn(GccUsb, kGccUsb3ComAuxCbcr & 0xfff)) return fail("PHY common AUX clock", rd(GccUsb, kGccUsb3ComAuxCbcr & 0xfff));
 
         if (!mark(MarkPhy)) return fail("log");
-        const QmpComPlan plan = planQmpComForDp(rd(Qmp, kComPhyModeCtrl), !four, reverse, false);
+        /* Observe live QMP USB3 mode bit (bit 0) directly: never reset common block if combo 2-lane OR USB3 is active. */
+        const uint32_t curModeCtrl = rd(Qmp, kComPhyModeCtrl);
+        const bool usb3Live = (curModeCtrl & 0x01u) != 0u;
+        const QmpComPlan plan = planQmpComForDp(curModeCtrl, !four, reverse, usb3Live);
         put(Qmp, kComPwrDownCtrl, 0x01);
         if (plan.needComReset) {
             put(Qmp, kComResetOvrdCtrl, 0x0a);
@@ -771,7 +788,31 @@ struct Out {
         linkOff();
     }
     void phyOff() {
+        /* Observe USB3 mode bit BEFORE undo(0) turns off QMP AUX clocks; default conservative (true). */
+        bool usb3ActiveNow = true;
+        if (!stuck && stages > 0 &&
+            pmic::clockRuns(rd(GccUsb, kGccUsb3AuxCbcr & 0xfff)) &&
+            pmic::clockRuns(rd(GccUsb, kGccUsb3ComAuxCbcr & 0xfff))) {
+            usb3ActiveNow = (rd(Qmp, kComPhyModeCtrl) & 0x01u) != 0u;
+        }
         undo(0);
+        if (releasedDpBcr) {
+            const uint32_t v = rd(GccPhy, 0x8);
+            if (!(v & 1u)) wr(GccPhy, 0x8, v | 1u);
+            releasedDpBcr = false;
+        }
+        /* Re-assert GCC_USB3_PHY_PRIM_BCR ONLY when we released it in 4-lane DP-only mode,
+         * USB3 is confirmed inactive, and ownership generation still matches. */
+        if (releasedUsb3Bcr) {
+            const bool genMatch = (usb3BcrGen != 0u) &&
+                                  (usb3BcrGen == __atomic_load_n(&phyBcrGen(), __ATOMIC_ACQUIRE));
+            if (four && !usb3ActiveNow && genMatch) {
+                const uint32_t v = rd(GccPhy, 0x0);
+                if (!(v & 1u)) wr(GccPhy, 0x0, v | 1u);
+            }
+            releasedUsb3Bcr = false;
+            usb3BcrGen = 0u;
+        }
         if (!stuck) controller = false;
     }
     void off() { quietOff(); phyOff(); }

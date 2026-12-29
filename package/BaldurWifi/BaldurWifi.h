@@ -43,6 +43,17 @@ void baldur_wifi_net_radio_ready(const uint8_t mac[6]);
 // Called by BaldurWifiNet after queueing TX or station commands to wake the Ath12kWifi worker immediately.
 void baldur_wifi_runtime_wake(void);
 
+// Notify runtime worker when macOS Apple80211 kPowerSave mode changes (0..2).
+void baldur_wifi_runtime_ps_hint(uint32_t mode);
+
+// Clean shutdown/quiesce hook: stops Ath12kWifi, masks MSI/IRQ, stops MHI/PCIe DMA & SMMU SID 0x1401.
+void baldur_wifi_quiesce(void);
+void baldur_wifi_net_quiesce(void);
+void baldur_wifi_net_quiesce_sync(int can_wait);
+
+// Snapshot net-layer TX/RX frame counters and macOS power-save hint for kern.baldur_wifi telemetry.
+void baldur_wifi_net_stats(uint64_t *tx_frames, uint64_t *rx_frames, uint32_t *ps_hint);
+
 // Logging bridge into BaldurAth12kRuntime (rate-limited console log).
 void baldur_wifi_logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
