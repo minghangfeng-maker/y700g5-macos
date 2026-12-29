@@ -165,16 +165,23 @@ def build_apfs_boot_shim(work_dir: Path) -> Path:
     return out_exe
 
 
-def build_gpu_addon(metal_bundle: Path, apfs_shim: Path, out_path: Path) -> None:
+def build_gpu_addon(
+    metal_bundle: Path,
+    apfs_shim: Path,
+    out_path: Path,
+    *,
+    gpu_backend: str = "adreno",
+) -> None:
     """Pack bootshim/apfs_boot_util + GPUBundles/<MetalBundle> into NGPUADD2."""
     bundle_name = metal_bundle.name
     bundle_stem = metal_bundle.stem
     if not (metal_bundle / f"Contents/MacOS/{bundle_stem}").is_file():
         raise SystemExit(f"{bundle_name} has no Contents/MacOS/{bundle_stem}: {metal_bundle}")
-    if bundle_stem == "NativeAdrenoMetal" and not (
-        metal_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
-    ).is_file():
+    vk_dylib = metal_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
+    if gpu_backend == "adreno" and bundle_stem == "NativeAdrenoMetal" and not vk_dylib.is_file():
         raise SystemExit(f"{bundle_name} has no Contents/MacOS/libvulkan_freedreno.dylib: {metal_bundle}")
+    if gpu_backend == "nativemetal" and vk_dylib.exists():
+        raise SystemExit(f"{bundle_name} must not contain libvulkan_freedreno.dylib in nativemetal mode")
     entries: list[tuple[str, int, bytes]] = [
         ("bootshim/apfs_boot_util", 0o755, apfs_shim.read_bytes()),
     ]
@@ -405,7 +412,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root-partition", default="unixnu")
     parser.add_argument("--data-gib", type=int, default=None)
-    parser.add_argument("--gpu-backend", choices=("adreno", "soft"), default="adreno",
+    parser.add_argument("--gpu-backend", choices=("adreno", "nativemetal", "soft"), default="adreno",
                         help="GPU userspace Metal bundle backend (default: adreno)")
     parser.add_argument("--build-root-image", action="store_true")
     parser.add_argument("--data-dbr-cache", type=Path, default=None)
@@ -520,6 +527,10 @@ def main() -> None:
         metal_dir = out_dir / "adrenometal"
         build_script = ROOT / "scripts/build-baldur-adreno-metal.py"
         bundle_name = "NativeAdrenoMetal.bundle"
+    elif args.gpu_backend == "nativemetal":
+        metal_dir = out_dir / "nativemetal"
+        build_script = ROOT / "scripts/build-baldur-native-metal.py"
+        bundle_name = "NativeAdrenoMetal.bundle"
     else:
         metal_dir = out_dir / "softmetal"
         build_script = ROOT / "scripts/build-baldur-soft-metal.py"
@@ -535,7 +546,7 @@ def main() -> None:
         metal_bundle = cands[0]
     apfs_shim = build_apfs_boot_shim(out_dir / "work")
     gpu_addon = out_dir / "kernel.macho.gpuaddon"
-    build_gpu_addon(metal_bundle, apfs_shim, gpu_addon)
+    build_gpu_addon(metal_bundle, apfs_shim, gpu_addon, gpu_backend=args.gpu_backend)
 
     # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup + Metal bundle).
     data_dbr = out_dir / "data.dbr"

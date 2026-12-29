@@ -3102,7 +3102,8 @@ baldur_a840_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_lock(&gpu_lock);
 	for (unsigned i = 0; i < n; i++) {
 		const struct gpu_bo *b = gpu_bo_get(client, handle[i]);
-		if (b && b->iova && iova[i] >= b->iova && iova[i] + bytes[i] <= b->iova + b->bytes) {
+		if (b && b->iova && iova[i] >= b->iova && bytes[i] <= b->bytes &&
+		    iova[i] - b->iova <= b->bytes - bytes[i]) {
 			continue;
 		}
 		gpu_stale_count++;
@@ -3154,7 +3155,9 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 	}
 	const uint64_t t0 = mach_absolute_time();
 	uint64_t *ib = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
-	uint32_t *dw = kalloc_data(n * sizeof(uint32_t), Z_WAITOK), first = 0;
+	uint32_t *dw = kalloc_data(n * sizeof(uint32_t), Z_WAITOK);
+	uint32_t head[4] = { 0, 0, 0, 0 };
+	uint32_t head_words = 0;
 	if (!ib || !dw) {
 		if (ib) kfree_data(ib, n * sizeof(uint64_t));
 		if (dw) kfree_data(dw, n * sizeof(uint32_t));
@@ -3193,16 +3196,24 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		err = EINVAL;
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->iova && (b->perm & 1) && iova[i] >= b->iova &&
-			    iova[i] + bytes[i] <= b->iova + b->bytes) {
+			if (b->used && b->client == client && b->iova && (b->perm & 1) &&
+			    iova[i] >= b->iova && bytes[i] <= b->bytes &&
+			    iova[i] - b->iova <= b->bytes - bytes[i]) {
 				if (i == 0 && !b->pages) {
-					uint64_t pa = gpu_pool_pa + b->off + (iova[i] - b->iova);
+					const uint64_t off = b->off + (iova[i] - b->iova);
+					const uint32_t take_w = bytes[i] >= 16 ? 4u : (uint32_t)(bytes[i] / 4);
+					const uint64_t take_b = (uint64_t)take_w * 4u;
 					if (!b->coherent) {
-						gpu_pool_sync(pa - gpu_pool_pa, 4, true);
+						gpu_pool_sync(off, take_b, true);
 					}
-					vm_offset_t fv = gpu_pool_map(pa - gpu_pool_pa, 4);
-					first = fv ? *(const volatile uint32_t *)fv : 0;
-					gpu_pool_unmap(fv, pa - gpu_pool_pa, 4);
+					vm_offset_t fv = gpu_pool_map(off, take_b);
+					if (fv) {
+						for (uint32_t k = 0; k < take_w; k++) {
+							head[k] = ((const volatile uint32_t *)fv)[k];
+						}
+						head_words = take_w;
+						gpu_pool_unmap(fv, off, take_b);
+					}
 				}
 				ib[i] = iova[i];
 				dw[i] = (uint32_t)(bytes[i] / 4);
@@ -3232,7 +3243,14 @@ baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 	}
 	if (!err) {
 		gpu_reuse_check(client, ib, dw, n);
-		uint32_t thread = first == 0x70970001u ? 3 : 1;
+		/* Run user IB1 in BR+BV both-thread mode for legacy Turnip (CP_THREAD_CONTROL
+		 * 0x70970001) and NativeMetal A840 (CP_SET_MODE(0) [0x70e30001, 0] followed by
+		 * CP_THREAD_CONTROL(BOTH) [0x70970001, 3]). */
+		const uint32_t first = head_words ? head[0] : 0u;
+		const bool is_turnip = (head_words >= 2u && head[0] == 0x70970001u);
+		const bool is_nativemetal = (head_words >= 4u && head[0] == 0x70e30001u &&
+		    head[1] == 0u && head[2] == 0x70970001u && head[3] == 3u);
+		uint32_t thread = (is_turnip || is_nativemetal) ? 3u : 1u;
 		static int ctxsw = -1, last = -1;
 		if (ctxsw < 0) {
 			ctxsw = 1;

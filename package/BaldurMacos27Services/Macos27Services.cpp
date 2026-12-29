@@ -45,6 +45,8 @@ extern "C" void baldur_pmic_sysctls_init(void);
 extern "C" void wuji_extdisp_windowserver_exit(void);
 extern "C" void wuji_audio_publish(void);
 extern "C" void wuji_audio_start(void);
+extern "C" void baldur_video_probe(void);
+extern "C" bool baldur_video_diag(int32_t *outStage, int32_t *outErr, uint32_t *outEfuse, uint32_t *outInit);
 extern "C" volatile int32_t wuji_soccp_stats[16];
 extern "C" volatile int32_t native_battery_stats[16];
 extern "C" volatile int32_t native_adsp_stats[16];
@@ -250,6 +252,9 @@ void m45DiagThread(void *)
         int32_t btnStg = 0;
         uint32_t btnPolls = 0, btnRpts = 0, btnMask = 0;
         baldur_buttons_diag(&btnStg, &btnPolls, &btnRpts, &btnMask);
+        int32_t vpuStg = 0, vpuErr = 0;
+        uint32_t vpuEfuse = 0, vpuInit = 0;
+        const bool vpuActive = baldur_video_diag(&vpuStg, &vpuErr, &vpuEfuse, &vpuInit);
         printf("BALDUR M45-DIAG#%u: cdc=%d(%s,pc=%d,tr=%u:%x/%x) touch=%s(e=%x,id=%08x,p=%llu/%llu) "
                "usbhost=%s(e=%x,p=%u/%u,sc=%08x) wifi=p%u(%s,e=%d,bss=%u,st=%u) bl=s%d(l=%u,w=%u/%u) "
                "btn=s%d(p=%u,r=%u,m=%x) bat=s%d/soc%d(%d%%,%dmV,%dmA,c=%d) aud=ad%d/au%d/sv%d(a=%x,p=%x) gop=rot%u(f=%llu,t=%llu,rej=%llu)\n",
@@ -268,6 +273,10 @@ void m45DiagThread(void *)
                (unsigned)native_audio_stats[7],
                gRot, (unsigned long long)gFrm, (unsigned long long)gXfr,
                (unsigned long long)gRej);
+        if (vpuActive) {
+            printf("BALDUR VPU-DIAG#%u: stage=%d err=%d efuse=%#x init=%u\n",
+                   i + 1u, vpuStg, vpuErr, vpuEfuse, vpuInit);
+        }
     }
     IOExitThread();
 }
@@ -408,6 +417,7 @@ extern "C" void native_baldur_services_start(void)
     baldur_pmic_sysctls_init();
     wuji_audio_publish();
     wuji_audio_start();
+    baldur_video_probe();
 
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);

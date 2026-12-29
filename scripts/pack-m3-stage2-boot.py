@@ -911,6 +911,224 @@ def inject_gpu_firmware(
     return merged_path
 
 
+def inject_nativemetal_bundle(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    nm_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Replace GPUBundles/NativeAdrenoMetal.bundle inside NGPUADD2 with standalone NativeMetal A840."""
+    if not nm_dir.is_dir():
+        raise SystemExit(f"ERROR: --nativemetal-dir is not a directory: {nm_dir}")
+    bundle = nm_dir / "NativeAdrenoMetal.bundle"
+    if not bundle.is_dir():
+        raise SystemExit(f"ERROR: missing NativeAdrenoMetal.bundle in {nm_dir}")
+    exe = bundle / "Contents/MacOS/NativeAdrenoMetal"
+    if not exe.is_file():
+        raise SystemExit(f"ERROR: missing Contents/MacOS/NativeAdrenoMetal in {bundle}")
+    if not (bundle / "Contents/Info.plist").is_file():
+        raise SystemExit(f"ERROR: missing Contents/Info.plist in {bundle}")
+    if not (bundle / "Contents/_CodeSignature/CodeResources").is_file():
+        raise SystemExit(f"ERROR: missing Contents/_CodeSignature/CodeResources in {bundle}")
+    macos_files = sorted(p.name for p in (bundle / "Contents/MacOS").iterdir() if p.is_file())
+    if macos_files != ["NativeAdrenoMetal"]:
+        raise SystemExit(f"ERROR: unexpected Contents/MacOS entries in NativeMetal bundle: {macos_files}")
+
+    receipt_path = nm_dir / "bundle-receipt.json"
+    if not receipt_path.is_file():
+        raise SystemExit(f"ERROR: missing required bundle-receipt.json in {nm_dir}")
+    rep = json.loads(receipt_path.read_text(encoding="utf-8"))
+    cdh = macho_cdhash(exe)
+    exe_sha = sha256_file(exe)
+    if rep.get("cdhash") != cdh.hex():
+        raise SystemExit(f"ERROR: NativeMetal CDHash mismatch: computed {cdh.hex()} != receipt {rep.get('cdhash')}")
+    if rep.get("signed_executable_sha256") != exe_sha:
+        raise SystemExit(
+            f"ERROR: NativeMetal exe SHA-256 mismatch: computed {exe_sha} != receipt {rep.get('signed_executable_sha256')}"
+        )
+    if (
+        not isinstance(rep.get("driver_rev"), str) or len(rep["driver_rev"]) != 40
+        or rep.get("target") != "macos27"
+        or rep.get("page_size") != 4096
+        or rep.get("air_cache_entries") != 0
+        or rep.get("m2v_runtime") is not False
+        or rep.get("turnip_runtime") is not False
+    ):
+        raise SystemExit(f"ERROR: NativeMetal bundle-receipt.json failed policy check: {rep}")
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes}")
+
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if (
+            name.startswith("GPUBundles/NativeAdrenoMetal.bundle/")
+            or name == "GPUBundles/NativeAdrenoMetal.publish"
+            or name.startswith("GPUBundles/NativeSoftMetal.bundle/")
+            or name == "GPUBundles/NativeSoftMetal.publish"
+        ):
+            continue
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+
+    added = 0
+    for path in sorted(p for p in bundle.rglob("*") if p.is_file()):
+        rel = path.relative_to(bundle).as_posix()
+        is_exec = path.parent.name == "MacOS" or path.suffix == ".dylib"
+        mode = 0o755 if is_exec else 0o644
+        data = path.read_bytes()
+        entries.append((f"GPUBundles/NativeAdrenoMetal.bundle/{rel}", mode, len(data), zlib.compress(data, 9)))
+        added += 1
+    pub_bytes = b"1\n"
+    entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, len(pub_bytes), zlib.compress(pub_bytes, 9)))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    merged_addon = work_dir / "kernel.macho.nativemetal.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(
+        f"[*] Replaced GPU bundle with NativeMetal A840 in NGPUADD2 OK: {merged_addon} "
+        f"({added} bundle files, {len(entries)} total entries, {len(merged)} B, cdhash={cdh.hex()})"
+    )
+
+    # Deduplicate TrustCache module if cdh is already present in tc_path.
+    tc_raw = tc_path.read_bytes()
+    already_present = False
+    if len(tc_raw) >= 8:
+        (tc_count,) = struct.unpack_from("<I", tc_raw, 0)
+        for midx in range(tc_count):
+            mstart = struct.unpack_from("<I", tc_raw, 4 + 4 * midx)[0]
+            mend = struct.unpack_from("<I", tc_raw, 8 + 4 * midx)[0] if midx + 1 < tc_count else len(tc_raw)
+            if mend - mstart >= 24:
+                (n_ent,) = struct.unpack_from("<I", tc_raw, mstart + 20)
+                for e in range(n_ent):
+                    pos = mstart + 24 + e * 24
+                    if pos + 20 <= mend and tc_raw[pos : pos + 20] == cdh:
+                        already_present = True
+                        break
+            if already_present:
+                break
+    if already_present:
+        print(f"[*] TrustCache already contains NativeMetal cdhash={cdh.hex()}; skipping duplicate module")
+        return merged_addon, tc_path
+
+    merged_tc = append_trustcache_module(tc_path, [cdh], work_dir, tag="nativemetal")
+    return merged_addon, merged_tc
+
+
+def inject_video_firmware(
+    gpuaddon_path: Path,
+    video_fw_path: Path,
+    work_dir: Path,
+) -> Path:
+    """Merge device-signed vpu40_2v.mbn into NGPUADD2 at firmware/video/vpu40_2v.mbn."""
+    if not video_fw_path.is_file():
+        raise SystemExit(f"ERROR: --video-fw is not a file: {video_fw_path}")
+    fw_bytes = video_fw_path.read_bytes()
+    if len(fw_bytes) < 52 or len(fw_bytes) > 32 * 1024 * 1024:
+        raise SystemExit(f"ERROR: --video-fw invalid size {len(fw_bytes)} B: {video_fw_path}")
+    if fw_bytes[:4] != b"\x7fELF" or fw_bytes[4] != 1 or fw_bytes[5] != 1:
+        raise SystemExit(f"ERROR: --video-fw must be a 32-bit little-endian ELF MBN image: {video_fw_path}")
+    (phoff,) = struct.unpack_from("<I", fw_bytes, 28)
+    (phentsize, phnum) = struct.unpack_from("<HH", fw_bytes, 42)
+    if phentsize != 32 or phnum < 2 or phnum > 128 or phoff + phnum * 32 > len(fw_bytes):
+        raise SystemExit(f"ERROR: --video-fw invalid ELF program header table: phoff={phoff} phnum={phnum}")
+    has_hash = False
+    lo = 1 << 64
+    hi = 0
+    for i in range(phnum):
+        p_type, p_off, _vaddr, p_paddr, p_filesz, p_memsz, p_flags, _align = struct.unpack_from(
+            "<IIIIIIII", fw_bytes, phoff + i * 32
+        )
+        if p_filesz and p_off + p_filesz > len(fw_bytes):
+            raise SystemExit(f"ERROR: --video-fw segment {i} exceeds single-file MBN size")
+        if i > 0 and ((p_flags >> 24) & 7) == 2 and p_filesz > 0:
+            has_hash = True
+        if p_type == 1 and ((p_flags >> 24) & 7) != 2 and p_memsz > 0:
+            lo = min(lo, p_paddr)
+            hi = max(hi, (p_paddr + p_memsz + 0xfff) & ~0xfff)
+    if not has_hash or lo >= hi or (hi - lo) > 0x800000:
+        raise SystemExit(f"ERROR: --video-fw invalid hash/load span ({lo:#x}..{hi:#x}, max 8 MiB)")
+
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, _reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(f"ERROR: malformed NGPUADD2 total_bytes={total_bytes}")
+
+    dst_rel = "firmware/video/vpu40_2v.mbn"
+    entries: list[tuple[str, int, int, bytes]] = []
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry payload at index {idx}")
+        name = raw[cursor : cursor + name_len].split(b"\x00", 1)[0].decode("utf-8")
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        if name == dst_rel:
+            continue
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+
+    packed_fw = zlib.compress(fw_bytes, 9)
+    entries.append((dst_rel, 0o644, len(fw_bytes), packed_fw))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    merged_addon = work_dir / "kernel.macho.videofw.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(
+        f"[*] Injected {dst_rel} into NGPUADD2 OK: raw={len(fw_bytes)} B, "
+        f"compressed={len(packed_fw)} B, total={len(merged)} B"
+    )
+    return merged_addon
+
+
 def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
     sys.path.insert(0, str(ROOT / "tools"))
     from baldur_bootargs import check_bootargs, load_bootargs  # type: ignore
@@ -953,6 +1171,10 @@ def main() -> None:
                     help="Directory containing signed Library/Audio/Plug-Ins/HAL/ShengAudio.driver (+ report.json)")
     ap.add_argument("--audio-fw-dir", type=Path, default=None,
                     help="Directory containing TB323FU aw882xx-34.txt and aw882xx-37.txt amplifier scripts")
+    ap.add_argument("--nativemetal-dir", type=Path, default=None,
+                    help="Directory containing standalone NativeMetal A840 NativeAdrenoMetal.bundle (+ bundle-receipt.json)")
+    ap.add_argument("--video-fw", type=Path, default=None,
+                    help="Optional device-signed vpu40_2v.mbn to inject into NGPUADD2 at firmware/video/vpu40_2v.mbn")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--ensure-adt-appleid", action="store_true",
@@ -1030,6 +1252,19 @@ def main() -> None:
         gpuaddon_in = inject_audio_amp_scripts(
             gpuaddon_in,
             args.audio_fw_dir.resolve(),
+            work_dir,
+        )
+    if args.nativemetal_dir is not None:
+        gpuaddon_in, trustcache_in = inject_nativemetal_bundle(
+            gpuaddon_in,
+            trustcache_in,
+            args.nativemetal_dir.resolve(),
+            work_dir,
+        )
+    if args.video_fw is not None:
+        gpuaddon_in = inject_video_firmware(
+            gpuaddon_in,
+            args.video_fw.resolve(),
             work_dir,
         )
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])

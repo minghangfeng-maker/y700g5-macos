@@ -5,6 +5,11 @@
     "repository": "https://github.com/UniXNU/UniXNU.git",
     "commit": "2d8ccca90233ae45f4e100ca7e97bdf668e2db4a"
   },
+  "nativemetal": {
+    "repository": "https://github.com/zhangxucheng018/NativeMetal.git",
+    "branch": "iceland/a840-main",
+    "commit": "5620c1960cfd2d2fb6588a87cbf409ea61e52134"
+  },
   "xnu": {
     "version": "12377.121.6",
     "commit": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"

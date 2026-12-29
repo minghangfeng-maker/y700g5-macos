@@ -69,6 +69,7 @@ public:
 	int client_ = -1;
 	task_t task_ = TASK_NULL;
 	IOMemoryDescriptor **views_ = nullptr;
+	uint64_t queue_mask_ = 0; /* bit (q - 1) set for open NativeAdreno queue id q in 1..64 */
 
 	void free(void) override;
 	IOReturn clientClose(void) override;
@@ -99,6 +100,7 @@ AGXDeviceUserClient::free(void)
 IOReturn
 AGXDeviceUserClient::clientClose(void)
 {
+	__atomic_store_n(&queue_mask_, 0ull, __ATOMIC_RELEASE);
 	if (client_ >= 0) {
 		baldur_a840_close(client_);
 		client_ = -1;
@@ -158,8 +160,8 @@ static const uint16_t baldur_gpu_sizes[19][2] = {
 	{ 0, sizeof(NativeAdrenoAbiStatus) },
 	{ sizeof(NativeAdrenoAbiMetadata), 0 },
 	{ sizeof(NativeAdrenoAbiMetadata), sizeof(NativeAdrenoAbiMetadata) },
-	{ 0xffff, 0xffff },
-	{ 0xffff, 0xffff },
+	{ sizeof(NativeAdrenoAbiQueue), sizeof(NativeAdrenoAbiQueueReply) },
+	{ sizeof(NativeAdrenoAbiQueue), 0 },
 	{ sizeof(NativeAdrenoAbiBoCpuMap), sizeof(NativeAdrenoAbiBoCpuMapReply) },
 	{ sizeof(NativeAdrenoAbiBoCpuUnmap), 0 },
 	{ 0, sizeof(NativeAdrenoAbiDeviceInfo) },
@@ -223,7 +225,10 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		const size_t head = offsetof(NativeAdrenoAbiSubmit, buffers);
 		memcpy(&a, in, head);
 		const uint32_t max = (uint32_t)((in_len - head) / sizeof(NativeAdrenoAbiSubmitBuffer));
-		if (!a.buffer_count || a.buffer_count > max || a.queue) {
+		const uint64_t qmask = __atomic_load_n(&queue_mask_, __ATOMIC_ACQUIRE);
+		const bool valid_queue = (a.queue == 0ull) ||
+		    (a.queue <= 64ull && (qmask & (1ull << (a.queue - 1ull))) != 0ull);
+		if (!a.buffer_count || a.buffer_count > max || !valid_queue) {
 			return kIOReturnBadArgument;
 		}
 		if (a.reserved != 0) {
@@ -309,6 +314,47 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			memcpy(out, &a, sizeof(a));
 		}
 		return baldur_gpu_ret(err);
+	}
+	case NativeAdrenoMethodCreateQueue: {
+		NativeAdrenoAbiQueue a;
+		NativeAdrenoAbiQueueReply r = { 0 };
+		memcpy(&a, in, sizeof(a));
+		if (a.queue != 0ull) {
+			return kIOReturnBadArgument;
+		}
+		uint64_t mask = __atomic_load_n(&queue_mask_, __ATOMIC_ACQUIRE);
+		for (;;) {
+			if (mask == ~0ull) {
+				return kIOReturnNoResources;
+			}
+			const unsigned bit = (unsigned)__builtin_ctzll(~mask);
+			const uint64_t next = mask | (1ull << bit);
+			if (__atomic_compare_exchange_n(&queue_mask_, &mask, next, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				r.queue = (uint64_t)bit + 1ull;
+				memcpy(out, &r, sizeof(r));
+				return kIOReturnSuccess;
+			}
+		}
+	}
+	case NativeAdrenoMethodCloseQueue: {
+		NativeAdrenoAbiQueue a;
+		memcpy(&a, in, sizeof(a));
+		if (a.queue == 0ull || a.queue > 64ull) {
+			return kIOReturnBadArgument;
+		}
+		const uint64_t bit = 1ull << (a.queue - 1ull);
+		uint64_t mask = __atomic_load_n(&queue_mask_, __ATOMIC_ACQUIRE);
+		for (;;) {
+			if ((mask & bit) == 0ull) {
+				return kIOReturnBadArgument;
+			}
+			const uint64_t next = mask & ~bit;
+			if (__atomic_compare_exchange_n(&queue_mask_, &mask, next, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				return kIOReturnSuccess;
+			}
+		}
 	}
 	case NativeAdrenoMethodBoCpuMap: {
 		NativeAdrenoAbiBoCpuMap a;

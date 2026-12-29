@@ -16,9 +16,9 @@ on:
         type: boolean
         default: true
       gpu_backend:
-        description: Userspace Metal bundle backend (adreno = Turnip A840 + metal2vulkan; soft = SoftMetal)
+        description: Userspace Metal bundle backend (adreno = Turnip A840; nativemetal = NativeMetal A840; soft = SoftMetal)
         type: choice
-        options: [adreno, soft]
+        options: [adreno, nativemetal, soft]
         default: adreno
 
 permissions:
@@ -59,6 +59,13 @@ jobs:
           repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
           print("unixnu_repo=" + repo)
           print("unixnu_commit=" + entry["commit"])
+          nm = lock.get("nativemetal") or {}
+          if not isinstance(nm, dict) or not nm.get("commit"):
+              raise SystemExit("upstream.lock.json must pin nativemetal.commit")
+          nm_repo = nm.get("repository") or "https://github.com/zhangxucheng018/NativeMetal.git"
+          nm_repo = re.sub(r"^https?://github\.com/", "", nm_repo).removesuffix(".git")
+          print("nativemetal_repo=" + nm_repo)
+          print("nativemetal_commit=" + nm["commit"])
           PY
 
       - name: Check out pinned UniXNU/UniXNU
@@ -67,6 +74,15 @@ jobs:
           repository: ${{ steps.pins.outputs.unixnu_repo }}
           ref: ${{ steps.pins.outputs.unixnu_commit }}
           path: .work/UniXNU
+          persist-credentials: false
+
+      - name: Check out pinned NativeMetal A840
+        if: inputs.gpu_backend == 'nativemetal'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.nativemetal_repo }}
+          ref: ${{ steps.pins.outputs.nativemetal_commit }}
+          path: .work/NativeMetal
           persist-credentials: false
 
       - name: Check out pinned UniXNU/Ath12kWifi (1846d2d)
@@ -144,6 +160,21 @@ jobs:
           restore-keys: |
             baldur-gpu-userspace-v1-
 
+      - name: Restore NativeMetal A840 compiler and Rust cache
+        id: restore-nativemetal
+        if: inputs.gpu_backend == 'nativemetal'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/mesa-tools
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/mesa-tu-macos27.cross
+            .work/UniXNU/build/native-metal-v2-work/cargo-target
+            ~/.cargo/registry
+          key: baldur-nativemetal-v2-${{ runner.os }}-${{ runner.arch }}-xcode266-py313-${{ hashFiles('upstream.lock.json', 'scripts/build-baldur-native-metal.py') }}
+
       - name: Compute content-addressed XNU cache keys
         id: cache-key
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
@@ -203,6 +234,20 @@ jobs:
             .work/UniXNU/build/adreno-metal-bridge/macos27
             ~/.cargo/registry
           key: baldur-gpu-userspace-v1-${{ hashFiles('upstream.lock.json', 'scripts/build-baldur-adreno-metal.py') }}
+
+      - name: Save NativeMetal A840 compiler and Rust cache
+        if: success() && inputs.gpu_backend == 'nativemetal' && steps.restore-nativemetal.outputs.cache-hit != 'true' && hashFiles('.work/UniXNU/build/mesa-tu-macos27/src/freedreno/ir3/libfreedreno_ir3.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/UniXNU/.cache/mesa-venv
+            .work/UniXNU/.cache/mesa-work
+            .work/UniXNU/.cache/mesa-tools
+            .work/UniXNU/build/mesa-tu-macos27
+            .work/UniXNU/build/mesa-tu-macos27.cross
+            .work/UniXNU/build/native-metal-v2-work/cargo-target
+            ~/.cargo/registry
+          key: baldur-nativemetal-v2-${{ runner.os }}-${{ runner.arch }}-xcode266-py313-${{ hashFiles('upstream.lock.json', 'scripts/build-baldur-native-metal.py') }}
 
       - name: Record XNU cache state
         run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
