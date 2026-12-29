@@ -354,7 +354,27 @@ def stage_a840_sources(src_dir: Path, staged_dir: Path, chip_id: str, uche_trap_
     if new_cap != cap_text:
         cap_path.write_text(new_cap, encoding="utf-8")
 
-    # 3. Validate driver/Info.plist contract.
+    # 3. Ensure explicit C++20 <algorithm>/<iterator> includes for LLVM 23+ libc++
+    #    where <vector>/<deque> no longer pull std::ranges::copy/fill/move transitively.
+    header_fixes: list[tuple[str, str, str]] = [
+        ("backend/device.h", "#include <atomic>\n", "#include <algorithm>\n#include <atomic>\n"),
+        ("compiler/compiler.h", "#include <memory>\n", "#include <algorithm>\n#include <iterator>\n#include <memory>\n"),
+        ("compiler/libraries.cpp", "#include <list>\n", "#include <algorithm>\n#include <list>\n"),
+        ("driver/Upkeep.mm", "#include <algorithm>\n", "#include <algorithm>\n#include <iterator>\n"),
+        ("driver/metal4/CommandBuffer4.mm", "#include <iterator>\n", "#include <algorithm>\n#include <iterator>\n"),
+        ("driver/metal4/TextureViewPool.mm", "#include <map>\n", "#include <algorithm>\n#include <map>\n"),
+    ]
+    for rel, anchor, replacement in header_fixes:
+        hp = staged_dir / rel
+        if not hp.is_file():
+            raise SystemExit(f"Missing expected TurnipMetal source file for header fix: {hp}")
+        htxt = hp.read_text(encoding="utf-8")
+        if replacement not in htxt:
+            if anchor not in htxt:
+                raise SystemExit(f"Unexpected include layout in {hp}: anchor {anchor!r} not found")
+            hp.write_text(htxt.replace(anchor, replacement, 1), encoding="utf-8")
+
+    # 4. Validate driver/Info.plist contract.
     plist = plistlib.loads((staged_dir / "driver/Info.plist").read_bytes())
     if plist.get("CFBundleExecutable") != "TurnipMetal" or plist.get("NSPrincipalClass") != "TurnipMetalDevice":
         raise SystemExit(f"Unexpected driver/Info.plist contract: {plist}")
