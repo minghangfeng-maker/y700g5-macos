@@ -40,8 +40,20 @@ jobs:
         run: |
           set -euo pipefail
           bash userland/BaldurControl/build.sh out
+          check_4k_arm64e() {
+            python3 - "$1" <<'PY'
+          import importlib.util, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("btm", "scripts/build-baldur-turnip-metal.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          cdhash, page = mod.inspect_macho_signature(Path(sys.argv[1]))
+          assert page == 4096, f"expected 4096-byte CodeDirectory pages, got {page}"
+          print(f"[+] Verified thin arm64e 4K CodeDirectory OK: {sys.argv[1]} cdhash={cdhash.hex()} page={page}")
+          PY
+          }
           file out/BaldurControl.app/Contents/MacOS/BaldurControl | grep -q "arm64e"
-          codesign -dvvv out/BaldurControl.app 2>&1 | grep -q "Page size=4096"
+          check_4k_arm64e out/BaldurControl.app/Contents/MacOS/BaldurControl
           mkdir -p out/stage
           cp -R out/BaldurControl.app out/stage/BaldurControl.app
           cp userland/BaldurControl/install.sh \
@@ -60,7 +72,7 @@ jobs:
           tar -xzf out/baldur-control-arm64.tar.gz -C out/verify
           codesign --verify --deep --strict --verbose=2 out/verify/BaldurControl.app
           file out/verify/BaldurControl.app/Contents/MacOS/BaldurControl | grep -q "arm64e"
-          codesign -dvvv out/verify/BaldurControl.app 2>&1 | grep -q "Page size=4096"
+          check_4k_arm64e out/verify/BaldurControl.app/Contents/MacOS/BaldurControl
           test -x out/verify/baldur-control-helper
           test -x out/verify/install.sh
           test -x out/verify/uninstall.sh
