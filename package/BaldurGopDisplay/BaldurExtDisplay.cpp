@@ -82,11 +82,16 @@ OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uin
 void native_legacy_ioav_timing_colors(OSObject *timing, OSArray *colors);
 OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32_t encoding, uint32_t range, uint32_t eotf,
     uint32_t colorimetry, bool, const OSDictionary *, const OSDictionary *, const OSDictionary *, const OSSet *);
-// BaldurA840Core.c GPU fence API.
+// BaldurA840Core.c / BaldurTurnipGpu GPU fence & per-surface sync API.
 #ifndef WUJI_NO_GPU
-bool baldur_a840_ready(void);
+int baldur_a840_ready(void);
 uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
+__attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uint64_t timeout_ns) {
+    (void)memory;
+    (void)timeout_ns;
+    return -1;
+}
 #endif
 }
 IOReturn extSendAsyncResult(io_user_reference_t *reference, IOReturn result, io_user_reference_t *args, UInt32 count, IOOptionBits options)
@@ -352,7 +357,17 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         if (scanout(&scan) && !scan.free) { waiting = true; return; }   // both of its pages are in use
         bool good = true;
 #ifndef WUJI_NO_GPU
-        if (const int error = t->drawn ? baldur_a840_wait(t->fence, 0) : 0) {
+        int error = 0;
+        {
+            OSObject *surf = nullptr;
+            memcpy(&surf, reinterpret_cast<const uint8_t *>(t->r) + kRequestSurfaces, sizeof surf);
+            IOMemoryDescriptor *mem = surf ? native_legacy_surface_descriptor(surf) : nullptr;
+            error = mem ? baldur_gpu_wait_memory(mem, 0) : -1;
+        }
+        if (error == -1) {
+            error = t->drawn ? baldur_a840_wait(t->fence, 0) : 0;
+        }
+        if (error) {
             if (error == ETIMEDOUT && mach_absolute_time() - t->since < ticks(kGpuWaitUs * 1000ull)) { waiting = true; return; }
             good = false;                        // never what the GPU may still be writing
             if (late++ < kLogged) WUJI_LOG("wuji dp: frame dropped, the GPU %s %u\n", error == ETIMEDOUT ? "has not finished" : "does not know", t->fence);

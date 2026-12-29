@@ -27,6 +27,7 @@ Flags:
 from __future__ import annotations
 
 import argparse
+import json
 import py_compile
 import re
 import shutil
@@ -99,6 +100,7 @@ DS3_REQUIRED = [
     ".github/workflows/uefi.yml",
     ".github/workflows/macos-kernel.yml",
     ".github/workflows/macos-m3-release.yml",
+    ".github/workflows/macos-turnipmetal.yml",
 ]
 
 # The exact M4.5 archive order of board.toml [kernel].archives (M4.5 contract 3).
@@ -113,7 +115,7 @@ EXPECTED_ARCHIVES = [
     "build-baldur-usb-cdc.py",
     "build-baldur-source-storage.py",
     "build-baldur-macos27-services.py",
-    "build-baldur-a840.py",
+    "build-baldur-turnip-gpu.py",
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
@@ -126,7 +128,7 @@ BALDUR_ARCHIVE_SCRIPTS = (
     "build-baldur-usb-cdc.py",
     "build-baldur-source-storage.py",
     "build-baldur-macos27-services.py",
-    "build-baldur-a840.py",
+    "build-baldur-turnip-gpu.py",
     "build-baldur-gop-display.py",
     "build-baldur-touch.py",
     "build-baldur-usbhost.py",
@@ -138,7 +140,7 @@ M3_LD_ARCHIVES = (
     "{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a",
     "{tree}/build/baldur-source-storage/libBaldurSourceStorage.a",
     "{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a",
-    "{tree}/build/baldur-a840/libBaldurA840.a",
+    "{tree}/build/baldur-turnip-gpu/libBaldurTurnipGpu.a",
     "{tree}/build/baldur-gop-display/libBaldurGopDisplay.a",
     "{tree}/build/baldur-touch/libBaldurTouch.a",
     "{tree}/build/baldur-usbhost/libBaldurUsbHost.a",
@@ -188,6 +190,7 @@ M3_PKG_DIRS = (
     "package/BaldurSourceStorage",
     "package/BaldurMacos27Services",
     "package/BaldurA840",
+    "package/BaldurTurnipGpu",
     "package/BaldurGopDisplay",
     "package/BaldurSoftMetal",
     "package/BaldurTouch",
@@ -198,6 +201,8 @@ M3_PKG_FILES = (
     "scripts/build-baldur-source-storage.py",
     "scripts/build-baldur-macos27-services.py",
     "scripts/build-baldur-a840.py",
+    "scripts/build-baldur-turnip-gpu.py",
+    "scripts/build-baldur-turnip-metal.py",
     "scripts/build-baldur-adreno-metal.py",
     "scripts/build-baldur-gop-display.py",
     "scripts/build-baldur-soft-metal.py",
@@ -219,7 +224,7 @@ M3_STRONG_SYMBOLS = (
     ("package/BaldurSourceStorage", "native_owner_root_mount_device"),
     ("package/BaldurMacos27Services", "native_baldur_services_start"),
     ("package/BaldurMacos27Services", "native_exit_trace"),
-    ("package/BaldurA840", "native_baldur_a840_start"),
+    ("package/BaldurTurnipGpu", "native_baldur_a840_start"),
     ("package/BaldurUsbCdc", "baldur_usb_cdc_quiesce"),
     ("package/BaldurUsbCdc", "baldur_usb_cdc_smmu_bypass"),
     ("package/BaldurTouch", "native_baldur_touch_start"),
@@ -250,12 +255,14 @@ RESIDUE_SCOPE = (
     "scripts/build-baldur-touch.py",
     "scripts/build-baldur-usbhost.py",
     "scripts/build-baldur-wifi.py",
+    "scripts/build-baldur-turnip-metal.py",
     "scripts/pack-m3-stage2-boot.py",
     "tools/baldur_bootargs.py",
     "tools/ci_audit.py",
     "tools/ci_m3_release.py",
     ".github/workflows/macos-kernel.yml",
     ".github/workflows/macos-m3-release.yml",
+    ".github/workflows/macos-turnipmetal.yml",
 )
 
 WORKFLOW_SUBMODULES = (
@@ -280,7 +287,7 @@ WORKFLOW_BALDUR_ARCHIVES = (
     "libBaldurUsbCdc.a",
     "libBaldurSourceStorage.a",
     "libBaldurMacos27Services.a",
-    "libBaldurA840.a",
+    "libBaldurTurnipGpu.a",
     "libBaldurGopDisplay.a",
     "libBaldurTouch.a",
     "libBaldurUsbHost.a",
@@ -766,19 +773,78 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
                        "build_root_image", "kernel.macho.lzma.age", "kernel.macho.vroot.age",
                        "kernel.macho.trustcache.age", "kernel.macho.gpuaddon.age",
                        "data.dbr.age", "baldur.adt", "--gpu-backend", "bison", "glslang",
-                       "rustup", "baldur-gpu-userspace-v1"):
+                       "cmake", "gpatch", "rustup", "baldur-gpu-userspace-v1",
+                       "turnipmetal", "default: turnipmetal", "turnipmetal_commit",
+                       ".work/TurnipMetal", "scripts/build-baldur-turnip-metal.py"):
             if needle not in text:
                 errors.append(f"macos-m3-release.yml missing required policy text: {needle}")
+        if "SoftMetal desktop artifacts" in text:
+            errors.append("macos-m3-release.yml still has stale 'SoftMetal desktop artifacts' release notes")
         for mod in WORKFLOW_SUBMODULES:
             if mod not in text:
                 errors.append(f"macos-m3-release.yml does not initialize M3 submodule {mod}")
         for absent in ("UNIXNU_GPU_FW_AGE_KEY", "mu_wide_platforms", "xiaomipad8pro"):
             if absent in text:
                 errors.append(f"macos-m3-release.yml must not reference M4-only input {absent}")
+    tm_wf = root / ".github/workflows/macos-turnipmetal.yml"
+    if not tm_wf.is_file():
+        errors.append("Missing .github/workflows/macos-turnipmetal.yml")
+    else:
+        text = tm_wf.read_text(encoding="utf-8")
+        for needle in (
+            "macos-26",
+            "scripts/build-baldur-turnip-metal.py",
+            "upstream.lock.json",
+            "turnipmetal",
+            "gpatch",
+            "cmake",
+            "bison",
+            "glslang",
+            "meson==1.12.1",
+            "ninja==1.13.2",
+            "mako==1.4.3",
+            "PyYAML==6.0.3",
+            "codesign --verify",
+            "bundle-receipt.json",
+            "UNIXNU_ARTIFACT_RECIPIENT",
+            "age -r",
+        ):
+            if needle not in text:
+                errors.append(f"macos-turnipmetal.yml missing required policy text: {needle}")
+    lock_path = root / "upstream.lock.json"
+    if lock_path.is_file():
+        try:
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"upstream.lock.json invalid JSON: {exc}")
+            lock = {}
+        tm_pin = lock.get("turnipmetal") if isinstance(lock, dict) else None
+        if not isinstance(tm_pin, dict):
+            errors.append("upstream.lock.json missing 'turnipmetal' pin block")
+        else:
+            if not re.fullmatch(r"[0-9a-f]{40}", str(tm_pin.get("commit", ""))):
+                errors.append("upstream.lock.json turnipmetal.commit must be a 40-char lowercase SHA")
+            if tm_pin.get("chip_id") != "0x44050a31":
+                errors.append(f"upstream.lock.json turnipmetal.chip_id={tm_pin.get('chip_id')!r} != '0x44050a31'")
+            if tm_pin.get("uche_trap_base") != "0x1fffffffff000":
+                errors.append(
+                    f"upstream.lock.json turnipmetal.uche_trap_base={tm_pin.get('uche_trap_base')!r} != '0x1fffffffff000'"
+                )
+            mesa_pin = tm_pin.get("mesa") or {}
+            if not isinstance(mesa_pin, dict) or not re.fullmatch(r"[0-9a-f]{40}", str(mesa_pin.get("commit", ""))):
+                errors.append("upstream.lock.json turnipmetal.mesa.commit must be a 40-char lowercase SHA")
+            llvm_pin = tm_pin.get("llvm") or {}
+            llvm_shas = llvm_pin.get("sha256") if isinstance(llvm_pin, dict) else None
+            if not isinstance(llvm_shas, dict) or not all(
+                re.fullmatch(r"[0-9a-f]{64}", str(llvm_shas.get(k, ""))) for k in ("llvm", "cmake", "third-party")
+            ):
+                errors.append("upstream.lock.json turnipmetal.llvm.sha256 must pin 64-hex digests for llvm/cmake/third-party")
     m3_script = root / "tools/ci_m3_release.py"
     if m3_script.is_file():
         text = m3_script.read_text(encoding="utf-8")
-        for needle in ("BALDUR_POLICY_DIR", "build-baldur-adreno-metal.py",
+        for needle in ("BALDUR_POLICY_DIR", "build-baldur-turnip-metal.py",
+                       "validate_turnipmetal_bundle", "--turnipmetal-dir",
+                       'default="turnipmetal"', "build-baldur-adreno-metal.py",
                        "build-baldur-soft-metal.py", "--gpu-backend",
                        "make-macos-data-seed.py", "--skip-setup", "--auto-login",
                        "NGPUADD2", "--build-root-image", "userdata-root.img", "baldur.adt"):
@@ -787,6 +853,17 @@ def check_workflow_policy(root: Path, errors: list[str]) -> None:
         for absent in ("UNIXNU_GPU_FW_AGE_KEY", "mu_wide_platforms", "xiaomipad8pro"):
             if absent in text:
                 errors.append(f"tools/ci_m3_release.py must not reference M4-only input {absent}")
+    pack_script = root / "scripts/pack-m3-stage2-boot.py"
+    if pack_script.is_file():
+        text = pack_script.read_text(encoding="utf-8")
+        for needle in (
+            "validate_turnipmetal_bundle",
+            "verify_final_turnipmetal_boot_payload",
+            "gen80200_gmu.bin",
+            "gen80200_sqe.fw",
+        ):
+            if needle not in text:
+                errors.append(f"scripts/pack-m3-stage2-boot.py missing TurnipMetal check: {needle}")
     uefi = root / ".github/workflows/uefi.yml"
     if uefi.is_file():
         text = uefi.read_text(encoding="utf-8")

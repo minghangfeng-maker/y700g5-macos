@@ -1,0 +1,248 @@
+name: Baldur macOS 27.3 TurnipMetal A840 Bundle
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baldur-macos-turnipmetal
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Select Xcode 26 toolchain
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            best=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$best" ] && [ -d "$best/Contents/Developer" ]; then
+              echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
+            else
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Check out y700g5-macos
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned TurnipMetal commit
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          with open("upstream.lock.json", encoding="utf-8") as f:
+              lock = json.load(f)
+          entry = lock.get("turnipmetal") or {}
+          if not isinstance(entry, dict) or not entry.get("commit"):
+              raise SystemExit("upstream.lock.json must pin turnipmetal.commit")
+          repo = re.sub(r"^https?://github\.com/", "", entry["repository"]).removesuffix(".git")
+          print(f"turnipmetal_repo={repo}")
+          print(f"turnipmetal_commit={entry['commit']}")
+          print(f"mesa_commit={(entry.get('mesa') or {}).get('commit', '')}")
+          print(f"llvm_version={(entry.get('llvm') or {}).get('version', '')}")
+          PY
+
+      - name: Check out pinned yzddmr6/TurnipMetal
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.turnipmetal_repo }}
+          ref: ${{ steps.pins.outputs.turnipmetal_commit }}
+          path: .work/TurnipMetal
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify age recipient
+        run: |
+          if [[ ! $ARTIFACT_RECIPIENT =~ ^age1[0-9a-z]+$ ]]; then
+            printf 'Configure var UNIXNU_ARTIFACT_RECIPIENT (age1...).\n' >&2
+            exit 1
+          fi
+
+      - name: Install host build tools
+        run: |
+          brew install llvm cmake bison glslang pkg-config gpatch age
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gpatch)/bin" >> "$GITHUB_PATH"
+          echo "LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix gpatch)/bin:$PATH"
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          "$(xcrun -f clang)" --version | head -n 1
+          cmake --version | head -n 1
+          glslangValidator --version | head -n 1
+          bison --version | head -n 1
+          gpatch --version | head -n 1
+
+      - name: Compute dynamic toolchain and venv cache fingerprints
+        id: toolchain
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, subprocess
+          from pathlib import Path
+
+          def out(cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          brew_llvm = out(["brew", "--prefix", "llvm"])
+          xcode_ver = " ".join(out(["xcodebuild", "-version"]).split())
+          sdk_ver = out(["xcrun", "--sdk", "macosx", "--show-sdk-version"])
+          brew_llvm_ver = out([f"{brew_llvm}/bin/clang", "--version"]).splitlines()[0].strip()
+          native_cc = out(["xcrun", "-f", "clang"])
+          native_ver = out([native_cc, "--version"]).splitlines()[0].strip()
+          py_ver = out(["python3", "--version"])
+          gpatch_ver = out(["gpatch", "--version"]).splitlines()[0].strip()
+          lock_sha = hashlib.sha256(Path("upstream.lock.json").read_bytes()).hexdigest()
+          script_sha = hashlib.sha256(Path("scripts/build-baldur-turnip-metal.py").read_bytes()).hexdigest()
+          venv_spec = "meson==1.12.1 ninja==1.13.2 mako==1.4.3 PyYAML==6.0.3 packaging markupsafe"
+
+          fp_payload = "\n".join([
+              xcode_ver, sdk_ver, brew_llvm_ver, native_ver, py_ver, gpatch_ver,
+              lock_sha, script_sha, venv_spec,
+          ])
+          fp = hashlib.sha256(fp_payload.encode()).hexdigest()[:16]
+          venv_hash = hashlib.sha256(f"{py_ver}\n{venv_spec}".encode()).hexdigest()[:16]
+          print(f"build_fp={fp}")
+          print(f"venv_hash={venv_hash}")
+          print(f"sources_hash={lock_sha[:16]}")
+          PY
+
+      - name: Restore TurnipMetal source downloads cache
+        id: restore-downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/turnipmetal-build/downloads
+            .work/turnipmetal-build/mesa.git
+          key: baldur-turnipmetal-src-v2-${{ steps.toolchain.outputs.sources_hash }}
+
+      - name: Restore TurnipMetal Python venv cache
+        id: restore-venv
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/turnipmetal-venv
+          key: baldur-turnipmetal-venv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.venv_hash }}
+
+      - name: Restore TurnipMetal LLVM 21.1.8 and Mesa build cache
+        id: restore-turnipmetal
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/turnipmetal-build/llvm-src
+            .work/turnipmetal-build/llvm-host
+            .work/turnipmetal-build/llvm-target
+            .work/turnipmetal-build/build-host-compiler
+            .work/turnipmetal-build/build-compiler
+            .work/turnipmetal-build/build-driver
+          key: baldur-turnipmetal-a840-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build_fp }}
+
+      - name: Ensure pinned Python Meson/Ninja/Mako/PyYAML virtual environment
+        run: |
+          set -euo pipefail
+          verify_venv() {
+            [ -x .work/turnipmetal-venv/bin/python ] || return 1
+            .work/turnipmetal-venv/bin/python - <<'PY'
+          import importlib.metadata as md
+          expected = {
+              "meson": "1.12.1",
+              "ninja": "1.13.2",
+              "Mako": "1.4.3",
+              "PyYAML": "6.0.3",
+          }
+          for pkg, want in expected.items():
+              got = md.version(pkg)
+              if got != want:
+                  raise SystemExit(f"{pkg}=={got} != {want}")
+          PY
+          }
+          if ! verify_venv; then
+            rm -rf .work/turnipmetal-venv
+            python3 -m venv .work/turnipmetal-venv
+            .work/turnipmetal-venv/bin/pip install --quiet --upgrade pip
+            .work/turnipmetal-venv/bin/pip install --quiet \
+              meson==1.12.1 ninja==1.13.2 mako==1.4.3 PyYAML==6.0.3 packaging markupsafe
+            verify_venv
+          fi
+          echo "$(pwd)/.work/turnipmetal-venv/bin" >> "$GITHUB_PATH"
+          .work/turnipmetal-venv/bin/meson --version
+          .work/turnipmetal-venv/bin/ninja --version
+
+      - name: Build 4 KiB arm64e TurnipMetal.bundle (Adreno 840 / 0x44050a31)
+        env:
+          JOBS: '4'
+        run: |
+          python3 scripts/build-baldur-turnip-metal.py \
+            --source .work/TurnipMetal \
+            --work .work/turnipmetal-build \
+            --out out/turnipmetal
+
+      - name: Verify TurnipMetal.bundle structure, receipt, and signatures
+        run: |
+          set -euo pipefail
+          bundle="out/turnipmetal/TurnipMetal.bundle"
+          python3 scripts/build-baldur-turnip-metal.py --validate-only out/turnipmetal
+          codesign --verify --strict --verbose=2 "$bundle/Contents/Resources/libAdrenoCompiler.dylib"
+          codesign --verify --deep --strict --verbose=2 "$bundle"
+          cat out/turnipmetal/bundle-receipt.json
+
+      - name: Save TurnipMetal source downloads cache
+        if: success() && steps.restore-downloads.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-build/downloads/*.tar.xz') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/turnipmetal-build/downloads
+            .work/turnipmetal-build/mesa.git
+          key: baldur-turnipmetal-src-v2-${{ steps.toolchain.outputs.sources_hash }}
+
+      - name: Save TurnipMetal Python venv cache
+        if: success() && steps.restore-venv.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-venv/bin/meson') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .work/turnipmetal-venv
+          key: baldur-turnipmetal-venv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.venv_hash }}
+
+      - name: Save TurnipMetal LLVM 21.1.8 and Mesa build cache
+        if: success() && steps.restore-turnipmetal.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-build/llvm-target/lib/libLLVMCore.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/turnipmetal-build/llvm-src
+            .work/turnipmetal-build/llvm-host
+            .work/turnipmetal-build/llvm-target
+            .work/turnipmetal-build/build-host-compiler
+            .work/turnipmetal-build/build-compiler
+            .work/turnipmetal-build/build-driver
+          key: baldur-turnipmetal-a840-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.build_fp }}
+
+      - name: Package TurnipMetal A840 bundle
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          tar -C out/turnipmetal -czf artifacts/turnipmetal-a840.tar.gz TurnipMetal.bundle bundle-receipt.json
+          age -r "$ARTIFACT_RECIPIENT" -o artifacts/turnipmetal-a840.tar.gz.age artifacts/turnipmetal-a840.tar.gz
+          rm -f artifacts/turnipmetal-a840.tar.gz
+          cp out/turnipmetal/bundle-receipt.json artifacts/bundle-receipt.json
+          (cd artifacts && shasum -a 256 * > SHA256SUMS)
+          ls -lh artifacts/
+
+      - name: Upload TurnipMetal A840 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baldur-turnipmetal-a840-${{ github.run_id }}
+          path: artifacts/
+          retention-days: 14

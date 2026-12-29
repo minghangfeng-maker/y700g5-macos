@@ -29,6 +29,13 @@ void native_legacy_gpu_complete(void *display, int status);
 uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 boolean_t preemption_enabled(void);
+/* Optional per-surface GPU write wait overridden strongly by libBaldurTurnipGpu.a.
+ * Returns -1 when absent (BaldurA840), 0 when GPU writes to memory are done, else errno. */
+__attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uint64_t timeout_ns) {
+    (void)memory;
+    (void)timeout_ns;
+    return -1;
+}
 }
 
 namespace {
@@ -241,18 +248,24 @@ void present(const Frame &f) {
         fallback(f);
         return;
     }
-    if (f.fence && g.mode != 3u) {
+    if (g.mode != 3u) {
         const uint64_t t0 = mach_absolute_time();
-        const int rc = baldur_a840_wait(f.fence, kFenceNs);
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-        g.stats[3]++;
-        g.stats[4] += ns / 1000u;
-        if (ns / 1000u > g.stats[5]) g.stats[5] = ns / 1000u;
-        if (rc) {
-            g.stats[6]++;
-            fallback(f);
-            return;
+        int rc = baldur_gpu_wait_memory(f.memory, kFenceNs);
+        const bool usedSurfaceSync = (rc != -1);
+        if (!usedSurfaceSync && f.fence) {
+            rc = baldur_a840_wait(f.fence, kFenceNs);
+        }
+        if (usedSurfaceSync || f.fence) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+            g.stats[3]++;
+            g.stats[4] += ns / 1000u;
+            if (ns / 1000u > g.stats[5]) g.stats[5] = ns / 1000u;
+            if (rc) {
+                g.stats[6]++;
+                fallback(f);
+                return;
+            }
         }
     }
     const uint32_t iova = g.slots[slot].iova;

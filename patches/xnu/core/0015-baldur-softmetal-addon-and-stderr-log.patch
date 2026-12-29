@@ -1,10 +1,13 @@
-Subject: [PATCH] baldur: accept NativeSoftMetal.bundle for GPU addon stage 5 and add stderr-log
+Subject: [PATCH] baldur: verify TurnipMetal.bundle / NativeSoftMetal.bundle for GPU addon stage 5 and add stderr-log
 
-1. In native_owner_macos_gpu_addon() (bsd/kern/kern_exec.c), fall back to
-   /Library/GPUBundles/NativeSoftMetal.bundle/Contents/Info.plist when
-   NativeAdrenoMetal.bundle is absent so Stage-2 SoftMetal advances
-   native_gpu_addon_stage to 5 and macos-gpu-bundles-sandbox-map permits
-   sandboxed processes to read/mmap the bundle.
+1. In native_owner_macos_gpu_addon() (bsd/kern/kern_exec.c), verify the full
+   TurnipMetal publish manifest (TurnipMetal.publish, Contents/Info.plist,
+   Contents/MacOS/TurnipMetal, Contents/Resources/libAdrenoCompiler.dylib,
+   Contents/Resources/compiler.identity) plus zero addon install/protect errors
+   whenever TurnipMetal is present, so neither a stale NativeAdrenoMetal.bundle
+   nor a partial extraction can falsely advance native_gpu_addon_stage to 5.
+   Fall back to NativeAdrenoMetal.bundle or Stage-2 NativeSoftMetal.bundle only
+   when TurnipMetal is not staged.
 2. In write_nocancel() (bsd/kern/sys_generic.c), add boot-arg stderr-log:
    - stderr-log=1: mirror fd 2 writes from WindowServer / loginwindow (and
      NativeSoftMetal / NativeAdrenoMetal reports) to kernel console printf
@@ -13,21 +16,76 @@ Subject: [PATCH] baldur: accept NativeSoftMetal.bundle for GPU addon stage 5 and
    - stderr-log=2: mirror fd 1 and fd 2 from all processes.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 58843fce..8b4c9e12 100644
+index 58843fce..e4a7c210 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9490,6 +9490,11 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+@@ -9488,12 +9488,60 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+ 	/* The plugin is a file of the Data volume's /Library/GPUBundles (GPUBundles/ files of the addon), not a union view. */
+ 	vnode_t probe = NULLVP;
  	native_gpu_addon_stage = 1;
- 	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
- 	    vfs_context_current());
-+	if (native_gpu_addon_status) {
-+		/* Stage-2 CPU SoftMetal ships NativeSoftMetal.bundle instead of NativeAdrenoMetal.bundle. */
-+		native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeSoftMetal.bundle/Contents/Info.plist", 0, &probe,
-+		    vfs_context_current());
+-	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
+-	    vfs_context_current());
+-	if (!native_gpu_addon_status) {
+-		vnode_put(probe);
+-		native_gpu_addon_stage = 5;
+-	}
++	/* Prefer TurnipMetal verification whenever its publish marker or bundle is present so a stale
++	 * NativeAdrenoMetal.bundle or partial extraction cannot falsely advance stage to 5. */
++	bool turnip_present = false;
++	if (vnode_lookup("/Library/GPUBundles/TurnipMetal.publish", 0, &probe, vfs_context_current()) == 0) {
++		vnode_put(probe);
++		probe = NULLVP;
++		turnip_present = true;
++	} else if (vnode_lookup("/Library/GPUBundles/TurnipMetal.bundle/Contents/Info.plist", 0, &probe,
++	    vfs_context_current()) == 0) {
++		vnode_put(probe);
++		probe = NULLVP;
++		turnip_present = true;
 +	}
- 	if (!native_gpu_addon_status) {
- 		vnode_put(probe);
- 		native_gpu_addon_stage = 5;
++	if (turnip_present) {
++		static const char *const turnip_required[] = {
++			"/Library/GPUBundles/TurnipMetal.publish",
++			"/Library/GPUBundles/TurnipMetal.bundle/Contents/Info.plist",
++			"/Library/GPUBundles/TurnipMetal.bundle/Contents/MacOS/TurnipMetal",
++			"/Library/GPUBundles/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib",
++			"/Library/GPUBundles/TurnipMetal.bundle/Contents/Resources/compiler.identity",
++		};
++		native_gpu_addon_status = 0;
++		for (size_t i = 0; i < sizeof(turnip_required) / sizeof(turnip_required[0]); i++) {
++			int err = vnode_lookup(turnip_required[i], 0, &probe, vfs_context_current());
++			if (err) {
++				printf("owner Data: TurnipMetal stage 5 blocked, missing %s (err=%d)\n",
++				    turnip_required[i], err);
++				native_gpu_addon_status = err;
++				break;
++			}
++			vnode_put(probe);
++			probe = NULLVP;
++		}
++		if (!native_gpu_addon_status && (native_gpu_addon_failed || native_gpu_bundle_protect_error)) {
++			printf("owner Data: TurnipMetal stage 5 blocked (failed=%d protect_err=%d)\n",
++			    native_gpu_addon_failed, native_gpu_bundle_protect_error);
++			native_gpu_addon_status = native_gpu_bundle_protect_error ? native_gpu_bundle_protect_error : EIO;
++		}
++		if (!native_gpu_addon_status) {
++			native_gpu_addon_stage = 5;
++		}
++	} else {
++		native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
++		    vfs_context_current());
++		if (native_gpu_addon_status) {
++			/* Stage-2 CPU SoftMetal ships NativeSoftMetal.bundle instead of NativeAdrenoMetal.bundle. */
++			native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeSoftMetal.bundle/Contents/Info.plist", 0, &probe,
++			    vfs_context_current());
++		}
++		if (!native_gpu_addon_status) {
++			vnode_put(probe);
++			native_gpu_addon_stage = 5;
++		}
++	}
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index edac75b2..6f93b401 100644
 --- a/bsd/kern/sys_generic.c

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Assemble a Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur) M3 Stage-2
-macOS 27.3 SoftMetal desktop boot_a.img (<= 96 MiB, AVB-preserved).
+macOS 27.3 TurnipMetal A840 / desktop boot_a.img (<= 96 MiB, AVB-preserved).
 
 Takes the decrypted Stage-2 artifacts produced by macos-m3-release.yml:
   - kernel.macho.lzma
@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import lzma
 import math
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -34,10 +36,30 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCKER_IMAGE = "y700g5-uefi-builder:latest"
 DEFAULT_STOCK_BOOT = ROOT / "dumps" / "backup-2.0.12.088" / "boot_a.img"
 PACK_PHASE2 = ROOT / "scripts" / "pack-phase2-boot.py"
-GPU_FW_REQUIRED = ("gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_aqe.fw")
+# Adreno 840v2 firmware paths loaded by BaldurAddonFw.cpp / BaldurA840Hw.cpp.
+# AQE (gen80200_aqe.fw) is optional and NOT currently loaded or enabled by BaldurTurnipGpu.
+GPU_FW_REQUIRED = ("gen80200_gmu.bin", "gen80200_sqe.fw")
+GPU_FW_OPTIONAL = ("gen80200_aqe.fw",)
 GPU_FW_ZAP = "gen80200_zap.mbn"
 TOUCH_FW = "novatek_ts_fw.bin"
 LC_CODE_SIGNATURE = 0x1D
+FAT32_OVERHEAD_MIB = 3
+FAT32_RAW_CEILING_MIB = 91
+FAT32_SAFE_NET_MIB = FAT32_RAW_CEILING_MIB - FAT32_OVERHEAD_MIB
+_TURNIPMETAL_MOD = None
+
+
+def _load_turnipmetal_module():
+    global _TURNIPMETAL_MOD
+    if _TURNIPMETAL_MOD is None:
+        mod_path = ROOT / "scripts" / "build-baldur-turnip-metal.py"
+        spec = importlib.util.spec_from_file_location("baldur_turnip_metal", mod_path)
+        if spec is None or spec.loader is None:
+            raise SystemExit(f"ERROR: unable to load shared TurnipMetal validator from {mod_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TURNIPMETAL_MOD = mod
+    return _TURNIPMETAL_MOD
 BT_USERLAND_FILES = (
     ("bin/bluetoothd", "sbin/bluetoothd", 0o755),
     ("bin/BlueTool", "sbin/BlueTool", 0o755),
@@ -309,29 +331,14 @@ def ensure_adt_appleid_props(adt_path: Path, work_dir: Path, wifi_mac_str: str =
     return out_adt
 
 
+def macho_cdhash_and_pagesize(path: Path) -> tuple[bytes, int]:
+    """Compute (20-byte truncated SHA-256 CodeDirectory hash, page_size) of a signed thin arm64e Mach-O."""
+    return _load_turnipmetal_module().inspect_macho_signature(path)
+
+
 def macho_cdhash(path: Path) -> bytes:
     """Compute 20-byte truncated SHA-256 CodeDirectory hash of a signed thin arm64e Mach-O."""
-    data = path.read_bytes()
-    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
-        raise SystemExit(f"ERROR: {path} is not a thin 64-bit Mach-O")
-    (ncmds,) = struct.unpack_from("<I", data, 16)
-    at = 32
-    for _ in range(ncmds):
-        cmd, size = struct.unpack_from("<II", data, at)
-        if cmd == LC_CODE_SIGNATURE:
-            off, length = struct.unpack_from("<II", data, at + 8)
-            blob = data[off : off + length]
-            magic, _, count = struct.unpack_from(">III", blob, 0)
-            if magic != 0xFADE0CC0:
-                raise SystemExit(f"ERROR: {path} has invalid code signature magic")
-            for i in range(count):
-                _, start = struct.unpack_from(">II", blob, 12 + 8 * i)
-                cd_magic, cd_len = struct.unpack_from(">II", blob, start)
-                if cd_magic == 0xFADE0C02 and blob[start + 37] == 2:
-                    return hashlib.sha256(blob[start : start + cd_len]).digest()[:20]
-            raise SystemExit(f"ERROR: {path} has no SHA-256 CodeDirectory")
-        at += size
-    raise SystemExit(f"ERROR: {path} has no LC_CODE_SIGNATURE")
+    return macho_cdhash_and_pagesize(path)[0]
 
 
 def valid_trustcache_bundle(data: bytes) -> bool:
@@ -841,6 +848,12 @@ def inject_gpu_firmware(
             raise SystemExit(f"ERROR: missing required Adreno 840v2 firmware {fname} in {gpu_fw_dir}")
         fw_files.append(p)
 
+    for fname in GPU_FW_OPTIONAL:
+        p = gpu_fw_dir / fname
+        if p.is_file():
+            fw_files.append(p)
+            print(f"[*] Found optional firmware {fname} (not active in current BaldurTurnipGpu); staging")
+
     zap_path = gpu_fw_dir / GPU_FW_ZAP
     if zap_path.is_file():
         fw_files.append(zap_path)
@@ -983,6 +996,8 @@ def inject_nativemetal_bundle(
             or name == "GPUBundles/NativeAdrenoMetal.publish"
             or name.startswith("GPUBundles/NativeSoftMetal.bundle/")
             or name == "GPUBundles/NativeSoftMetal.publish"
+            or name.startswith("GPUBundles/TurnipMetal.bundle/")
+            or name == "GPUBundles/TurnipMetal.publish"
         ):
             continue
         entries.append((name, mode, raw_size, packed))
@@ -1040,6 +1055,267 @@ def inject_nativemetal_bundle(
         return merged_addon, tc_path
 
     merged_tc = append_trustcache_module(tc_path, [cdh], work_dir, tag="nativemetal")
+    return merged_addon, merged_tc
+
+
+def trustcache_existing_hashes(tc_path: Path) -> set[bytes]:
+    tc_raw = tc_path.read_bytes()
+    if not valid_trustcache_bundle(tc_raw):
+        raise SystemExit(f"ERROR: invalid TrustCache bundle: {tc_path}")
+    found: set[bytes] = set()
+    (tc_count,) = struct.unpack_from("<I", tc_raw, 0)
+    for midx in range(tc_count):
+        mstart = struct.unpack_from("<I", tc_raw, 4 + 4 * midx)[0]
+        mend = struct.unpack_from("<I", tc_raw, 8 + 4 * midx)[0] if midx + 1 < tc_count else len(tc_raw)
+        (n_ent,) = struct.unpack_from("<I", tc_raw, mstart + 20)
+        for e in range(n_ent):
+            pos = mstart + 24 + e * 24
+            found.add(tc_raw[pos : pos + 20])
+    return found
+
+
+def parse_ngpuadd2(gpuaddon_path: Path) -> list[tuple[str, int, int, bytes]]:
+    """Parse NGPUADD2 archive and return [(name, mode, raw_size, packed_bytes), ...]."""
+    raw = gpuaddon_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"NGPUADD2":
+        raise SystemExit(f"ERROR: invalid NGPUADD2 magic in {gpuaddon_path}")
+    count, reserved, total_bytes = struct.unpack_from("<IIQ", raw, 8)
+    if reserved != 0 or total_bytes < 24 or total_bytes > len(raw):
+        raise SystemExit(
+            f"ERROR: malformed NGPUADD2 header in {gpuaddon_path}: "
+            f"reserved={reserved} total_bytes={total_bytes} file_len={len(raw)}"
+        )
+    entries: list[tuple[str, int, int, bytes]] = []
+    seen_names: set[str] = set()
+    cursor = 24
+    for idx in range(count):
+        if cursor + 24 > total_bytes:
+            raise SystemExit(f"ERROR: truncated NGPUADD2 entry header at index {idx}")
+        name_len, mode, raw_size, packed_size = struct.unpack_from("<IIQQ", raw, cursor)
+        cursor += 24
+        name_pad = (name_len + 7) & ~7
+        packed_pad = (packed_size + 7) & ~7
+        if name_len == 0 or name_len > 160 or cursor + name_pad + packed_pad > total_bytes:
+            raise SystemExit(f"ERROR: truncated or invalid NGPUADD2 entry payload at index {idx}")
+        raw_name = raw[cursor : cursor + name_len]
+        if raw_name[-1] != 0:
+            raise SystemExit(f"ERROR: NGPUADD2 entry name not NUL-terminated at index {idx}")
+        name = raw_name[:-1].decode("utf-8")
+        if name.startswith("/") or ".." in name.split("/") or name in seen_names:
+            raise SystemExit(f"ERROR: invalid or duplicate NGPUADD2 entry path: {name!r}")
+        seen_names.add(name)
+        cursor += name_pad
+        packed = raw[cursor : cursor + packed_size]
+        cursor += packed_pad
+        entries.append((name, mode, raw_size, packed))
+    if cursor != total_bytes:
+        raise SystemExit(f"ERROR: NGPUADD2 trailing bytes: cursor={cursor} != total_bytes={total_bytes}")
+    return entries
+
+
+def ngpuadd2_has_turnipmetal(gpuaddon_path: Path) -> bool:
+    for name, _, _, _ in parse_ngpuadd2(gpuaddon_path):
+        if name.startswith("GPUBundles/TurnipMetal.bundle/") or name == "GPUBundles/TurnipMetal.publish":
+            return True
+    return False
+
+
+def verify_final_turnipmetal_boot_payload(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    *,
+    allow_missing_zap: bool = False,
+) -> dict:
+    """Fail-closed verification of a final TurnipMetal boot payload (NGPUADD2 + TrustCache)."""
+    tm_mod = _load_turnipmetal_module()
+    entries = parse_ngpuadd2(gpuaddon_path)
+    by_name = {name: (mode, raw_size, packed) for name, mode, raw_size, packed in entries}
+
+    def inflate_entry(name: str) -> bytes:
+        if name not in by_name:
+            raise SystemExit(f"ERROR: final TurnipMetal NGPUADD2 missing required entry: {name}")
+        _mode, raw_size, packed = by_name[name]
+        try:
+            data = zlib.decompress(packed)
+        except zlib.error as exc:
+            raise SystemExit(f"ERROR: failed to decompress NGPUADD2 entry {name}: {exc}") from exc
+        if len(data) != raw_size:
+            raise SystemExit(f"ERROR: NGPUADD2 entry {name} inflated size {len(data)} != header {raw_size}")
+        return data
+
+    # 1. Required TurnipMetal bundle files + publish marker; reject conflicting legacy bundles.
+    for name in by_name:
+        if (
+            name.startswith("GPUBundles/NativeAdrenoMetal.bundle/")
+            or name == "GPUBundles/NativeAdrenoMetal.publish"
+            or name.startswith("GPUBundles/NativeSoftMetal.bundle/")
+            or name == "GPUBundles/NativeSoftMetal.publish"
+        ):
+            raise SystemExit(f"ERROR: conflicting legacy Metal entry in TurnipMetal NGPUADD2: {name}")
+
+    prefix = "GPUBundles/TurnipMetal.bundle/"
+    required_entries = (
+        prefix + "Contents/Info.plist",
+        prefix + "Contents/MacOS/TurnipMetal",
+        prefix + "Contents/Resources/libAdrenoCompiler.dylib",
+        prefix + "Contents/Resources/compiler.identity",
+        prefix + "Contents/_CodeSignature/CodeResources",
+        "GPUBundles/TurnipMetal.publish",
+    )
+    for req in required_entries:
+        if req not in by_name:
+            raise SystemExit(f"ERROR: final TurnipMetal NGPUADD2 missing required entry: {req}")
+
+    if inflate_entry("GPUBundles/TurnipMetal.publish") != b"1\n":
+        raise SystemExit("ERROR: GPUBundles/TurnipMetal.publish must contain exactly '1\\n'")
+
+    plist = plistlib.loads(inflate_entry(prefix + "Contents/Info.plist"))
+    if plist.get("CFBundleExecutable") != tm_mod.EXPECTED_EXECUTABLE:
+        raise SystemExit(
+            f"ERROR: staged Info.plist CFBundleExecutable={plist.get('CFBundleExecutable')!r} "
+            f"!= {tm_mod.EXPECTED_EXECUTABLE!r}"
+        )
+    if plist.get("NSPrincipalClass") != tm_mod.EXPECTED_PRINCIPAL_CLASS:
+        raise SystemExit(
+            f"ERROR: staged Info.plist NSPrincipalClass={plist.get('NSPrincipalClass')!r} "
+            f"!= {tm_mod.EXPECTED_PRINCIPAL_CLASS!r}"
+        )
+
+    ident_bytes = inflate_entry(prefix + "Contents/Resources/compiler.identity")
+    if len(ident_bytes) != 32:
+        raise SystemExit(f"ERROR: staged compiler.identity must be 32 bytes, got {len(ident_bytes)}")
+
+    if not inflate_entry(prefix + "Contents/_CodeSignature/CodeResources"):
+        raise SystemExit("ERROR: staged Contents/_CodeSignature/CodeResources is empty")
+
+    # Reject unexpected Mach-Os / dylibs inside GPUBundles/TurnipMetal.bundle/
+    allowed_machos = {prefix + rel for rel in tm_mod.EXPECTED_MACHOS}
+    macos_entries = sorted(n for n in by_name if n.startswith(prefix + "Contents/MacOS/"))
+    if macos_entries != [prefix + "Contents/MacOS/TurnipMetal"]:
+        raise SystemExit(f"ERROR: unexpected Contents/MacOS entries in staged NGPUADD2: {macos_entries}")
+    for name in sorted(n for n in by_name if n.startswith(prefix)):
+        if name.endswith(".dylib") and name not in allowed_machos:
+            raise SystemExit(f"ERROR: unexpected dylib in staged TurnipMetal.bundle: {name}")
+        if name not in allowed_machos and inflate_entry(name)[:4] in tm_mod.MACHO_MAGICS:
+            raise SystemExit(f"ERROR: unexpected Mach-O binary in staged TurnipMetal.bundle: {name}")
+
+    # 2. Verify both Mach-Os are arm64e 4 KiB signed and match TrustCache entries.
+    cdhashes: dict[str, bytes] = {}
+    for rel in tm_mod.EXPECTED_MACHOS:
+        full_name = prefix + rel
+        macho_bytes = inflate_entry(full_name)
+        cdh, page_sz = tm_mod.inspect_macho_signature_bytes(macho_bytes, full_name)
+        if page_sz != tm_mod.PAGE_SIZE:
+            raise SystemExit(f"ERROR: staged {full_name} CodeDirectory page size {page_sz} != {tm_mod.PAGE_SIZE}")
+        cdhashes[rel] = cdh
+
+    existing_tc = trustcache_existing_hashes(tc_path)
+    missing_tc = [rel for rel, cdh in cdhashes.items() if cdh not in existing_tc]
+    if missing_tc:
+        raise SystemExit(
+            f"ERROR: TrustCache {tc_path} missing TurnipMetal CDHash(es) for: {', '.join(missing_tc)}"
+        )
+
+    # 3. Fail-closed check for required Adreno 840v2 firmware in the merged NGPUADD2.
+    #    (AQE gen80200_aqe.fw is optional and not currently loaded by BaldurTurnipGpu.)
+    missing_fw: list[str] = []
+    for fname in GPU_FW_REQUIRED:
+        fw_entry = f"firmware/{fname}"
+        if fw_entry not in by_name or len(inflate_entry(fw_entry)) == 0:
+            missing_fw.append(fw_entry)
+    if missing_fw:
+        raise SystemExit(
+            f"ERROR: final TurnipMetal NGPUADD2 is missing required Adreno 840v2 firmware: "
+            f"{', '.join(missing_fw)} (pass --gpu-fw-dir or provide an NGPUADD2 with firmware already embedded)"
+        )
+    zap_entry = f"firmware/{GPU_FW_ZAP}"
+    has_zap = zap_entry in by_name and len(inflate_entry(zap_entry)) > 0
+    if not has_zap:
+        if allow_missing_zap:
+            print(f"WARNING: {zap_entry} absent in merged NGPUADD2 (--allow-missing-zap)", file=sys.stderr)
+        else:
+            raise SystemExit(
+                f"ERROR: final TurnipMetal NGPUADD2 is missing {zap_entry} "
+                "(pass --gpu-fw-dir with gen80200_zap.mbn or --allow-missing-zap)"
+            )
+
+    print(
+        "[*] Verified final TurnipMetal boot payload OK: "
+        f"bundle + publish + GMU/SQE firmware ({'with ZAP' if has_zap else 'no ZAP'}) + "
+        "2/2 arm64e 4K TrustCache entries"
+    )
+    return {
+        "cdhashes": {k: v.hex() for k, v in cdhashes.items()},
+        "has_zap": has_zap,
+        "has_aqe": "firmware/gen80200_aqe.fw" in by_name,
+    }
+
+
+def inject_turnipmetal_bundle(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    tm_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Replace GPUBundles/* inside NGPUADD2 with validated TurnipMetal.bundle and trust both Mach-Os."""
+    tm_mod = _load_turnipmetal_module()
+    tm_info = tm_mod.validate_turnipmetal_bundle(tm_dir, root=ROOT)
+    bundle = tm_info["bundle"]
+    cdhashes: list[bytes] = tm_info["cdhashes"]
+    for rel, cdh in tm_info["cdhash_map"].items():
+        path = bundle / rel
+        print(f"[*] Staging TurnipMetal {rel}: {path.stat().st_size} B, cdhash={cdh.hex()}, page={tm_mod.PAGE_SIZE}")
+
+    entries = [
+        e for e in parse_ngpuadd2(gpuaddon_path)
+        if not (
+            e[0].startswith("GPUBundles/NativeAdrenoMetal.bundle/")
+            or e[0] == "GPUBundles/NativeAdrenoMetal.publish"
+            or e[0].startswith("GPUBundles/NativeSoftMetal.bundle/")
+            or e[0] == "GPUBundles/NativeSoftMetal.publish"
+            or e[0].startswith("GPUBundles/TurnipMetal.bundle/")
+            or e[0] == "GPUBundles/TurnipMetal.publish"
+        )
+    ]
+
+    added = 0
+    for rel in tm_info["files"]:
+        path = bundle / rel
+        is_exec = path.parent.name == "MacOS" or path.suffix == ".dylib"
+        mode = 0o755 if is_exec else 0o644
+        data = path.read_bytes()
+        entries.append((f"GPUBundles/TurnipMetal.bundle/{rel}", mode, len(data), zlib.compress(data, 9)))
+        added += 1
+    pub_bytes = b"1\n"
+    entries.append(("GPUBundles/TurnipMetal.publish", 0o644, len(pub_bytes), zlib.compress(pub_bytes, 9)))
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    merged_addon = work_dir / "kernel.macho.turnipmetal.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(
+        f"[*] Replaced GPU bundle with TurnipMetal A840 in NGPUADD2 OK: {merged_addon} "
+        f"({added} bundle files, {len(entries)} total entries, {len(merged)} B)"
+    )
+
+    # Always validates tc_path via valid_trustcache_bundle() even when both hashes already exist.
+    existing = trustcache_existing_hashes(tc_path)
+    missing = [h for h in cdhashes if h not in existing]
+    if not missing:
+        print("[*] TrustCache validated and already contains both TurnipMetal CDHashes; skipping duplicate module")
+        return merged_addon, tc_path
+
+    merged_tc = append_trustcache_module(tc_path, missing, work_dir, tag="turnipmetal")
     return merged_addon, merged_tc
 
 
@@ -1158,7 +1434,7 @@ def main() -> None:
     ap.add_argument("--payload-mib", type=int, default=80)
     ap.add_argument("--extra-args", default="")
     ap.add_argument("--gpu-fw-dir", type=Path, default=None,
-                    help="Local directory containing gen80200_{gmu.bin,sqe.fw,aqe.fw,zap.mbn} to inject into NGPUADD2")
+                    help="Local directory containing required gen80200_{gmu.bin,sqe.fw,zap.mbn} (plus optional gen80200_aqe.fw) to inject into NGPUADD2; optional only if firmware is already embedded in incoming NGPUADD2")
     ap.add_argument("--allow-missing-zap", action="store_true",
                     help="Warn instead of failing if gen80200_zap.mbn is absent in --gpu-fw-dir")
     ap.add_argument("--bt-userland-dir", type=Path, default=None,
@@ -1173,6 +1449,8 @@ def main() -> None:
                     help="Directory containing TB323FU aw882xx-34.txt and aw882xx-37.txt amplifier scripts")
     ap.add_argument("--nativemetal-dir", type=Path, default=None,
                     help="Directory containing standalone NativeMetal A840 NativeAdrenoMetal.bundle (+ bundle-receipt.json)")
+    ap.add_argument("--turnipmetal-dir", type=Path, default=None,
+                    help="Directory containing TurnipMetal A840 TurnipMetal.bundle (+ bundle-receipt.json)")
     ap.add_argument("--video-fw", type=Path, default=None,
                     help="Optional device-signed vpu40_2v.mbn to inject into NGPUADD2 at firmware/video/vpu40_2v.mbn")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
@@ -1254,11 +1532,20 @@ def main() -> None:
             args.audio_fw_dir.resolve(),
             work_dir,
         )
+    if args.nativemetal_dir is not None and args.turnipmetal_dir is not None:
+        raise SystemExit("ERROR: --nativemetal-dir and --turnipmetal-dir are mutually exclusive")
     if args.nativemetal_dir is not None:
         gpuaddon_in, trustcache_in = inject_nativemetal_bundle(
             gpuaddon_in,
             trustcache_in,
             args.nativemetal_dir.resolve(),
+            work_dir,
+        )
+    if args.turnipmetal_dir is not None:
+        gpuaddon_in, trustcache_in = inject_turnipmetal_bundle(
+            gpuaddon_in,
+            trustcache_in,
+            args.turnipmetal_dir.resolve(),
             work_dir,
         )
     if args.video_fw is not None:
@@ -1267,6 +1554,18 @@ def main() -> None:
             args.video_fw.resolve(),
             work_dir,
         )
+
+    # Fail closed on incomplete TurnipMetal boot images (missing bundle, publish, GMU/SQE
+    # firmware, or matching TrustCache entries). Skipping --gpu-fw-dir is allowed ONLY when
+    # the required firmware is already embedded in the incoming NGPUADD2.
+    turnipmetal_verification: dict | None = None
+    if args.turnipmetal_dir is not None or ngpuadd2_has_turnipmetal(gpuaddon_in):
+        turnipmetal_verification = verify_final_turnipmetal_boot_payload(
+            gpuaddon_in,
+            trustcache_in,
+            allow_missing_zap=args.allow_missing_zap,
+        )
+
     boot_args = resolve_bootargs(args.root_partition, args.extra_args.split() if args.extra_args.strip() else [])
     install_max_len = len(f"{boot_args} data-reset=1".encode("ascii"))
     if install_max_len > 1000:
@@ -1328,16 +1627,32 @@ def main() -> None:
         (required["data_dbr"], "scratch-data.img"),
     ]
     total_bytes = 0
+    file_sizes: dict[str, int] = {}
+    print("[*] Stage-2 FAT32 payload budget breakdown (6 files):")
     for src, dst_name in staged_files:
         shutil.copy2(src, stage_dir / dst_name)
         sz = src.stat().st_size
         total_bytes += sz
-        print(f"    stage {dst_name:24s} {sz / (1 << 20):6.2f} MiB")
+        file_sizes[dst_name] = sz
+        print(f"    stage {dst_name:24s} {sz:11,d} B ({sz / (1 << 20):6.2f} MiB)")
 
-    needed_mib = int(math.ceil(total_bytes / (1 << 20))) + 3
+    safe_net_bytes = FAT32_SAFE_NET_MIB * (1 << 20)
+    raw_ceiling_bytes = FAT32_RAW_CEILING_MIB * (1 << 20)
+    needed_mib = int(math.ceil(total_bytes / (1 << 20))) + FAT32_OVERHEAD_MIB
     payload_mib = max(36, args.payload_mib, needed_mib)
-    if payload_mib > 91:
-        raise SystemExit(f"ERROR: payload_mib={payload_mib} exceeds 91 MiB safe raw FAT32 ceiling for 96 MiB boot_a")
+    net_headroom = safe_net_bytes - total_bytes
+    print(
+        f"    TOTAL net bytes:             {total_bytes:11,d} B ({total_bytes / (1 << 20):6.2f} MiB) | "
+        f"FAT32 overhead: +{FAT32_OVERHEAD_MIB} MiB -> needed={needed_mib} MiB, alloc={payload_mib} MiB "
+        f"(ceiling={FAT32_RAW_CEILING_MIB} MiB / net safe={FAT32_SAFE_NET_MIB} MiB, "
+        f"net headroom={net_headroom:+,d} B)"
+    )
+    if total_bytes > safe_net_bytes or needed_mib > FAT32_RAW_CEILING_MIB or payload_mib > FAT32_RAW_CEILING_MIB:
+        raise SystemExit(
+            f"ERROR: Stage-2 payload exceeds {FAT32_RAW_CEILING_MIB} MiB safe raw FAT32 ceiling "
+            f"(net={total_bytes:,d} B > {safe_net_bytes:,d} B safe net, needed={needed_mib} MiB, "
+            f"payload_mib={payload_mib} MiB)"
+        )
 
     fat_path = work_dir / "baldur-m3-payload.fat32"
     with fat_path.open("wb") as f:
@@ -1384,6 +1699,16 @@ def main() -> None:
         "boot_img": str(args.out),
         "boot_img_sha256": sha256_file(args.out),
         "payload_mib": payload_mib,
+        "payload_breakdown": {
+            "files_bytes": file_sizes,
+            "net_bytes": total_bytes,
+            "fat32_overhead_mib": FAT32_OVERHEAD_MIB,
+            "needed_mib": needed_mib,
+            "safe_net_ceiling_bytes": safe_net_bytes,
+            "raw_fat32_ceiling_bytes": raw_ceiling_bytes,
+            "net_headroom_bytes": net_headroom,
+        },
+        "turnipmetal_verified": turnipmetal_verification,
         "root_partition": args.root_partition,
         "boot_args": boot_args,
     }

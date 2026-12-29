@@ -3,19 +3,23 @@
 """End-to-end Stage 2 macOS 27.3 (26C5035r) M3 release builder for baldur (TB323FU / SM8850P).
 
 Builds on a macOS 26 host (Xcode 26.6 + LLVM), from the pinned UniXNU checkout
-at .work/UniXNU:
+at .work/UniXNU (and pinned yzddmr6/TurnipMetal at .work/TurnipMetal for the
+default turnipmetal backend):
   1. configure + fetch the macOS 27.3 IPSW windows: OS, SystemOS, App and the
      Static/System/App TrustCaches + KernelCache components;
   2. generate the owner RSA-3072 policy key and sign the OS / SystemOS / App
      verified-root policies (vroot hash tables);
   3. build and prelink the 4 KiB arm64e baldur kernel with BALDUR_POLICY_DIR,
      producing kernel.macho.lzma and the root-policies vroot bundle;
-  4. build apfs_boot_util + scripts/build-baldur-soft-metal.py (4K-signed
-     NativeSoftMetal.bundle) and pack kernel.macho.gpuaddon (NGPUADD2);
+  4. build apfs_boot_util + the selected Metal userspace bundle (default:
+     scripts/build-baldur-turnip-metal.py -> 4K-signed TurnipMetal.bundle; or
+     legacy adreno / nativemetal / soft), validate TurnipMetal with the shared
+     validator, and pack kernel.macho.gpuaddon (NGPUADD2);
   5. build the writable APFS data.dbr seed with make-macos-data-seed.py
-     (--skip-setup --auto-login) and stage NativeSoftMetal.bundle +
-     reduceTransparency managed prefs into data.dbr;
-  6. build the owner TrustCache bundle (owner CDHashes + Apple Static,
+     (--skip-setup --auto-login) and stage the selected Metal bundle (plus
+     reduceTransparency managed prefs in soft mode) into data.dbr, using
+     backend- and digest-keyed cache metadata so stale bundles are never reused;
+  6. build the owner TrustCache bundle (validated owner CDHashes + Apple Static,
      Cryptex1,SystemTrustCache, and Cryptex1,AppTrustCache);
   7. optionally stream userdata-root.img (SHNGROOT v2: OS + SystemOS + App +
      {OS,SystemOS,App}.vroot) directly from the verified raw windows;
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -50,6 +55,46 @@ WORK_UX = ROOT / ".work/UniXNU"
 DATA_VOLUME_UUID = "B323F000-8850-4D27-9A01-26C5035F0001"
 LC_CODE_SIGNATURE = 0x1D
 MIB = 1 << 20
+FAT32_SAFE_NET_BYTES = 88 * MIB
+FAT32_RAW_CEILING_MIB = 91
+_TURNIPMETAL_MOD = None
+
+
+def _load_turnipmetal_module():
+    global _TURNIPMETAL_MOD
+    if _TURNIPMETAL_MOD is None:
+        mod_path = ROOT / "scripts/build-baldur-turnip-metal.py"
+        spec = importlib.util.spec_from_file_location("baldur_turnip_metal", mod_path)
+        if spec is None or spec.loader is None:
+            raise SystemExit(f"Unable to load shared TurnipMetal validator from {mod_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TURNIPMETAL_MOD = mod
+    return _TURNIPMETAL_MOD
+
+
+def compute_bundle_digest(
+    gpu_backend: str,
+    metal_bundle: Path,
+    *,
+    receipt_sha256: str | None = None,
+) -> str:
+    """Deterministic digest of the staged GPU backend + bundle contents for data.dbr cache hygiene."""
+    h = hashlib.sha256()
+    h.update(f"backend={gpu_backend}\nbundle={metal_bundle.name}\n".encode("utf-8"))
+    if receipt_sha256:
+        h.update(f"receipt={receipt_sha256}\n".encode("utf-8"))
+    for cur_root, dirs, files in os.walk(metal_bundle, followlinks=False):
+        dirs.sort()
+        files.sort()
+        cur_path = Path(cur_root)
+        for fname in files:
+            fp = cur_path / fname
+            if fp.is_symlink():
+                raise SystemExit(f"Forbidden symlink inside Metal bundle: {fp}")
+            rel = fp.relative_to(metal_bundle).as_posix()
+            h.update(f"{rel}:{sha256_file(fp)}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
@@ -170,7 +215,8 @@ def build_gpu_addon(
     apfs_shim: Path,
     out_path: Path,
     *,
-    gpu_backend: str = "adreno",
+    gpu_backend: str = "turnipmetal",
+    validated_rel_files: list[str] | None = None,
 ) -> None:
     """Pack bootshim/apfs_boot_util + GPUBundles/<MetalBundle> into NGPUADD2."""
     bundle_name = metal_bundle.name
@@ -180,13 +226,41 @@ def build_gpu_addon(
     vk_dylib = metal_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
     if gpu_backend == "adreno" and bundle_stem == "NativeAdrenoMetal" and not vk_dylib.is_file():
         raise SystemExit(f"{bundle_name} has no Contents/MacOS/libvulkan_freedreno.dylib: {metal_bundle}")
-    if gpu_backend == "nativemetal" and vk_dylib.exists():
-        raise SystemExit(f"{bundle_name} must not contain libvulkan_freedreno.dylib in nativemetal mode")
+    if gpu_backend in ("nativemetal", "turnipmetal") and vk_dylib.exists():
+        raise SystemExit(f"{bundle_name} must not contain libvulkan_freedreno.dylib in {gpu_backend} mode")
+    if gpu_backend == "turnipmetal":
+        for req in (
+            "Contents/Info.plist",
+            "Contents/MacOS/TurnipMetal",
+            "Contents/Resources/libAdrenoCompiler.dylib",
+            "Contents/Resources/compiler.identity",
+            "Contents/_CodeSignature/CodeResources",
+        ):
+            if not (metal_bundle / req).is_file():
+                raise SystemExit(f"{bundle_name} missing required file {req}: {metal_bundle}")
     entries: list[tuple[str, int, bytes]] = [
         ("bootshim/apfs_boot_util", 0o755, apfs_shim.read_bytes()),
     ]
-    for path in sorted(p for p in metal_bundle.rglob("*") if p.is_file()):
-        rel = path.relative_to(metal_bundle).as_posix()
+    if validated_rel_files is not None:
+        rel_list = sorted(validated_rel_files)
+    else:
+        rel_list = []
+        for cur_root, dirs, files in os.walk(metal_bundle, followlinks=False):
+            dirs.sort()
+            files.sort()
+            cur_path = Path(cur_root)
+            for dname in dirs:
+                if (cur_path / dname).is_symlink():
+                    raise SystemExit(f"Forbidden symlink dir in {bundle_name}: {(cur_path / dname).relative_to(metal_bundle)}")
+            for fname in files:
+                fp = cur_path / fname
+                if fp.is_symlink():
+                    raise SystemExit(f"Forbidden symlink file in {bundle_name}: {fp.relative_to(metal_bundle)}")
+                if fp.is_file():
+                    rel_list.append(fp.relative_to(metal_bundle).as_posix())
+        rel_list.sort()
+    for rel in rel_list:
+        path = metal_bundle / rel
         is_exec = path.parent.name == "MacOS" or path.suffix == ".dylib"
         mode = 0o755 if is_exec else 0o644
         entries.append((f"GPUBundles/{bundle_name}/{rel}", mode, path.read_bytes()))
@@ -258,15 +332,20 @@ def stage_metal_into_seed(
                 run(["sudo", "-n", "mkdir", "-p", str(gpu_bundles)])
                 run(["sudo", "-n", "rm", "-rf",
                      str(gpu_bundles / "NativeSoftMetal.bundle"),
-                     str(gpu_bundles / "NativeAdrenoMetal.bundle")])
+                     str(gpu_bundles / "NativeAdrenoMetal.bundle"),
+                     str(gpu_bundles / "TurnipMetal.bundle")])
                 run(["sudo", "-n", "cp", "-R", str(metal_bundle), str(dst_bundle)])
                 run(["sudo", "-n", "xattr", "-cr", str(dst_bundle)])
                 run(["sudo", "-n", "chown", "-R", "0:0", str(dst_bundle)])
                 run(["sudo", "-n", "chmod", "-R", "go-w,a+rX", str(dst_bundle)])
                 run(["sudo", "-n", "chmod", "755", str(dst_bundle / "Contents/MacOS" / bundle_stem)])
-                vk_dylib = dst_bundle / "Contents/MacOS/libvulkan_freedreno.dylib"
-                if vk_dylib.is_file():
-                    run(["sudo", "-n", "chmod", "755", str(vk_dylib)])
+                for dylib_rel in (
+                    "Contents/MacOS/libvulkan_freedreno.dylib",
+                    "Contents/Resources/libAdrenoCompiler.dylib",
+                ):
+                    dylib_path = dst_bundle / dylib_rel
+                    if dylib_path.is_file():
+                        run(["sudo", "-n", "chmod", "755", str(dylib_path)])
 
                 if gpu_backend == "soft":
                     # Prevent Core Animation backdrop assert on software Metal across
@@ -412,8 +491,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root-partition", default="unixnu")
     parser.add_argument("--data-gib", type=int, default=None)
-    parser.add_argument("--gpu-backend", choices=("adreno", "nativemetal", "soft"), default="adreno",
-                        help="GPU userspace Metal bundle backend (default: adreno)")
+    parser.add_argument(
+        "--gpu-backend",
+        choices=("turnipmetal", "adreno", "nativemetal", "soft"),
+        default="turnipmetal",
+        help="GPU userspace Metal bundle backend (default: turnipmetal)",
+    )
+    parser.add_argument("--turnipmetal-dir", type=Path, default=None,
+                        help="Prebuilt directory containing TurnipMetal.bundle (+ bundle-receipt.json) for --gpu-backend turnipmetal")
     parser.add_argument("--build-root-image", action="store_true")
     parser.add_argument("--data-dbr-cache", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=ROOT / "out/release")
@@ -522,59 +607,166 @@ def main() -> None:
     shutil.copyfile(vroot_bundle, vroot_out)
     print(f"vroot bundle: {vroot_bundle} -> {vroot_out} ({vroot_out.stat().st_size} B)")
 
-    # 4. apfs_boot_util + NativeAdrenoMetal.bundle (or NativeSoftMetal.bundle) -> NGPUADD2 kernel.macho.gpuaddon.
-    if args.gpu_backend == "adreno":
-        metal_dir = out_dir / "adrenometal"
-        build_script = ROOT / "scripts/build-baldur-adreno-metal.py"
-        bundle_name = "NativeAdrenoMetal.bundle"
-    elif args.gpu_backend == "nativemetal":
-        metal_dir = out_dir / "nativemetal"
-        build_script = ROOT / "scripts/build-baldur-native-metal.py"
-        bundle_name = "NativeAdrenoMetal.bundle"
+    # 4. apfs_boot_util + GPU Metal bundle -> NGPUADD2 kernel.macho.gpuaddon.
+    tm_info: dict | None = None
+    if args.gpu_backend == "turnipmetal":
+        if args.turnipmetal_dir is not None:
+            metal_dir = args.turnipmetal_dir.resolve()
+        else:
+            metal_dir = out_dir / "turnipmetal"
+            if metal_dir.exists():
+                shutil.rmtree(metal_dir)
+            run([
+                sys.executable,
+                str(ROOT / "scripts/build-baldur-turnip-metal.py"),
+                "--out",
+                str(metal_dir),
+                "--jobs",
+                str(args.jobs),
+            ], cwd=ROOT)
+        tm_mod = _load_turnipmetal_module()
+        tm_info = tm_mod.validate_turnipmetal_bundle(
+            metal_dir,
+            root=ROOT,
+            lock=LOCK,
+            verify_codesign=(sys.platform == "darwin"),
+        )
+        metal_bundle = tm_info["bundle"]
     else:
-        metal_dir = out_dir / "softmetal"
-        build_script = ROOT / "scripts/build-baldur-soft-metal.py"
-        bundle_name = "NativeSoftMetal.bundle"
-    if metal_dir.exists():
-        shutil.rmtree(metal_dir)
-    run([sys.executable, str(build_script), "--out", str(metal_dir)], cwd=ROOT)
-    metal_bundle = metal_dir / bundle_name
-    if not metal_bundle.is_dir():
-        cands = sorted(metal_dir.rglob(bundle_name))
-        if not cands:
-            raise SystemExit(f"{bundle_name} not found under {metal_dir}")
-        metal_bundle = cands[0]
+        if args.gpu_backend == "adreno":
+            metal_dir = out_dir / "adrenometal"
+            build_script = ROOT / "scripts/build-baldur-adreno-metal.py"
+            bundle_name = "NativeAdrenoMetal.bundle"
+        elif args.gpu_backend == "nativemetal":
+            metal_dir = out_dir / "nativemetal"
+            build_script = ROOT / "scripts/build-baldur-native-metal.py"
+            bundle_name = "NativeAdrenoMetal.bundle"
+        else:
+            metal_dir = out_dir / "softmetal"
+            build_script = ROOT / "scripts/build-baldur-soft-metal.py"
+            bundle_name = "NativeSoftMetal.bundle"
+        if metal_dir.exists():
+            shutil.rmtree(metal_dir)
+        run([sys.executable, str(build_script), "--out", str(metal_dir)], cwd=ROOT)
+        metal_bundle = metal_dir / bundle_name
+        if not metal_bundle.is_dir():
+            cands = sorted(metal_dir.rglob(bundle_name))
+            if not cands:
+                raise SystemExit(f"{bundle_name} not found under {metal_dir}")
+            metal_bundle = cands[0]
     apfs_shim = build_apfs_boot_shim(out_dir / "work")
     gpu_addon = out_dir / "kernel.macho.gpuaddon"
-    build_gpu_addon(metal_bundle, apfs_shim, gpu_addon, gpu_backend=args.gpu_backend)
+    build_gpu_addon(
+        metal_bundle,
+        apfs_shim,
+        gpu_addon,
+        gpu_backend=args.gpu_backend,
+        validated_rel_files=tm_info["files"] if tm_info else None,
+    )
 
     # 5. Writable APFS data.dbr seed (admin auto-login + skip-setup + Metal bundle).
+    #    Key any cached data.dbr strictly by (os_profile, data_gib, volume UUID, gpu_backend,
+    #    bundle digest) and keep a GPU-agnostic .base.dbr seed so switching backends can never
+    #    retain a stale Metal bundle inside data.dbr.
     data_dbr = out_dir / "data.dbr"
     cache_dbr = args.data_dbr_cache.resolve() if args.data_dbr_cache else None
+    bundle_digest = compute_bundle_digest(
+        args.gpu_backend,
+        metal_bundle,
+        receipt_sha256=tm_info["receipt_sha256"] if tm_info else None,
+    )
+    wanted_cache_meta = {
+        "schema": 2,
+        "os_profile": os_profile,
+        "data_gib": data_gib,
+        "data_volume_uuid": DATA_VOLUME_UUID,
+        "gpu_backend": args.gpu_backend,
+        "bundle_name": metal_bundle.name,
+        "bundle_digest": bundle_digest,
+    }
+    wanted_base_meta = {
+        "schema": 2,
+        "os_profile": os_profile,
+        "data_gib": data_gib,
+        "data_volume_uuid": DATA_VOLUME_UUID,
+    }
     if data_dbr.exists():
         data_dbr.unlink()
-    if cache_dbr and cache_dbr.is_file() and cache_dbr.stat().st_size > 0:
-        shutil.copy2(cache_dbr, data_dbr)
-        print(f"Reused cached data.dbr seed: {cache_dbr} ({data_dbr.stat().st_size} B)")
-    else:
+
+    cache_hit = False
+    if cache_dbr is not None:
+        cache_meta_path = cache_dbr.with_name(cache_dbr.name + ".meta.json")
+        if cache_dbr.is_file() and cache_dbr.stat().st_size > 0 and cache_meta_path.is_file():
+            try:
+                got_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                got_meta = {}
+            if (
+                all(got_meta.get(k) == v for k, v in wanted_cache_meta.items())
+                and got_meta.get("cache_sha256") == sha256_file(cache_dbr)
+            ):
+                shutil.copy2(cache_dbr, data_dbr)
+                cache_hit = True
+                print(
+                    f"Reused verified cached data.dbr seed ({args.gpu_backend}, "
+                    f"bundle={bundle_digest[:12]}...): {cache_dbr} ({data_dbr.stat().st_size} B)"
+                )
+            else:
+                print(
+                    f"Ignoring stale cached data.dbr ({cache_dbr}): metadata/backend mismatch "
+                    f"(want backend={args.gpu_backend}, bundle={bundle_digest[:12]}...)"
+                )
+
+    if not cache_hit:
         raw_seed_dbr = out_dir / "work/data-raw.dbr"
         raw_seed_dbr.parent.mkdir(parents=True, exist_ok=True)
-        account_json = json.dumps({"name": "admin", "real_name": "Admin", "password": lab_pw}).encode("utf-8")
-        run([
-            "sudo", "-n", sys.executable, str(WORK_UX / "scripts/make-macos-data-seed.py"),
-            str(raw_images["OS"]), str(raw_seed_dbr),
-            "--gib", str(data_gib),
-            "--skip-setup",
-            "--user-stdin",
-            "--auto-login",
-            "--volume-uuid", DATA_VOLUME_UUID,
-        ], cwd=WORK_UX, input_bytes=account_json)
+        base_reused = False
+        if cache_dbr is not None:
+            base_dbr = cache_dbr.with_name(cache_dbr.stem + ".base.dbr")
+            base_meta_path = base_dbr.with_name(base_dbr.name + ".meta.json")
+            if base_dbr.is_file() and base_dbr.stat().st_size > 0 and base_meta_path.is_file():
+                try:
+                    got_base = json.loads(base_meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    got_base = {}
+                if (
+                    all(got_base.get(k) == v for k, v in wanted_base_meta.items())
+                    and got_base.get("base_sha256") == sha256_file(base_dbr)
+                ):
+                    shutil.copy2(base_dbr, raw_seed_dbr)
+                    base_reused = True
+                    print(f"Reused GPU-agnostic base data seed: {base_dbr} ({raw_seed_dbr.stat().st_size} B)")
+        if not base_reused:
+            account_json = json.dumps({"name": "admin", "real_name": "Admin", "password": lab_pw}).encode("utf-8")
+            run([
+                "sudo", "-n", sys.executable, str(WORK_UX / "scripts/make-macos-data-seed.py"),
+                str(raw_images["OS"]), str(raw_seed_dbr),
+                "--gib", str(data_gib),
+                "--skip-setup",
+                "--user-stdin",
+                "--auto-login",
+                "--volume-uuid", DATA_VOLUME_UUID,
+            ], cwd=WORK_UX, input_bytes=account_json)
+            if cache_dbr is not None:
+                base_dbr = cache_dbr.with_name(cache_dbr.stem + ".base.dbr")
+                base_meta_path = base_dbr.with_name(base_dbr.name + ".meta.json")
+                base_dbr.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(raw_seed_dbr, base_dbr)
+                base_meta_path.write_text(
+                    json.dumps({**wanted_base_meta, "base_sha256": sha256_file(base_dbr)}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
         stage_metal_into_seed(raw_seed_dbr, data_dbr, metal_bundle, gpu_backend=args.gpu_backend)
         raw_seed_dbr.unlink(missing_ok=True)
-        if cache_dbr:
+        if cache_dbr is not None:
             cache_dbr.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(data_dbr, cache_dbr)
-            print(f"Cached data.dbr seed to {cache_dbr}")
+            cache_meta_path = cache_dbr.with_name(cache_dbr.name + ".meta.json")
+            cache_meta_path.write_text(
+                json.dumps({**wanted_cache_meta, "cache_sha256": sha256_file(cache_dbr)}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"Cached data.dbr seed + metadata stamp to {cache_dbr}")
     print(f"data.dbr OK: {data_dbr} ({data_dbr.stat().st_size} B)")
 
     # 6. Owner TrustCache bundle: owner CDHashes + Apple Static/System/App TrustCaches.
@@ -584,12 +776,16 @@ def main() -> None:
         mod = im4p_payload(raw_tc) if raw_tc[:1] == b"\x30" else raw_tc
         apple_tc_modules.append(mod)
     owner_hashes: list[bytes] = []
-    for exe in sorted(p for p in metal_bundle.rglob("*")
-                      if p.is_file() and (p.parent.name == "MacOS" or p.suffix == ".dylib")):
-        h = macho_cdhash(exe)
-        if h is None:
-            raise SystemExit(f"Expected a signed Mach-O at {exe}")
-        owner_hashes.append(h)
+    if args.gpu_backend == "turnipmetal":
+        assert tm_info is not None
+        owner_hashes.extend(tm_info["cdhashes"])
+    else:
+        for exe in sorted(p for p in metal_bundle.rglob("*")
+                          if p.is_file() and (p.parent.name == "MacOS" or p.suffix == ".dylib")):
+            h = macho_cdhash(exe)
+            if h is None:
+                raise SystemExit(f"Expected a signed Mach-O at {exe}")
+            owner_hashes.append(h)
     shim_h = macho_cdhash(apfs_shim)
     if shim_h is None:
         raise SystemExit(f"Expected a signed Mach-O at {apfs_shim}")
@@ -636,12 +832,35 @@ def main() -> None:
     adt_path.write_bytes(patched_adt)
     print(f"Stage-2 ADT OK: {adt_path} ({len(patched_adt)} bytes, AAPL,phandle={patched_n})")
 
+    stage2_files = (
+        ("kernel.macho.lzma", kernel_lzma_out.stat().st_size),
+        ("baldur.adt", adt_path.stat().st_size),
+        ("kernel.macho.vroot", vroot_out.stat().st_size),
+        ("kernel.macho.trustcache", trustcache_path.stat().st_size),
+        ("kernel.macho.gpuaddon", gpu_addon.stat().st_size),
+        ("data.dbr", data_dbr.stat().st_size),
+    )
+    stage2_net_bytes = sum(sz for _, sz in stage2_files)
+    headroom_bytes = FAT32_SAFE_NET_BYTES - stage2_net_bytes
+    print(
+        f"Stage-2 6-file payload net total: {stage2_net_bytes:,} B ({stage2_net_bytes / MIB:.2f} MiB) "
+        f"vs 88 MiB safe net / {FAT32_RAW_CEILING_MIB} MiB FAT32 ceiling "
+        f"(headroom={headroom_bytes:,} B; local firmware injection adds ~1-2 MiB)"
+    )
+
     manifest = {
         "os_profile": os_profile,
         "gpu_backend": args.gpu_backend,
+        "bundle_name": metal_bundle.name,
+        "bundle_digest": bundle_digest,
+        "turnipmetal_receipt_sha256": tm_info["receipt_sha256"] if tm_info else None,
+        "turnipmetal_cdhashes": {k: v.hex() for k, v in tm_info["cdhash_map"].items()} if tm_info else None,
         "root_partition": args.root_partition,
         "data_gib": data_gib,
         "data_volume_uuid": DATA_VOLUME_UUID,
+        "stage2_payload_net_bytes": stage2_net_bytes,
+        "stage2_payload_safe_net_ceiling_bytes": FAT32_SAFE_NET_BYTES,
+        "stage2_payload_headroom_bytes": headroom_bytes,
         "kernel_macho_lzma_bytes": kernel_lzma_out.stat().st_size,
         "kernel_macho_lzma_sha256": sha256_file(kernel_lzma_out),
         "kernel_macho_vroot_bytes": vroot_out.stat().st_size,

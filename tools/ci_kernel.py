@@ -45,6 +45,13 @@ BALDUR_ARCHIVES = (
     "build/baldur-armcpu/libBaldurArmCpu.a",
     "build/baldur-early-console/libBaldurEarlyConsole.a",
     "build/baldur-usb-cdc/libBaldurUsbCdc.a",
+    "build/baldur-turnip-gpu/libBaldurTurnipGpu.a",
+)
+TURNIP_REQUIRED_STRONG_SYMBOLS = (
+    "_native_baldur_a840_start",
+    "_baldur_gpu_wait_memory",
+    "_baldur_gpu_input_boost",
+    "__GLOBAL__sub_I_BaldurTurnipAccel.cpp",
 )
 
 
@@ -221,6 +228,48 @@ def _check_no_fixup_imports(kernel: Path) -> None:
         off += size
 
 
+def _count_strong_external_symbols(binary: Path) -> dict[str, int]:
+    """Count strong external symbol definitions in an archive or Mach-O via `xcrun nm -m`."""
+    out = subprocess.check_output(["xcrun", "nm", "-m", str(binary)], text=True)
+    counts: dict[str, int] = {}
+    for line in out.splitlines():
+        if "(undefined)" in line or " weak external " in line or " non-external " in line:
+            continue
+        if " external " not in line:
+            continue
+        sym = line.rsplit(" ", 1)[-1].strip()
+        if sym:
+            counts[sym] = counts.get(sym, 0) + 1
+    return counts
+
+
+def _verify_turnip_gpu_symbols(kernel: Path, turnip_archive: Path) -> None:
+    """Verify unique strong TurnipGpu symbols + deferred constructor via `xcrun nm` on macOS."""
+    if not turnip_archive.is_file():
+        raise SystemExit(f"TurnipGpu archive missing: {turnip_archive}")
+    if b"__mod_deferred" not in turnip_archive.read_bytes():
+        raise SystemExit(f"{turnip_archive} missing __mod_deferred section for deferred AGXAccelerator metaclass init")
+    if shutil.which("xcrun") is None:
+        print("xcrun unavailable; skipped nm strong-symbol audit", flush=True)
+        return
+    for label, path in (("libBaldurTurnipGpu.a", turnip_archive), ("native kernel", kernel)):
+        counts = _count_strong_external_symbols(path)
+        bad = [
+            f"{sym} (count={counts.get(sym, 0)})"
+            for sym in TURNIP_REQUIRED_STRONG_SYMBOLS
+            if counts.get(sym, 0) != 1
+        ]
+        if bad:
+            raise SystemExit(
+                f"{label} ({path}) failed unique strong TurnipGpu symbol check: {', '.join(bad)}"
+            )
+    print(
+        "Verified unique strong TurnipGpu symbols in libBaldurTurnipGpu.a and native kernel: "
+        + ", ".join(TURNIP_REQUIRED_STRONG_SYMBOLS),
+        flush=True,
+    )
+
+
 def build_native() -> Path:
     configure()
     board = load_board()
@@ -247,6 +296,12 @@ def build_native() -> Path:
     if pm_sym not in kernel.read_bytes():
         raise SystemExit(f"ArmDTPlatform::PMRegisterDevice missing from linked kernel {kernel}")
     print("Verified ArmDTPlatform::PMRegisterDevice linked into native kernel", flush=True)
+    turnip_archive = tree_dir() / "build/baldur-turnip-gpu/libBaldurTurnipGpu.a"
+    _verify_turnip_gpu_symbols(kernel, turnip_archive)
+    turnip_sym = b"TurnipMetalDevice"
+    if turnip_sym not in kernel.read_bytes():
+        raise SystemExit(f"TurnipMetalDevice missing from linked kernel {kernel}")
+    print("Verified BaldurTurnipGpu (TurnipMetalDevice) linked into native kernel", flush=True)
     print(
         f"Native kernel built: {kernel} ({kernel.stat().st_size} bytes, 0 fixup imports, "
         f"sha256={sha256_file(kernel)[:16]}...)"

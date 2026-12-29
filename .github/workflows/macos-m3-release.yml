@@ -16,10 +16,10 @@ on:
         type: boolean
         default: true
       gpu_backend:
-        description: Userspace Metal bundle backend (adreno = Turnip A840; nativemetal = NativeMetal A840; soft = SoftMetal)
+        description: Userspace Metal bundle backend (turnipmetal = TurnipMetal A840 [default]; adreno = legacy Turnip/m2v; nativemetal = legacy NativeMetal; soft = SoftMetal)
         type: choice
-        options: [adreno, nativemetal, soft]
-        default: adreno
+        options: [turnipmetal, adreno, nativemetal, soft]
+        default: turnipmetal
 
 permissions:
   contents: write
@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve pinned UniXNU commit from upstream.lock.json
+      - name: Resolve pinned upstream commits from upstream.lock.json
         id: pins
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -66,6 +66,13 @@ jobs:
           nm_repo = re.sub(r"^https?://github\.com/", "", nm_repo).removesuffix(".git")
           print("nativemetal_repo=" + nm_repo)
           print("nativemetal_commit=" + nm["commit"])
+          tm = lock.get("turnipmetal") or {}
+          if not isinstance(tm, dict) or not tm.get("commit"):
+              raise SystemExit("upstream.lock.json must pin turnipmetal.commit")
+          tm_repo = tm.get("repository") or "https://github.com/yzddmr6/TurnipMetal.git"
+          tm_repo = re.sub(r"^https?://github\.com/", "", tm_repo).removesuffix(".git")
+          print("turnipmetal_repo=" + tm_repo)
+          print("turnipmetal_commit=" + tm["commit"])
           PY
 
       - name: Check out pinned UniXNU/UniXNU
@@ -74,6 +81,15 @@ jobs:
           repository: ${{ steps.pins.outputs.unixnu_repo }}
           ref: ${{ steps.pins.outputs.unixnu_commit }}
           path: .work/UniXNU
+          persist-credentials: false
+
+      - name: Check out pinned yzddmr6/TurnipMetal
+        if: inputs.gpu_backend == 'turnipmetal'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pins.outputs.turnipmetal_repo }}
+          ref: ${{ steps.pins.outputs.turnipmetal_commit }}
+          path: .work/TurnipMetal
           persist-credentials: false
 
       - name: Check out pinned NativeMetal A840
@@ -117,9 +133,11 @@ jobs:
       - name: Install host build tools
         run: |
           brew install llvm lld mtools dtc unifdef age zstd openssl@3 blacktop/tap/ipsw \
-            bison glslang ninja shaderc spirv-tools
+            cmake bison glslang ninja gpatch pkg-config shaderc spirv-tools
           echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gpatch)/bin" >> "$GITHUB_PATH"
+          echo "LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             brew install rustup-init
@@ -134,6 +152,37 @@ jobs:
             echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
           } >> "$GITHUB_ENV"
 
+      - name: Compute TurnipMetal toolchain fingerprint
+        id: tm-toolchain
+        if: inputs.gpu_backend == 'turnipmetal'
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, subprocess
+          from pathlib import Path
+
+          def out(cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          brew_llvm = out(["brew", "--prefix", "llvm"])
+          xcode_ver = " ".join(out(["xcodebuild", "-version"]).split())
+          sdk_ver = out(["xcrun", "--sdk", "macosx", "--show-sdk-version"])
+          brew_llvm_ver = out([f"{brew_llvm}/bin/clang", "--version"]).splitlines()[0].strip()
+          native_ver = out([out(["xcrun", "-f", "clang"]), "--version"]).splitlines()[0].strip()
+          py_ver = out(["python3", "--version"])
+          gpatch_ver = out(["gpatch", "--version"]).splitlines()[0].strip()
+          lock_sha = hashlib.sha256(Path("upstream.lock.json").read_bytes()).hexdigest()
+          script_sha = hashlib.sha256(Path("scripts/build-baldur-turnip-metal.py").read_bytes()).hexdigest()
+          venv_spec = "meson==1.12.1 ninja==1.13.2 mako==1.4.3 PyYAML==6.0.3 packaging markupsafe"
+          fp = hashlib.sha256("\n".join([
+              xcode_ver, sdk_ver, brew_llvm_ver, native_ver, py_ver, gpatch_ver,
+              lock_sha, script_sha, venv_spec,
+          ]).encode()).hexdigest()[:16]
+          venv_hash = hashlib.sha256(f"{py_ver}\n{venv_spec}".encode()).hexdigest()[:16]
+          print(f"build_fp={fp}")
+          print(f"venv_hash={venv_hash}")
+          print(f"sources_hash={lock_sha[:16]}")
+          PY
+
       - name: Initialize UniXNU submodules
         run: |
           git -C .work/UniXNU submodule update --init --depth 1 -- \
@@ -142,6 +191,70 @@ jobs:
             drivers/VirtioMmioBlock drivers/RamBlock \
             drivers/AppleKeyStoreState drivers/SoftwareAES \
             drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
+
+      - name: Restore TurnipMetal source downloads cache
+        id: restore-turnipmetal-src
+        if: inputs.gpu_backend == 'turnipmetal'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/turnipmetal-build/downloads
+            .work/turnipmetal-build/mesa.git
+          key: baldur-turnipmetal-src-v2-${{ steps.tm-toolchain.outputs.sources_hash }}
+
+      - name: Restore TurnipMetal Python venv cache
+        id: restore-turnipmetal-venv
+        if: inputs.gpu_backend == 'turnipmetal'
+        uses: actions/cache/restore@v4
+        with:
+          path: .work/turnipmetal-venv
+          key: baldur-turnipmetal-venv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.tm-toolchain.outputs.venv_hash }}
+
+      - name: Restore TurnipMetal LLVM 21.1.8 and Mesa build cache
+        id: restore-turnipmetal
+        if: inputs.gpu_backend == 'turnipmetal'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .work/turnipmetal-build/llvm-src
+            .work/turnipmetal-build/llvm-host
+            .work/turnipmetal-build/llvm-target
+            .work/turnipmetal-build/build-host-compiler
+            .work/turnipmetal-build/build-compiler
+            .work/turnipmetal-build/build-driver
+          key: baldur-turnipmetal-a840-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.tm-toolchain.outputs.build_fp }}
+
+      - name: Ensure pinned Python Meson/Ninja/Mako/PyYAML virtual environment for TurnipMetal
+        if: inputs.gpu_backend == 'turnipmetal'
+        run: |
+          set -euo pipefail
+          verify_venv() {
+            [ -x .work/turnipmetal-venv/bin/python ] || return 1
+            .work/turnipmetal-venv/bin/python - <<'PY'
+          import importlib.metadata as md
+          expected = {
+              "meson": "1.12.1",
+              "ninja": "1.13.2",
+              "Mako": "1.4.3",
+              "PyYAML": "6.0.3",
+          }
+          for pkg, want in expected.items():
+              got = md.version(pkg)
+              if got != want:
+                  raise SystemExit(f"{pkg}=={got} != {want}")
+          PY
+          }
+          if ! verify_venv; then
+            rm -rf .work/turnipmetal-venv
+            python3 -m venv .work/turnipmetal-venv
+            .work/turnipmetal-venv/bin/pip install --quiet --upgrade pip
+            .work/turnipmetal-venv/bin/pip install --quiet \
+              meson==1.12.1 ninja==1.13.2 mako==1.4.3 PyYAML==6.0.3 packaging markupsafe
+            verify_venv
+          fi
+          echo "$(pwd)/.work/turnipmetal-venv/bin" >> "$GITHUB_PATH"
+          .work/turnipmetal-venv/bin/meson --version
+          .work/turnipmetal-venv/bin/ninja --version
 
       - name: Restore Turnip A840 and metal2vulkan bridge cache
         id: restore-gpu-userspace
@@ -201,7 +314,7 @@ jobs:
       - name: Adopt cached XNU objects and refresh device scripts
         run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}"
 
-      - name: Build Stage-2 M3 release (kernel prelink, Adreno/Soft Metal, data.dbr, ADT)
+      - name: Build Stage-2 M3 release (kernel prelink, TurnipMetal/Metal bundle, data.dbr, ADT)
         id: build
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -220,6 +333,35 @@ jobs:
             --out out/release \
             --jobs 4 \
             ${extra[@]+"${extra[@]}"}
+
+      - name: Save TurnipMetal source downloads cache
+        if: success() && inputs.gpu_backend == 'turnipmetal' && steps.restore-turnipmetal-src.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-build/downloads/*.tar.xz') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/turnipmetal-build/downloads
+            .work/turnipmetal-build/mesa.git
+          key: baldur-turnipmetal-src-v2-${{ steps.tm-toolchain.outputs.sources_hash }}
+
+      - name: Save TurnipMetal Python venv cache
+        if: success() && inputs.gpu_backend == 'turnipmetal' && steps.restore-turnipmetal-venv.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-venv/bin/meson') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .work/turnipmetal-venv
+          key: baldur-turnipmetal-venv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.tm-toolchain.outputs.venv_hash }}
+
+      - name: Save TurnipMetal LLVM 21.1.8 and Mesa build cache
+        if: success() && inputs.gpu_backend == 'turnipmetal' && steps.restore-turnipmetal.outputs.cache-hit != 'true' && hashFiles('.work/turnipmetal-build/llvm-target/lib/libLLVMCore.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .work/turnipmetal-build/llvm-src
+            .work/turnipmetal-build/llvm-host
+            .work/turnipmetal-build/llvm-target
+            .work/turnipmetal-build/build-host-compiler
+            .work/turnipmetal-build/build-compiler
+            .work/turnipmetal-build/build-driver
+          key: baldur-turnipmetal-a840-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.tm-toolchain.outputs.build_fp }}
 
       - name: Save Turnip A840 and metal2vulkan bridge cache
         if: success() && inputs.gpu_backend == 'adreno' && steps.restore-gpu-userspace.outputs.cache-hit != 'true' && hashFiles('.work/UniXNU/build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib') != ''
@@ -312,5 +454,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "Baldur macOS 27.3 M3 Stage-2 (${{ github.run_id }})" \
-            --notes "Age-encrypted Stage-2 SoftMetal desktop artifacts for TB323FU (baldur). Zero plaintext Apple binaries." \
+            --notes "Age-encrypted Stage-2 macOS 27.3 (${{ inputs.gpu_backend }}) desktop artifacts for TB323FU (baldur). Zero plaintext Apple binaries." \
             "${files[@]}"

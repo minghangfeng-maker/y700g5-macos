@@ -1,0 +1,27 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+BaldurTurnipGpu — TB323FU (SM8850P / Adreno 840v2, 0x44050a31) TurnipMetal kernel driver
+
+Upstream provenance:
+1. gpu_abi.h and core/* (including core/ArmSmmu4K/ArmSmmu4KPaged.{h,c}):
+   - Repository: yzddmr6/TurnipMetal (v1.0.0)
+   - Commit: 9800a18bd775
+   - License: BSD-2-Clause-Patent (gpu_abi.h), MIT (kernel/*, kernel/ArmSmmu4K/*)
+   - Local adaptations (static archive linkage into XNU mach.development.bcm2837):
+     * core/GpuSurfaceCache.cpp & core/GpuUserClient.cpp: when !GPU_HOST_TEST,
+       resolve com.apple.iokit.IOSurface symbols at runtime via BaldurIosurfaceResolver.h
+       instead of direct kext-to-kext undefined symbols.
+     * core/GpuDevice.h & core/GpuResidency.cpp: added GpuDevice::waitSurfaceMemory()
+       for zero-copy DPU display scanout synchronization by IOMemoryDescriptor*.
+
+2. BaldurA840Rings.{h,cpp}:
+   - Derived from yzddmr6/onepluspad-2pro-macos (commit c19de4b5, MIT)
+     drivers/soc/gpu/Sm8750Gpu/adreno830/{A830Rings,NativeAdrenoRing,A830Clock}.{h,cpp}
+   - Adapted for TB323FU SM8850P / Adreno 840v2 (0x44050a31):
+     * 19708 KiB preemption records (18 MiB GMEM + context save area)
+     * Standalone 4-ring CP preemption + Gen8 PM4 framing + fenced WPTR writes
+
+3. BaldurA840Hw.{h,cpp}, BaldurA840Regs.h, BaldurTurnipAccel.cpp, BaldurTurnipStart.cpp:
+   - Built on TB323FU SM8850P / Adreno 840v2 proven hardware bring-up sequences from
+     package/BaldurA840/ (GCC/GPUCC/SCM/GMU/HFI/ZAP/SQE/UBWC6/nonctxt/protect/DCVS)
+   - License: BSD-2-Clause-Patent

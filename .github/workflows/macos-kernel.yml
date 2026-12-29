@@ -61,8 +61,8 @@ jobs:
               raise SystemExit("upstream.lock.json must pin unixnu.commit")
           repo = entry.get("repository") or "https://github.com/UniXNU/UniXNU.git"
           repo = re.sub(r"^https?://github\.com/", "", repo).removesuffix(".git")
-          print("unixnu_repo=" + repo)
-          print("unixnu_commit=" + entry["commit"])
+          print(f"unixnu_repo={repo}")
+          print(f"unixnu_commit={entry['commit']}")
           PY
 
       - name: Check out pinned UniXNU/UniXNU
@@ -208,7 +208,7 @@ jobs:
           fi
           cp "${archives[@]}" out/upload/archives/
           expected=(libBaldurArmCpu.a libBaldurEarlyConsole.a libBaldurUsbCdc.a \
-            libBaldurSourceStorage.a libBaldurMacos27Services.a libBaldurA840.a \
+            libBaldurSourceStorage.a libBaldurMacos27Services.a libBaldurTurnipGpu.a \
             libBaldurGopDisplay.a libBaldurTouch.a libBaldurUsbHost.a libBaldurWifi.a)
           for name in "${expected[@]}"; do
             if [ ! -f "out/upload/archives/$name" ]; then
