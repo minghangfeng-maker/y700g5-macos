@@ -219,14 +219,13 @@ Fn signKernelFn(uintptr_t addr)
 {
 #ifdef __has_feature
 #if __has_feature(ptrauth_calls)
-#if __has_feature(ptrauth_function_pointer_type_discrimination)
-    constexpr uintptr_t disc = ptrauth_function_pointer_type_discriminator(Fn);
-#else
-    constexpr uintptr_t disc = 0;
-#endif
+    /* On arm64e with -fptrauth-function-pointer-type-discrimination,
+     * reinterpret_cast<Fn>(void *) expects an IA/disc=0 signed pointer
+     * (Clang emits autiza + pacia(type_disc)). Passing the type
+     * discriminator here causes autiza to fail with a kernel IA PAC panic. */
     return reinterpret_cast<Fn>(
         ptrauth_sign_unauthenticated(reinterpret_cast<void *>(addr),
-                                     ptrauth_key_function_pointer, disc));
+                                     ptrauth_key_function_pointer, 0));
 #else
     return reinterpret_cast<Fn>(addr);
 #endif

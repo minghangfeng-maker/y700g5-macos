@@ -9,6 +9,9 @@
 #include <stdint.h>
 
 extern "C" {
+boolean_t preemption_enabled(void);
+boolean_t ml_at_interrupt_context(void);
+boolean_t ml_get_interrupts_enabled(void);
 void wuji_audio_quiesce(void) __attribute__((weak_import));
 void baldur_wifi_quiesce(void) __attribute__((weak_import));
 void baldur_battery_quiesce(void) __attribute__((weak_import));
@@ -48,24 +51,27 @@ int platformHaltRestart(unsigned type) {
         return 0;
     }
 
-    printf("BALDUR Power: PE_halt_restart type=%u (%s) off=%u reset=%u\n",
+    const bool canBlock = preemption_enabled() && !ml_at_interrupt_context() && ml_get_interrupts_enabled();
+    printf("BALDUR Power: PE_halt_restart type=%u (%s) off=%u reset=%u canBlock=%u\n",
            type, isHalt ? "HALT" : "RESTART",
-           gOffAvailable ? 1u : 0u, gResetAvailable ? 1u : 0u);
+           gOffAvailable ? 1u : 0u, gResetAvailable ? 1u : 0u, canBlock ? 1u : 0u);
 
-    if (wuji_audio_quiesce) {
-        wuji_audio_quiesce();
-    }
-    if (baldur_wifi_quiesce) {
-        baldur_wifi_quiesce();
-    }
-    if (baldur_battery_quiesce) {
-        baldur_battery_quiesce();
-    }
-    if (isHalt && baldur_backlight_sleep) {
-        baldur_backlight_sleep(true);
-    }
-    if (native_ufs_store_sync) {
-        (void)native_ufs_store_sync();
+    if (canBlock) {
+        if (wuji_audio_quiesce) {
+            wuji_audio_quiesce();
+        }
+        if (baldur_wifi_quiesce) {
+            baldur_wifi_quiesce();
+        }
+        if (baldur_battery_quiesce) {
+            baldur_battery_quiesce();
+        }
+        if (isHalt && baldur_backlight_sleep) {
+            baldur_backlight_sleep(true);
+        }
+        if (native_ufs_store_sync) {
+            (void)native_ufs_store_sync();
+        }
     }
     IODelay(50000);
 
