@@ -261,13 +261,18 @@ def resolve_gnu_patch() -> Path:
 
 
 def resolve_native_compilers() -> tuple[Path, Path]:
-    """Resolve real macOS native clang/clang++ binaries (never ccache/sccache wrappers)."""
-    cc = Path(output_of(["xcrun", "-f", "clang"]).strip()).resolve()
-    cxx = Path(output_of(["xcrun", "-f", "clang++"]).strip()).resolve()
+    """Resolve real macOS native clang/clang++ binaries (never ccache/sccache wrappers).
+
+    Do NOT call .resolve() on the returned paths: Apple's clang++ is a symlink to clang
+    and relies on argv[0] ending in ++ to link libc++ cleanly.
+    """
+    cc = Path(output_of(["xcrun", "-f", "clang"]).strip())
+    cxx = Path(output_of(["xcrun", "-f", "clang++"]).strip())
     for label, path in (("native CC", cc), ("native CXX", cxx)):
         if not path.is_file():
             raise SystemExit(f"Missing {label} binary: {path}")
-        if "ccache" in path.name.lower() or "sccache" in path.name.lower():
+        target_name = path.resolve().name.lower()
+        if "ccache" in path.name.lower() or "sccache" in path.name.lower() or "ccache" in target_name or "sccache" in target_name:
             raise SystemExit(f"Refusing wrapper binary for {label}: {path}")
     return cc, cxx
 
@@ -600,6 +605,7 @@ def write_native_file(path: Path, native_cc: Path, native_cxx: Path) -> Path:
         f"cpp = ['{native_cxx}']\n"
         f"objc = ['{native_cc}']\n"
         f"objcpp = ['{native_cxx}']\n"
+        "pkg-config = '/usr/bin/false'\n"
     )
     if not path.is_file() or path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")

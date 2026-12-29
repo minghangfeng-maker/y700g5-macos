@@ -83,9 +83,9 @@ index 58843fce..e4a7c210 100644
 +			native_gpu_addon_stage = 5;
 +		}
 +	}
- 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
- 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
- 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
+ 	/*
+ 	 * gpu-bundle-system=1: the bundles are shown over /System/Library/Extensions as a union, and /Library/GPUBundles is covered by
+ 	 * an empty directory. libsystem_sandbox searches /Library/GPUBundles first and /System/Library/Extensions second, and the
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index edac75b2..6f93b401 100644
 --- a/bsd/kern/sys_generic.c
