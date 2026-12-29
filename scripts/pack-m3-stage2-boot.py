@@ -1547,6 +1547,91 @@ def inject_video_firmware(
     return merged_addon
 
 
+VIDEO_SERVICE_BUNDLE_REL = "Library/Video/Plug-Ins/BaldurVideoService.bundle"
+
+
+def inject_video_service(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    video_service_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed BaldurVideoService.bundle VideoToolbox sandbox plug-in into NGPUADD2 and TrustCache."""
+    if not video_service_dir.is_dir():
+        raise SystemExit(f"ERROR: --video-service-dir is not a directory: {video_service_dir}")
+
+    bundle = video_service_dir / VIDEO_SERVICE_BUNDLE_REL
+    if not bundle.is_dir():
+        alt = video_service_dir / "BaldurVideoService.bundle"
+        if alt.is_dir():
+            bundle = alt
+        else:
+            raise SystemExit(
+                f"ERROR: missing {VIDEO_SERVICE_BUNDLE_REL} (or BaldurVideoService.bundle) in {video_service_dir}"
+            )
+
+    info_plist = bundle / "Contents/Info.plist"
+    executable = bundle / "Contents/MacOS/BaldurVideoService"
+    if not info_plist.is_file():
+        raise SystemExit(f"ERROR: missing Contents/Info.plist in {bundle}")
+    if not executable.is_file():
+        raise SystemExit(f"ERROR: missing Contents/MacOS/BaldurVideoService in {bundle}")
+
+    cdh = macho_cdhash(executable)
+    report_path = video_service_dir / "report.json"
+    if report_path.is_file():
+        rep = json.loads(report_path.read_text(encoding="utf-8"))
+        rep_cdhash = rep.get("cdhash")
+        if isinstance(rep_cdhash, str) and rep_cdhash and cdh.hex() != rep_cdhash:
+            raise SystemExit(
+                f"ERROR: CDHash mismatch for BaldurVideoService: computed {cdh.hex()} != report {rep_cdhash}"
+            )
+
+    prefix = VIDEO_SERVICE_BUNDLE_REL + "/"
+    entries = [e for e in parse_ngpuadd2(gpuaddon_path) if not e[0].startswith(prefix)]
+
+    added = 0
+    for path in sorted(p for p in bundle.rglob("*") if p.is_file()):
+        rel = path.relative_to(bundle).as_posix()
+        dst_rel = prefix + rel
+        is_exec = path.parent.name == "MacOS" or path.suffix == ".dylib"
+        mode = 0o755 if is_exec else 0o644
+        raw_bytes = path.read_bytes()
+        entries.append((dst_rel, mode, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+        added += 1
+        if is_exec:
+            print(f"[*] Staging VideoService {dst_rel}: {len(raw_bytes)} B, cdhash={cdh.hex()}")
+        else:
+            print(f"[*] Staging VideoService {dst_rel}: {len(raw_bytes)} B")
+
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    merged_addon = work_dir / "kernel.macho.videoservice.gpuaddon"
+    merged_addon.write_bytes(merged)
+    print(
+        f"[*] Merged VideoService into NGPUADD2 OK: {merged_addon} "
+        f"({added} bundle files, {len(entries)} total entries, {len(merged)} B)"
+    )
+
+    existing = trustcache_existing_hashes(tc_path)
+    if cdh in existing:
+        print(f"[*] TrustCache already contains VideoService cdhash={cdh.hex()}; skipping duplicate module")
+        return merged_addon, tc_path
+
+    merged_tc = append_trustcache_module(tc_path, [cdh], work_dir, tag="videoservice")
+    return merged_addon, merged_tc
+
+
 def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
     sys.path.insert(0, str(ROOT / "tools"))
     from baldur_bootargs import check_bootargs, load_bootargs  # type: ignore
@@ -1595,6 +1680,8 @@ def main() -> None:
                     help="Directory containing TurnipMetal A840 TurnipMetal.bundle (+ bundle-receipt.json)")
     ap.add_argument("--video-fw", type=Path, default=None,
                     help="Optional device-signed vpu40_2v.mbn to inject into NGPUADD2 at firmware/video/vpu40_2v.mbn")
+    ap.add_argument("--video-service-dir", type=Path, default=None,
+                    help="Directory containing signed Library/Video/Plug-Ins/BaldurVideoService.bundle (+ report.json)")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--ensure-adt-appleid", action="store_true",
@@ -1698,6 +1785,13 @@ def main() -> None:
         gpuaddon_in = inject_video_firmware(
             gpuaddon_in,
             args.video_fw.resolve(),
+            work_dir,
+        )
+    if args.video_service_dir is not None:
+        gpuaddon_in, trustcache_in = inject_video_service(
+            gpuaddon_in,
+            trustcache_in,
+            args.video_service_dir.resolve(),
             work_dir,
         )
 

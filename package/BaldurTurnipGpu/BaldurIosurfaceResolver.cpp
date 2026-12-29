@@ -106,8 +106,21 @@ enum : unsigned {
     SymCacheSetCurrent,
     SymCacheProcessorDataUpdated,
     SymEventSignalCompleted,
+    SymCoreCount,
+    SymGetPixelFormat = SymCoreCount,
+    SymGetPlaneCount,
+    SymGetPlaneWidth,
+    SymGetPlaneHeight,
+    SymGetPlaneOffset,
+    SymGetPlaneBytesPerRow,
+    SymGetCompressionTypeOfPlane,
+    SymDeviceLockSurface,
+    SymDeviceUnlockSurface,
     SymCount
 };
+
+static_assert(SymCoreCount == 10u);
+static_assert(SymCount == 19u);
 
 constexpr const char *kSymbolNames[SymCount] = {
     "IOSurfaceRoot::lookupSurface",
@@ -120,6 +133,15 @@ constexpr const char *kSymbolNames[SymCount] = {
     "IOSurfaceDeviceCache::setCurrent",
     "IOSurfaceDeviceCache::processorDataUpdated",
     "IOSurfaceSharedEvent::signalCompleted",
+    "IOSurface::getPixelFormat",
+    "IOSurface::getPlaneCount",
+    "IOSurface::getPlaneWidth",
+    "IOSurface::getPlaneHeight",
+    "IOSurface::getPlaneOffset",
+    "IOSurface::getPlaneBytesPerRow",
+    "IOSurface::getCompressionTypeOfPlane",
+    "IOSurface::deviceLockSurface",
+    "IOSurface::deviceUnlockSurface",
 };
 
 constexpr uintptr_t kMetaFixtures26C5035r[4] = {
@@ -145,6 +167,15 @@ constexpr uintptr_t kSymbolFixtures26C5035r[SymCount] = {
     0xfffffff00aeee298ull,
     0xfffffff00aeee2ccull,
     0xfffffff00aed67c8ull,
+    0xfffffff00aee2744ull,
+    0xfffffff00aee27b0ull,
+    0xfffffff00aee2a74ull,
+    0xfffffff00aee2b40ull,
+    0xfffffff00aee28dcull,
+    0xfffffff00aee2da4ull,
+    0xfffffff00aee991cull,
+    0xfffffff00aee5b9cull,
+    0xfffffff00aee5bfcull,
 };
 
 bool isCanonicalKernelVa(uintptr_t addr)
@@ -432,19 +463,19 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
         __atomic_store_n(&gState, 0u, __ATOMIC_RELEASE);
         return nullptr;
     }
-    bool ok = (rstat == ResolveOk);
-    if (ok) {
-        for (unsigned k = 0; k < SymCount; ++k) {
+    bool coreOk = (rstat == ResolveOk);
+    if (coreOk) {
+        for (unsigned k = 0; k < SymCoreCount; ++k) {
             if (!textEntryLooksLive(addrs[k], textStart, textSize)) {
-                printf("BALDUR TurnipGpu: IOSurface symbol %s failed __TEXT_EXEC/bti c validation\n",
+                printf("BALDUR TurnipGpu: IOSurface core symbol %s failed __TEXT_EXEC/bti c validation\n",
                        kSymbolNames[k]);
-                ok = false;
+                coreOk = false;
                 break;
             }
         }
     }
-    if (!ok) {
-        printf("BALDUR TurnipGpu: permanently failed to validate com.apple.iokit.IOSurface KPIs\n");
+    if (!coreOk) {
+        printf("BALDUR TurnipGpu: permanently failed to validate core com.apple.iokit.IOSurface KPIs\n");
         __atomic_store_n(&gState, 3u, __ATOMIC_RELEASE);
         return nullptr;
     }
@@ -460,15 +491,52 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
     gApi.cacheProcessorDataUpdated = signKernelFn<decltype(gApi.cacheProcessorDataUpdated)>(addrs[SymCacheProcessorDataUpdated]);
     gApi.eventSignalCompleted = signKernelFn<decltype(gApi.eventSignalCompleted)>(addrs[SymEventSignalCompleted]);
 
+    bool videoOk = true;
+    for (unsigned k = SymCoreCount; k < SymCount; ++k) {
+        if (!textEntryLooksLive(addrs[k], textStart, textSize)) {
+            printf("BALDUR TurnipGpu: IOSurface video symbol %s failed __TEXT_EXEC/bti c validation (core unaffected)\n",
+                   kSymbolNames[k]);
+            videoOk = false;
+            break;
+        }
+    }
+    if (videoOk) {
+        gApi.getPixelFormat = signKernelFn<decltype(gApi.getPixelFormat)>(addrs[SymGetPixelFormat]);
+        gApi.getPlaneCount = signKernelFn<decltype(gApi.getPlaneCount)>(addrs[SymGetPlaneCount]);
+        gApi.getPlaneWidth = signKernelFn<decltype(gApi.getPlaneWidth)>(addrs[SymGetPlaneWidth]);
+        gApi.getPlaneHeight = signKernelFn<decltype(gApi.getPlaneHeight)>(addrs[SymGetPlaneHeight]);
+        gApi.getPlaneOffset = signKernelFn<decltype(gApi.getPlaneOffset)>(addrs[SymGetPlaneOffset]);
+        gApi.getPlaneBytesPerRow = signKernelFn<decltype(gApi.getPlaneBytesPerRow)>(addrs[SymGetPlaneBytesPerRow]);
+        gApi.getCompressionTypeOfPlane = signKernelFn<decltype(gApi.getCompressionTypeOfPlane)>(addrs[SymGetCompressionTypeOfPlane]);
+        gApi.deviceLockSurface = signKernelFn<decltype(gApi.deviceLockSurface)>(addrs[SymDeviceLockSurface]);
+        gApi.deviceUnlockSurface = signKernelFn<decltype(gApi.deviceUnlockSurface)>(addrs[SymDeviceUnlockSurface]);
+        gApi.videoReady = true;
+    } else {
+        gApi.getPixelFormat = nullptr;
+        gApi.getPlaneCount = nullptr;
+        gApi.getPlaneWidth = nullptr;
+        gApi.getPlaneHeight = nullptr;
+        gApi.getPlaneOffset = nullptr;
+        gApi.getPlaneBytesPerRow = nullptr;
+        gApi.getCompressionTypeOfPlane = nullptr;
+        gApi.deviceLockSurface = nullptr;
+        gApi.deviceUnlockSurface = nullptr;
+        gApi.videoReady = false;
+    }
+
     if (debugLogsEnabled()) {
-        printf("BALDUR TurnipGpu: resolved %u com.apple.iokit.IOSurface KPIs via verified-meta-kc "
-               "(lookup=%#llx cache=%#llx)\n",
+        printf("BALDUR TurnipGpu: resolved %u/%u com.apple.iokit.IOSurface KPIs via verified-meta-kc "
+               "(videoReady=%u lookup=%#llx cache=%#llx)\n",
+               videoOk ? unsigned(SymCount) : unsigned(SymCoreCount),
                unsigned(SymCount),
+               unsigned(videoOk),
                static_cast<unsigned long long>(addrs[SymLookupSurface]),
                static_cast<unsigned long long>(addrs[SymDeviceCacheForAccelerator]));
     } else {
-        printf("BALDUR TurnipGpu: resolved %u com.apple.iokit.IOSurface KPIs via verified-meta-kc\n",
-               unsigned(SymCount));
+        printf("BALDUR TurnipGpu: resolved %u/%u com.apple.iokit.IOSurface KPIs via verified-meta-kc (videoReady=%u)\n",
+               videoOk ? unsigned(SymCount) : unsigned(SymCoreCount),
+               unsigned(SymCount),
+               unsigned(videoOk));
     }
     __atomic_store_n(&gState, 2u, __ATOMIC_RELEASE);
     return &gApi;

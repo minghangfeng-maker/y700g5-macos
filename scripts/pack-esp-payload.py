@@ -339,6 +339,10 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
             gpuaddon_in = m3.inject_video_firmware(
                 gpuaddon_in, args.video_fw.resolve(), work_dir
             )
+        if args.video_service_dir is not None:
+            gpuaddon_in, trustcache_in = m3.inject_video_service(
+                gpuaddon_in, trustcache_in, args.video_service_dir.resolve(), work_dir
+            )
 
         turnipmetal_verification: dict | None = None
         if args.turnipmetal_dir is not None or m3.ngpuadd2_has_turnipmetal(gpuaddon_in):
@@ -560,6 +564,7 @@ def run_self_test() -> None:
             nativemetal_dir=None,
             turnipmetal_dir=None,
             video_fw=None,
+            video_service_dir=None,
             ensure_adt_bluetooth=True,
             ensure_adt_appleid=True,
             ensure_adt_16gb=True,
@@ -597,6 +602,7 @@ def main() -> None:
     ap.add_argument("--nativemetal-dir", type=Path, default=None)
     ap.add_argument("--turnipmetal-dir", type=Path, default=None)
     ap.add_argument("--video-fw", type=Path, default=None)
+    ap.add_argument("--video-service-dir", type=Path, default=None)
     ap.add_argument("--ensure-adt-bluetooth", action="store_true")
     ap.add_argument("--ensure-adt-appleid", action="store_true")
     ap.add_argument("--ensure-adt-16gb", action=argparse.BooleanOptionalAction, default=True)

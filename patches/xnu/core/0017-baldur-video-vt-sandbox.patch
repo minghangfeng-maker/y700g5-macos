@@ -1,0 +1,278 @@
+Subject: [PATCH] baldur: permit VideoToolbox paravirtualization user client and /Library/Video/Plug-Ins sandbox access
+
+1. In iokit/Kernel/IOUserClient.cpp, add a dedicated native_video_vt_open_grant()
+   helper checked ONLY at the open checks inside is_io_service_open_extended()
+   so VTDecoderXPCService and VideoToolbox clients can open
+   AppleVideoToolboxParavirtualizationDriver while /defaults/vmm-present remains
+   0, without modifying native_sandbox_grant() (preserving
+   is_io_registry_entry_set_properties() denial and IOUC filter checks).
+   Per-caller IOSurface isolation is still strictly enforced by
+   IOSurfaceRoot::lookupSurface(id, task) inside the user client.
+2. In bsd/kern/kern_exec.c:
+   - Update native_gpu_addon_parents() so paths under /Library/ start the parent
+     mkdir scan at sizeof("/Library/") - 1 (index 9) and /Applications/ at
+     sizeof("/Applications/") - 1 (index 14), ensuring /Library/Video and
+     /Library/Video/Plug-Ins are always created without ENOENT (keeping
+     native_gpu_addon_failed == 0 so TurnipMetal stage 5 is never blocked).
+   - In native_gpu_addon_install() / native_gpu_bundle_protect(), protect addon
+     files staged under Library/Video/Plug-Ins/ with com.apple.rootless and
+     SF_RESTRICTED, matching GPUBundles/.
+3. In native_macos_gpu_bundle_path_allowed() and
+   native_macos_gpu_bundle_vnode_allowed() (security/mac_vfs.c), permit
+   read-only VFS open/access/readdir and non-shared-writable mmap
+   (file-read* / file-map-executable) on root-owned SF_RESTRICTED files under
+   /Library/Video/Plug-Ins/ while keeping AMFI and all other MAC policies
+   fully enforced.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5696b97..e051791 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8667,8 +8667,17 @@ static int
+ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
+ {
+ 	char parent[192];
+-	strlcpy(parent, path, sizeof(parent));
+-	for (size_t i = sizeof("/private/var/ngpu") - 1; parent[i]; ++i) {
++	size_t len = strlcpy(parent, path, sizeof(parent));
++	if (len >= sizeof(parent)) {
++		len = sizeof(parent) - 1;
++	}
++	size_t start = sizeof("/private/var/ngpu") - 1;
++	if (!strncmp(parent, "/Library/", sizeof("/Library/") - 1)) {
++		start = sizeof("/Library/") - 1;
++	} else if (!strncmp(parent, "/Applications/", sizeof("/Applications/") - 1)) {
++		start = sizeof("/Applications/") - 1;
++	}
++	for (size_t i = start; i < len; ++i) {
+ 		if (parent[i] != '/') {
+ 			continue;
+ 		}
+@@ -8761,11 +8770,16 @@ native_gpu_bundle_protect_one(const char *path)
+ static int
+ native_gpu_bundle_protect(const char *path)
+ {
+-	static const char root[] = "/Library/GPUBundles/";
++	static const char gpu_root[] = "/Library/GPUBundles/";
++	static const char video_root[] = "/Library/Video/Plug-Ins/";
++	size_t start = sizeof(gpu_root) - 1;
++	if (!strncmp(path, video_root, sizeof(video_root) - 1)) {
++		start = sizeof(video_root) - 1;
++	}
+ 	char part[192];
+ 	strlcpy(part, path, sizeof(part));
+ 	int first = 0;
+-	for (size_t i = sizeof(root) - 1; part[i]; ++i) {
++	for (size_t i = start; part[i]; ++i) {
+ 		if (part[i] != '/') {
+ 			continue;
+ 		}
+@@ -8897,6 +8911,7 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 		 * server's driver directory Audio/Plug-Ins/HAL). Both are written with the kernel's context, so a protected file can be
+ 		 * replaced on a later boot. */
+ 		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
++		const bool video_plugin_file = !strncmp(name, "Library/Video/Plug-Ins/", sizeof("Library/Video/Plug-Ins/") - 1);
+ 		const bool library_file = bundle_file || !strncmp(name, "Library/", sizeof("Library/") - 1) ||
+ 		    !strncmp(name, "Applications/", sizeof("Applications/") - 1);
+ 		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : library_file ? "/%s" : "/private/var/ngpu/%s", name);
+@@ -8925,6 +8940,12 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 				saw_vulkan_dylib = true;
+ 			}
+ 		}
++		if (video_plugin_file && error <= 0) {
++			int protect_error = native_gpu_bundle_protect(path);
++			if (protect_error) {
++				printf("owner Data: video plugin protect %s failed (%d)\n", path, protect_error);
++			}
++		}
+ #endif
+ 		if (data) {
+ 			kfree_data(data, size ? size : 1);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 70cbf56..0ce3ab2 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4407,6 +4407,21 @@ native_sandbox_grant(IOService * service)
+ 	return false;
+ }
+ 
++/*
++ * VideoToolbox paravirtualization open grant: allows VTDecoderXPCService and
++ * VideoToolbox clients to open AppleVideoToolboxParavirtualizationDriver while
++ * /defaults/vmm-present remains 0. Checked ONLY at the open path in
++ * is_io_service_open_extended() so is_io_registry_entry_set_properties() denial
++ * and IOUC filter checks stay strictly enforced.
++ */
++static bool
++native_video_vt_open_grant(IOService * service)
++{
++	const OSMetaClass * meta = service ? service->getMetaClass() : NULL;
++	return meta && meta->getClassName() &&
++	       0 == strcmp(meta->getClassName(), "AppleVideoToolboxParavirtualizationDriver");
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+@@ -4435,7 +4450,8 @@ is_io_service_open_extended(
+ 	}
+ 
+ #if CONFIG_MACF
+-	if (!native_sandbox_grant(service) && mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++	if (!native_sandbox_grant(service) && !native_video_vt_open_grant(service) &&
++	    mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -4595,7 +4611,7 @@ is_io_service_open_extended(
+ 			}
+ #if CONFIG_MACF
+ 			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
+-			else if (!native_sandbox_grant(service)
++			else if (!native_sandbox_grant(service) && !native_video_vt_open_grant(service)
+ 			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index da49a5a..2888005 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -114,6 +114,8 @@ native_macos_gpu_bundle_path_allowed(const char *path, bool allow_root_dir,
+ {
+ 	static const char firmlink_dir[] = "/Library/GPUBundles";
+ 	static const char data_dir[] = "/System/Volumes/Data/Library/GPUBundles";
++	static const char video_firmlink_dir[] = "/Library/Video/Plug-Ins";
++	static const char video_data_dir[] = "/System/Volumes/Data/Library/Video/Plug-Ins";
+ 	const char *rest = NULL;
+ 
+ 	if (out_is_root_dir != NULL) {
+@@ -126,6 +128,10 @@ native_macos_gpu_bundle_path_allowed(const char *path, bool allow_root_dir,
+ 		rest = path + sizeof(firmlink_dir) - 1;
+ 	} else if (strncmp(path, data_dir, sizeof(data_dir) - 1) == 0) {
+ 		rest = path + sizeof(data_dir) - 1;
++	} else if (strncmp(path, video_firmlink_dir, sizeof(video_firmlink_dir) - 1) == 0) {
++		rest = path + sizeof(video_firmlink_dir) - 1;
++	} else if (strncmp(path, video_data_dir, sizeof(video_data_dir) - 1) == 0) {
++		rest = path + sizeof(video_data_dir) - 1;
+ 	} else {
+ 		return false;
+ 	}
+@@ -190,10 +196,10 @@ native_macos_gpu_bundle_vnode_verify_slow(struct vnode *vp, bool allow_dir)
+ }
+ 
+ __attribute__((noinline)) static int
+-native_macos_gpu_bundle_cache_dir(vnode_t *out_data_vp, vnode_t *out_fmlink_vp)
++native_macos_gpu_bundle_cache_dir(const char *dir_path, vnode_t *out_data_vp, vnode_t *out_fmlink_vp)
+ {
+ 	vnode_t dir_vp = NULLVP;
+-	int err = vnode_lookup("/Library/GPUBundles", VNODE_LOOKUP_NOFOLLOW,
++	int err = vnode_lookup(dir_path, VNODE_LOOKUP_NOFOLLOW,
+ 	    &dir_vp, vfs_context_kernel());
+ 	if (err != 0) {
+ 		return (err == ENOENT) ? -1 : 0;
+@@ -223,8 +229,11 @@ native_macos_gpu_bundle_vnode_allowed(struct vnode *vp, bool allow_dir)
+ 	static int boot_state = 0;
+ 	static vnode_t gpubundles_data_vp = NULLVP;
+ 	static vnode_t gpubundles_fmlink_vp = NULLVP;
++	static vnode_t video_plugins_data_vp = NULLVP;
++	static vnode_t video_plugins_fmlink_vp = NULLVP;
+ 	/* 0 unresolved, 1 resolving, 2 cached, -1 absent */
+ 	static int dir_state = 0;
++	static int video_dir_state = 0;
+ 
+ 	int bstate = __atomic_load_n(&boot_state, __ATOMIC_ACQUIRE);
+ 	if (bstate == 0) {
+@@ -253,38 +262,61 @@ native_macos_gpu_bundle_vnode_allowed(struct vnode *vp, bool allow_dir)
+ 	}
+ 
+ 	int dstate = __atomic_load_n(&dir_state, __ATOMIC_ACQUIRE);
+-	if (dstate == 0) {
+-		if (bstate == 3 &&
+-		    ((vp->v_mount->mnt_flag & MNT_ROOTFS) != 0 ||
+-		    strcmp(vp->v_mount->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") != 0)) {
++	int vstate = __atomic_load_n(&video_dir_state, __ATOMIC_ACQUIRE);
++	if (dstate == 0 || vstate == 0) {
++		const bool on_data_mount = (bstate != 3) ||
++		    ((vp->v_mount->mnt_flag & MNT_ROOTFS) == 0 &&
++		    strcmp(vp->v_mount->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") == 0);
++		if (dstate == 0 && vstate == 0 && !on_data_mount) {
+ 			return false;
+ 		}
+-		int expected = 0;
+-		if (__atomic_compare_exchange_n(&dir_state, &expected, 1, false,
+-		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+-			vnode_t data_vp = NULLVP;
+-			vnode_t fmlink_vp = NULLVP;
+-			int next_state = native_macos_gpu_bundle_cache_dir(&data_vp, &fmlink_vp);
+-			if (next_state == 2) {
+-				gpubundles_fmlink_vp = fmlink_vp;
+-				gpubundles_data_vp = data_vp;
++		if (dstate == 0 && on_data_mount) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&dir_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				vnode_t data_vp = NULLVP;
++				vnode_t fmlink_vp = NULLVP;
++				int next_state = native_macos_gpu_bundle_cache_dir(
++				    "/Library/GPUBundles", &data_vp, &fmlink_vp);
++				if (next_state == 2) {
++					gpubundles_fmlink_vp = fmlink_vp;
++					gpubundles_data_vp = data_vp;
++				}
++				__atomic_store_n(&dir_state, next_state, __ATOMIC_RELEASE);
++				dstate = next_state;
++			}
++		}
++		if (vstate == 0 && on_data_mount) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&video_dir_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				vnode_t data_vp = NULLVP;
++				vnode_t fmlink_vp = NULLVP;
++				int next_state = native_macos_gpu_bundle_cache_dir(
++				    "/Library/Video/Plug-Ins", &data_vp, &fmlink_vp);
++				if (next_state == 2) {
++					video_plugins_fmlink_vp = fmlink_vp;
++					video_plugins_data_vp = data_vp;
++				}
++				__atomic_store_n(&video_dir_state, next_state, __ATOMIC_RELEASE);
++				vstate = next_state;
+ 			}
+-			__atomic_store_n(&dir_state, next_state, __ATOMIC_RELEASE);
+-			dstate = next_state;
+-		} else {
+-			return false;
+ 		}
+ 	}
+-	if (dstate != 2) {
++	if (dstate != 2 && vstate != 2) {
+ 		return false;
+ 	}
+ 
+-	vnode_t root_dir = gpubundles_data_vp;
+-	vnode_t fmlink_dir = gpubundles_fmlink_vp;
+-	if (vp == root_dir || (fmlink_dir != NULLVP && vp == fmlink_dir)) {
++	vnode_t root_dir = (dstate == 2) ? gpubundles_data_vp : NULLVP;
++	vnode_t fmlink_dir = (dstate == 2) ? gpubundles_fmlink_vp : NULLVP;
++	vnode_t vroot_dir = (vstate == 2) ? video_plugins_data_vp : NULLVP;
++	vnode_t vfmlink_dir = (vstate == 2) ? video_plugins_fmlink_vp : NULLVP;
++	if ((root_dir != NULLVP && (vp == root_dir || (fmlink_dir != NULLVP && vp == fmlink_dir))) ||
++	    (vroot_dir != NULLVP && (vp == vroot_dir || (vfmlink_dir != NULLVP && vp == vfmlink_dir)))) {
+ 		return allow_dir && native_macos_gpu_bundle_vnode_verify_slow(vp, true);
+ 	}
+-	if (vp->v_mount != root_dir->v_mount || (vp->v_mount->mnt_flag & MNT_ROOTFS) != 0) {
++	mount_t data_mp = (root_dir != NULLVP) ? root_dir->v_mount : vroot_dir->v_mount;
++	if (vp->v_mount != data_mp || (vp->v_mount->mnt_flag & MNT_ROOTFS) != 0) {
+ 		return false;
+ 	}
+ 
+@@ -292,7 +324,8 @@ native_macos_gpu_bundle_vnode_allowed(struct vnode *vp, bool allow_dir)
+ 	name_cache_lock_shared();
+ 	vnode_t cur = vp;
+ 	for (int depth = 0; depth <= 10 && cur != NULLVP; depth++) {
+-		if (cur == root_dir) {
++		if ((root_dir != NULLVP && cur == root_dir) ||
++		    (vroot_dir != NULLVP && cur == vroot_dir)) {
+ 			match_or_uncertain = true;
+ 			break;
+ 		}

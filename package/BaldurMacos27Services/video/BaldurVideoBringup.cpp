@@ -1,30 +1,50 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * BALDUR (TB323FU / SM8850P / Kaanapali) Iris VPU 4.0 Stage-1 Hardware Bring-up.
+ * BALDUR (TB323FU / SM8850P / Kaanapali) Iris VPU 4.0 Hardware Bring-up &
+ * Native HFI Gen2 VideoToolbox Decode Engine.
  *
- * Boot-arg `baldur-video=<level>` (default 0 = completely inert):
- *   0: disabled (zero threads, zero sysctl, zero MMIO / RPMh / SCM / SMMU activity)
- *   1: read-only survey of GCC video CBCRs and APPS SMMU video SIDs (0x1940/1943/1944/1a20)
- *   2: RPMh (mxc.lvl/mmcx.lvl/MM1) + VIDEO_CC 4-PLL/5-GDSC power-on/efuse/power-off cycle
- *   3: + wait for Data volume, load vpu40_2v.mbn via PAS 9 + 2-region MP_VIDEO_VAR + clean teardown
- *   4: + Gunyah-safe 4-SID APPS SMMU Stage-1 domain (NEVER writes SCR0) + SPI 174 (INTID 206) +
- *        HFI Gen2 UC region + VPU boot + HFI_CMD_INIT (UBWC 6.0 HBB=16) + HFI_PROP_IMAGE_VERSION +
- *        power-collapse cycle + telemetry via `sysctl kern.baldur_vpu`.
+ * Boot-args (default 0 = completely inert):
+ *   baldur-video=1: read-only survey of GCC video CBCRs and APPS SMMU video SIDs (0x1940/1943/1944/1a20)
+ *   baldur-video=2: RPMh (mxc.lvl/mmcx.lvl/MM1) + VIDEO_CC 4-PLL/5-GDSC power-on/efuse/power-off cycle
+ *   baldur-video=3: + wait for Data volume, load vpu40_2v.mbn via PAS 9 + 2-region MP_VIDEO_VAR + teardown
+ *   baldur-video=4: + Gunyah-safe 4-SID APPS SMMU Stage-1 domain (NEVER writes SCR0) + SPI 174 (INTID 206) +
+ *                     HFI Gen2 UC region + VPU boot + HFI_CMD_INIT (UBWC 6.0 HBB=16) + HFI_PROP_IMAGE_VERSION +
+ *                     power-collapse cycle + telemetry via `sysctl kern.baldur_vpu`
+ *   baldur-video=5 or baldur-video-vt=1:
+ *                     persistent on-demand VideoToolbox native decode engine (`baldur_video_native_*` C ABI),
+ *                     dynamic 4-SID SMMU pool covering [0x40000000, 0xe0000000), zero-copy IOSurface L1[1]
+ *                     IOVA cache with per-bank TLBIASID+TLBSYNC, and event-driven SPI 174 wakeup via
+ *                     IOLockSleepDeadline / IOLockWakeup.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <stdarg.h>
 #include <string.h>
 
 #include "BaldurVideoHw.h"
 #include "BaldurVideoCc.h"
 #include "BaldurIrisVpu.h"
+#include "BaldurVideoCaps.h"
+#include "BaldurVideoNative.h"
+#include "BaldurVideoOps.h"
+#include "BaldurVideoHfi.h"
+#include "BaldurVideoGeometry.h"
+#include "BaldurVideoBuffers.h"
+#include "BaldurVideoSmmuPool.h"
+#include "BaldurVideoZeroCopy.h"
+#include "BaldurVideoStreamState.h"
+#include "BaldurVideoLoad.h"
+#include "BaldurVideoDiagnostics.h"
+#include "BaldurVideoSession.h"
+#include "vt/BaldurVideoCodec.h"
 #include "AppsSmmuLock.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "WujiAudio.h"
@@ -32,24 +52,27 @@
 
 SYSCTL_DECL(_kern);
 
-/* Strong definitions in BaldurArmCpu/ArmCpu.cpp (matching AppsSmmuLock strong-decl policy). */
+/* Strong definitions in BaldurArmCpu/ArmCpu.cpp and XNU pmap. */
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+extern "C" boolean_t pmap_valid_address(uint64_t physical);
+
+using namespace baldurvideo;
 
 namespace {
 
 #define BV_STR(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
 BV_STR(kBootArg, "baldur-video");
+BV_STR(kVtBootArg, "baldur-video-vt");
 BV_STR(kArcMxc, "mxc.lvl");
 BV_STR(kArcMmcx, "mmcx.lvl");
 BV_STR(kBcmMm1, "MM1");
 BV_STR(kFwDir, "video");
 BV_STR(kFwBase, "vpu40_2v");
 BV_STR(kFwName, "vpu40_2v.mbn");
-BV_STR(kQueueName, "iris-hfi-queues");
 BV_STR(kSysctlName, "baldur_vpu");
-BV_STR(kSysctlFmt, "level=%u stage=%d err=%d efuse=%#x ctrl=%#x init=%u ver=%u pc=%u irq=%u wd=%u bank=%u cc_fail=%u:%#x fw=%s\n");
+BV_STR(kSysctlFmt, "level=%u stage=%d err=%d efuse=%#x ctrl=%#x init=%u ver=%u pc=%u irq=%llu wd=%u bank=%u cc_fail=%u:%#x native=%u sessions=%u q=%d fw=%s\n");
 BV_STR(kNone, "none");
 
 constexpr uint16_t kVideoSids[BALDUR_VIDEO_SID_COUNT] = {
@@ -63,10 +86,10 @@ constexpr uint16_t kVideoSids[BALDUR_VIDEO_SID_COUNT] = {
 constexpr uint32_t kSmmuCbarS1      = 0x1f300u;
 constexpr uint32_t kSmmuTcrS1       = 0x803520u; /* T0SZ=32, IRGN0=1, ORGN0=1, SH0=3, TG0=4K, EPD1=1 */
 constexpr uint32_t kSmmuTcr2Crit    = 0x38017u;
-constexpr uint32_t kSmmuSctlrS1     = 0x27u;     /* M=1, AFE=1, CFRE=1 */
+constexpr uint32_t kSmmuSctlrS1     = 0x27u;     /* M=1, TRE=1, AFE=1, CFRE=1 */
 constexpr uint32_t kSmmuFsrFault    = 0xc00001feu;
-constexpr uint64_t kSmmuLeafFlags   = 0x0060000000000f43ULL; /* UXN|PXN|nG|AF|SH=IS|AP=RW|Idx0(WB-RWA)|Page */
 constexpr uint32_t kIrqGateClosing  = 1u << 31;
+constexpr uint32_t kWrapperIntrStat = 0xb000cu;
 
 static_assert(BALDUR_VIDEO_IOVA_BASE >= 0x25800000u &&
               BALDUR_VIDEO_IOVA_BASE + BALDUR_HFI_UC_DECLARED_BYTES <= BALDUR_VIDEO_IOVA_LIMIT,
@@ -99,7 +122,14 @@ inline void wr64(const MmioWin &w, uint32_t off, uint64_t val) {
 	dsbSy();
 }
 
+uint64_t nowUs() {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000ull;
+}
+
 bool mapWin(MmioWin &w, uint64_t base, uint64_t size) {
+	if (w.va) return true;
 	IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
 	w.map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
 	if (mem) {
@@ -120,6 +150,7 @@ void unmapWin(MmioWin &w) {
 }
 
 void cleanToPoc(const volatile void *start, size_t len) {
+	if (!start || !len) return;
 	uint64_t ctr = 0;
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
@@ -135,227 +166,23 @@ uint32_t smmuOasBits(uint32_t code) {
 	return code < 6u ? kBits[code] : 0u;
 }
 
-/* ---- HFI Gen2 queue table & minimal SYS_INIT/VERSION packet helpers ---- */
-constexpr uint32_t kTblSize       = 4u;
-constexpr uint32_t kTblQhdr0      = 8u;
-constexpr uint32_t kTblQhdrSz     = 12u;
-constexpr uint32_t kTblNumQ       = 16u;
-constexpr uint32_t kTblNumActQ    = 20u;
-constexpr uint32_t kTblName       = 32u;
-constexpr uint32_t kTblQhdrBase   = 288u;
-constexpr uint32_t kQhdrBytes     = 56u;
-constexpr uint32_t kQStatus       = 0u;
-constexpr uint32_t kQStart        = 4u;
-constexpr uint32_t kQType         = 8u;
-constexpr uint32_t kQSize         = 12u;
-constexpr uint32_t kQRxWm         = 24u;
-constexpr uint32_t kQTxWm         = 28u;
-constexpr uint32_t kQRxReq        = 32u;
-constexpr uint32_t kQTxReq        = 36u;
-constexpr uint32_t kQRead         = 48u;
-constexpr uint32_t kQWrite        = 52u;
-constexpr uint32_t kQueueWords    = BALDUR_HFI_QUEUE_BYTES / 4u;
-
-inline uint32_t qhdrOff(unsigned q) { return kTblQhdrBase + kQhdrBytes * q; }
-inline uint32_t qbaseOff(unsigned q) { return BALDUR_HFI_QTBL_BYTES + q * BALDUR_HFI_QUEUE_BYTES; }
-
-struct HfiMem {
-	volatile uint32_t *uc;
-	uint32_t iova;
-	uint32_t ld(uint32_t off) const { return uc[off / 4u]; }
-	void st(uint32_t off, uint32_t val) { uc[off / 4u] = val; }
+/* Stuck-line IRQ storm detector (mirrors Linux kernel/irq/spurious.c). */
+struct IrqStorm {
+	uint32_t count;
+	uint32_t unhandled;
+	uint64_t lastUnhandled;
+	bool note(bool handled, uint64_t now, uint64_t ticks100ms) {
+		if (!handled) {
+			unhandled = (lastUnhandled && now - lastUnhandled > ticks100ms) ? 1u : (unhandled + 1u);
+			lastUnhandled = now;
+		}
+		if (++count < 100000u) return false;
+		const bool stuck = unhandled > 99900u;
+		count = 0u;
+		unhandled = 0u;
+		return stuck;
+	}
 };
-
-void hfiInitQueues(HfiMem &m) {
-	m.st(0u, 0u);
-	m.st(kTblSize, BALDUR_HFI_QTBL_BYTES);
-	m.st(kTblQhdr0, kTblQhdrBase);
-	m.st(kTblQhdrSz, kQhdrBytes);
-	m.st(kTblNumQ, BALDUR_HFI_QUEUE_COUNT);
-	m.st(kTblNumActQ, BALDUR_HFI_QUEUE_COUNT);
-	m.st(24u, 0u);
-	m.st(28u, 0u);
-	for (uint32_t i = 0u; i < 256u; i += 4u) {
-		uint32_t w = 0u;
-		for (uint32_t b = 0u; b < 4u; ++b) {
-			const uint32_t idx = i + b;
-			const uint8_t ch = idx < sizeof(kQueueName) ? static_cast<uint8_t>(kQueueName[idx]) : 0u;
-			w |= static_cast<uint32_t>(ch) << (8u * b);
-		}
-		m.st(kTblName + i, w);
-	}
-	for (unsigned q = 0u; q < BALDUR_HFI_QUEUE_COUNT; ++q) {
-		const uint32_t h = qhdrOff(q);
-		m.st(h + kQStatus, 1u);
-		m.st(h + kQStart, m.iova + qbaseOff(q));
-		m.st(h + kQType, q | (BALDUR_HFI_DFLT_QHDR << 16));
-		m.st(h + kQSize, kQueueWords);
-		m.st(h + 16u, 0u);
-		m.st(h + 20u, 0u);
-		m.st(h + kQRxWm, 1u);
-		m.st(h + kQTxWm, 1u);
-		m.st(h + kQRxReq, q == 2u ? 0u : 1u);
-		m.st(h + kQTxReq, 0u);
-		m.st(h + 40u, 0u);
-		m.st(h + 44u, 0u);
-		m.st(h + kQRead, 0u);
-		m.st(h + kQWrite, 0u);
-	}
-	m.st(BALDUR_HFI_SFR_OFFSET, BALDUR_HFI_SFR_BYTES);
-	dsbSy();
-}
-
-int hfiQueueWrite(HfiMem &m, unsigned q, const uint32_t *pkt, uint32_t bytes) {
-	const uint32_t h = qhdrOff(q);
-	const uint32_t ww = m.ld(h + kQWrite);
-	const uint32_t rw = m.ld(h + kQRead);
-	if ((bytes & 3u) || !bytes || bytes > BALDUR_HFI_CORE_PKT_BYTES ||
-	    ww >= kQueueWords || rw >= kQueueWords) {
-		return -2;
-	}
-	const uint32_t w = ww * 4u;
-	const uint32_t r = rw * 4u;
-	const uint32_t room = (w < r) ? (r - w) : (BALDUR_HFI_QUEUE_BYTES - (w - r));
-	if (room <= bytes) {
-		return -1;
-	}
-	m.st(h + kQTxReq, 0u);
-	uint32_t at = w;
-	for (uint32_t i = 0u; i < bytes / 4u; ++i) {
-		m.st(qbaseOff(q) + at, pkt[i]);
-		at = (at + 4u) % BALDUR_HFI_QUEUE_BYTES;
-	}
-	dsbSy();
-	m.st(h + kQWrite, at / 4u);
-	dsbSy();
-	return 0;
-}
-
-/* Returns: 0 = packet read, 1 = queue empty, <0 = protocol/index error. */
-int hfiQueueRead(HfiMem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *outBytes) {
-	const uint32_t h = qhdrOff(q);
-	const uint32_t rw = m.ld(h + kQRead);
-	uint32_t ww = m.ld(h + kQWrite);
-	const uint32_t rxReq = (q == 1u) ? 1u : 0u;
-	*outBytes = 0u;
-	if (ww >= kQueueWords || rw >= kQueueWords) {
-		return -3;
-	}
-	const uint32_t r = rw * 4u;
-	uint32_t w = ww * 4u;
-	if (r == w) {
-		m.st(h + kQRxReq, rxReq);
-		dsbSy();
-		if (!rxReq) {
-			return 1;
-		}
-		ww = m.ld(h + kQWrite);
-		if (ww >= kQueueWords) {
-			return -3;
-		}
-		w = ww * 4u;
-		if (r == w) {
-			return 1;
-		}
-	}
-	dsbSy();
-	const uint32_t size = m.ld(qbaseOff(q) + r);
-	if (!size) {
-		return -1;
-	}
-	const uint32_t avail = (w >= r) ? (w - r) : (BALDUR_HFI_QUEUE_BYTES - r + w);
-	int rc = 0;
-	uint32_t next = w;
-	if (size <= BALDUR_HFI_CORE_PKT_BYTES && size <= cap && size <= avail && !(size & 3u)) {
-		uint32_t at = r;
-		for (uint32_t i = 0u; i < size / 4u; ++i) {
-			out[i] = m.ld(qbaseOff(q) + at);
-			at = (at + 4u) % BALDUR_HFI_QUEUE_BYTES;
-		}
-		next = at;
-		*outBytes = size;
-	} else {
-		rc = -2;
-	}
-	m.st(h + kQRxReq, rxReq);
-	dsbSy();
-	m.st(h + kQRead, next / 4u);
-	dsbSy();
-	return rc;
-}
-
-struct HfiIds {
-	uint32_t hdr;
-	uint32_t pkt;
-};
-
-void hfiBegin(uint32_t *buf, uint32_t sid, HfiIds &ids) {
-	memset(buf, 0, BALDUR_HFI_HEADER_BYTES);
-	buf[0] = BALDUR_HFI_HEADER_BYTES;
-	buf[1] = sid;
-	buf[2] = ids.hdr++;
-}
-
-void hfiAdd(uint32_t *buf, uint32_t type, uint32_t flags, uint32_t pinfo,
-            const uint32_t *payload, uint32_t words, HfiIds &ids) {
-	uint32_t *p = buf + buf[0] / 4u;
-	const uint32_t size = BALDUR_HFI_PACKET_BYTES + 4u * words;
-	p[0] = size;
-	p[1] = type;
-	p[2] = flags;
-	p[3] = pinfo;
-	p[4] = BALDUR_HFI_PORT_NONE;
-	p[5] = ids.pkt++;
-	p[6] = 0u;
-	p[7] = 0u;
-	for (uint32_t i = 0u; i < words; ++i) {
-		p[8u + i] = payload[i];
-	}
-	buf[0] += size;
-	buf[7] += 1u;
-}
-
-uint32_t hfiBuildSysInit(uint32_t *buf, HfiIds &ids) {
-	hfiBegin(buf, 0u, ids);
-	const uint32_t arch = BALDUR_HFI_ARCH_LX;
-	hfiAdd(buf, BALDUR_HFI_CMD_INIT,
-	       BALDUR_HFI_HOST_RESPONSE | BALDUR_HFI_HOST_INTR | BALDUR_HFI_HOST_NON_DISCARD,
-	       BALDUR_HFI_PAYLOAD_U32, &arch, 1u, ids);
-	static const struct { uint32_t type, val; } kProps[7] = {
-		{ BALDUR_HFI_PROP_UBWC_MAX_CH,  BALDUR_UBWC_MAX_CHANNELS },
-		{ BALDUR_HFI_PROP_UBWC_MAL,     BALDUR_UBWC_MAL_LENGTH },
-		{ BALDUR_HFI_PROP_UBWC_HBB,     BALDUR_UBWC_HBB },
-		{ BALDUR_HFI_PROP_UBWC_SWZL1,   BALDUR_UBWC_SWZL1 },
-		{ BALDUR_HFI_PROP_UBWC_SWZL2,   BALDUR_UBWC_SWZL2 },
-		{ BALDUR_HFI_PROP_UBWC_SWZL3,   BALDUR_UBWC_SWZL3 },
-		{ BALDUR_HFI_PROP_UBWC_SPREAD,  BALDUR_UBWC_BANK_SPREAD },
-	};
-	for (unsigned i = 0u; i < 7u; ++i) {
-		hfiAdd(buf, kProps[i].type, 0u, BALDUR_HFI_PAYLOAD_U32, &kProps[i].val, 1u, ids);
-	}
-	return buf[0];
-}
-
-uint32_t hfiBuildImageVersion(uint32_t *buf, HfiIds &ids) {
-	hfiBegin(buf, 0u, ids);
-	hfiAdd(buf, BALDUR_HFI_PROP_IMAGE_VERSION,
-	       BALDUR_HFI_HOST_RESPONSE | BALDUR_HFI_HOST_INTR | BALDUR_HFI_HOST_GET_PROP,
-	       BALDUR_HFI_PAYLOAD_NONE, nullptr, 0u, ids);
-	return buf[0];
-}
-
-uint32_t hfiBuildIntraFramePc(uint32_t *buf, HfiIds &ids) {
-	hfiBegin(buf, 0u, ids);
-	const uint32_t on = 1u;
-	hfiAdd(buf, BALDUR_HFI_PROP_INTRA_FRAME_PC, 0u, BALDUR_HFI_PAYLOAD_U32, &on, 1u, ids);
-	return buf[0];
-}
-
-uint32_t hfiBuildPcPrep(uint32_t *buf, HfiIds &ids) {
-	hfiBegin(buf, 0u, ids);
-	hfiAdd(buf, BALDUR_HFI_CMD_POWER_COLLAPSE, 0u, BALDUR_HFI_PAYLOAD_NONE, nullptr, 0u, ids);
-	return buf[0];
-}
 
 /* Snapshot copied under diagLock for lock-safe sysctl and M45-DIAG reads. */
 struct VideoDiagSnap {
@@ -367,17 +194,103 @@ struct VideoDiagSnap {
 	uint32_t initOk;
 	uint32_t verOk;
 	uint32_t pcOk;
-	uint32_t irqCount;
+	uint64_t irqCount;
 	uint32_t wdFault;
 	uint32_t smmuBank;
 	uint32_t ccFailStep;
 	uint32_t ccFailVal;
+	uint32_t nativeReady;
+	uint32_t activeSessions;
+	int32_t quarantineReason;
 	char fwVersion[BALDUR_HFI_VERSION_CHARS];
+};
+
+struct VideoState;
+
+/* Lightweight Hw adapter for baldurvideo::session::Session<CoreBridge>. */
+struct BridgeHw {
+	uint64_t nowUs() const { return ::nowUs(); }
+	void sleepMs(uint32_t ms) const { IOSleep(ms); }
+	void barrier() const { dsbSy(); }
+	void stage(int, const char *) const {}
+	void note(const char *fmt, ...) const __attribute__((format(printf, 2, 3))) {
+		char line[256];
+		va_list ap;
+		va_start(ap, fmt);
+		vsnprintf(line, sizeof(line), fmt, ap);
+		va_end(ap);
+		WUJI_LOG("BALDUR VPU: %s\n", line);
+	}
+};
+
+struct BridgeReport {
+	uint32_t fsr;
+};
+
+struct ArenaBacking {
+	IOBufferMemoryDescriptor *mem;
+	uint64_t *pages;
+	uint64_t pagesBytes;
+	volatile uint8_t *cpu;
+	uint32_t bytes;
+	bool prepared;
+};
+
+struct ZeroCopyPin {
+	IOMemoryDescriptor *md;
+};
+
+struct SessionLease {
+	session::Layout layout;
+	ArenaBacking arena;
+	zerocopy::Slots extSlots;
+	vload::Demand demand;
+	bool admitted;
+};
+
+/* CoreBridge adapts VideoState to baldurvideo::session::Session<CoreBridge>. */
+struct CoreBridge {
+	VideoState *vs;
+	BridgeHw hw;
+	hfi::Mem mem;
+	hfi::Ids ids;
+	hfi::Router router;
+	BridgeReport rep;
+	uint32_t tx[hfi::kBufferWords];
+	uint32_t rx[hfi::kBufferWords];
+	unsigned rxEvents;
+	unsigned watchdogSamples;
+	uint32_t watchdogSeen;
+
+	int send(uint32_t bytes, const char *what);
+	void drainDebug();
+	void packetTrace(const char *, unsigned, const uint32_t *, uint32_t) {}
+	uint32_t readWrapperIntrStatus();
+	uint32_t checkSmmuFault();
+};
+
+/* Per-session native decode owner (heap-allocated via IOMallocZeroData + placement-new). */
+struct NativeOwner {
+	SessionLease lease;
+	session::Session<CoreBridge> tx;
+	IOMemoryDescriptor *loans[stream::Raws];
+	bool loanActive[stream::Raws];
+	codec::Config config;
+	diagnostic::History history;
+	int error;
+	bool prepared;
+	bool attempted;
+	bool cleanReject;
+
+	static void *operator new(size_t, void *p) noexcept { return p; }
+	static void operator delete(void *, void *) noexcept {}
 };
 
 /* Heap-allocated driver state (zero-initialized explicitly via IOMallocZeroData). */
 struct VideoState {
 	IOLock *diagLock;
+	IOLock *coreLock;
+	IOLock *eventLock;
 	MmioWin gcc, videocc, vpu, smmu;
 	struct baldur_video_cc_io ccIo;
 	struct baldur_video_cc_state cc;
@@ -385,9 +298,12 @@ struct VideoState {
 
 	IOBufferMemoryDescriptor *ptDesc;
 	IOBufferMemoryDescriptor *ucDesc;
-	uint64_t ptPa;
-	HfiMem hfi;
-	HfiIds ids;
+	uint64_t ptRootPa;
+	uint64_t smmuPaLimit;
+	vsmmu::Pool *smmuPool;
+	vsmmu::IovaSpace<BALDUR_VIDEO_ARENA_BASE, BALDUR_VIDEO_IOVA_LIMIT> *arenaIova;
+	vsmmu::IovaSpace<BALDUR_VIDEO_ZEROCOPY_BASE, BALDUR_VIDEO_ZEROCOPY_END> *zcIova;
+	CoreBridge *bridge;
 
 	uint32_t smmuBank;
 	uint32_t smmuAsid;
@@ -405,13 +321,27 @@ struct VideoState {
 	bool votedMm1;
 	bool pasLoaded;
 	bool irqAttached;
+	bool coreUp;
+	bool nativeMode;
+	uint32_t nativeReady;
+	int32_t quarantineReason;
 
 	/* Atomic IRQ gate: bit 31 = closing, bits 30:0 = in-flight ISR count. */
 	uint32_t irqGate;
-	uint32_t irqCount;
+	uint64_t irqCount;
 	uint32_t irqPending;
 	uint32_t wdFault;
 	uint32_t lastIntr;
+	uint32_t eventGen;
+	uint32_t irqStormed;
+	uint32_t irqStormLogged;
+	uint64_t ticks100ms;
+	IrqStorm storm;
+
+	/* Native multi-session state (serialized by coreLock). */
+	vload::Sessions sessions;
+	vload::Budget budget;
+	NativeOwner *decoders[vload::kMaxSessions];
 
 	uint32_t reqLevel;
 	int32_t stage;
@@ -451,8 +381,19 @@ void publishSnap(VideoState *s) {
 	s->snap.smmuBank = s->smmuBank;
 	s->snap.ccFailStep = s->cc.failed_step;
 	s->snap.ccFailVal = s->cc.failed_value;
+	s->snap.nativeReady = __atomic_load_n(&s->nativeReady, __ATOMIC_RELAXED);
+	s->snap.activeSessions = s->budget.count;
+	s->snap.quarantineReason = s->quarantineReason;
 	memcpy(s->snap.fwVersion, s->fwVersion, sizeof(s->snap.fwVersion));
 	IOLockUnlock(s->diagLock);
+}
+
+void wakeEventWaitersFromThread(VideoState *s) {
+	if (!s || !s->eventLock) return;
+	IOLockLock(s->eventLock);
+	__atomic_add_fetch(&s->eventGen, 1u, __ATOMIC_SEQ_CST);
+	IOLockWakeup(s->eventLock, &s->eventGen, false);
+	IOLockUnlock(s->eventLock);
 }
 
 /* CC & VPU I/O callbacks */
@@ -472,6 +413,7 @@ void vpuWriteCb(void *ctx, uint32_t off, uint32_t val) {
 }
 void delayUsCb(void *, unsigned us) { IODelay(us); }
 
+/* Primary SPI 174 (INTID 206) handler: clears A2H source and wakes IOLockSleepDeadline waiters. */
 void vpuIrqHandler(void *arg) {
 	auto *s = static_cast<VideoState *>(arg);
 	if (!s) {
@@ -490,16 +432,40 @@ void vpuIrqHandler(void *arg) {
 		}
 	}
 
-	(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, true);
+	uint32_t st = 0u;
 	if (s->vpu.va) {
-		const uint32_t st = baldur_iris_vpu_clear(&s->vpuIo);
+		st = baldur_iris_vpu_clear(&s->vpuIo);
 		__atomic_store_n(&s->lastIntr, st, __ATOMIC_RELEASE);
-		if (baldur_iris_vpu_watchdog(st)) {
-			__atomic_store_n(&s->wdFault, 1u, __ATOMIC_RELEASE);
+	}
+	const bool wd = baldur_iris_vpu_watchdog(st);
+	if (wd) {
+		__atomic_store_n(&s->wdFault, 1u, __ATOMIC_RELEASE);
+		if (s->vpu.va) {
+			baldur_iris_vpu_irq_enable(&s->vpuIo, false);
+		}
+		(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, true);
+	} else if (!s->nativeMode) {
+		/* Stage 1 polling loop unmasks SPI explicitly on each pass. */
+		(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, true);
+	} else {
+		/* Stage 2 event-driven mode: clear already de-asserted level-high SPI 174.
+		 * Guard against stuck-line storms (>99,900/100,000 unhandled in 100 ms). */
+		const bool handled = (st & (1u << 2)) != 0u;
+		if (s->storm.note(handled, mach_absolute_time(), s->ticks100ms)) {
+			__atomic_store_n(&s->irqStormed, 1u, __ATOMIC_RELEASE);
+			if (s->vpu.va) {
+				baldur_iris_vpu_irq_enable(&s->vpuIo, false);
+			}
+			(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, true);
 		}
 	}
-	__atomic_fetch_add(&s->irqCount, 1u, __ATOMIC_RELAXED);
+
+	__atomic_fetch_add(&s->irqCount, 1ull, __ATOMIC_RELAXED);
 	__atomic_store_n(&s->irqPending, 1u, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s->eventGen, 1u, __ATOMIC_SEQ_CST);
+	if (s->eventLock) {
+		IOLockWakeup(s->eventLock, &s->eventGen, false);
+	}
 	__atomic_fetch_sub(&s->irqGate, 1u, __ATOMIC_RELEASE);
 }
 
@@ -577,8 +543,9 @@ bool videoRpmhUnvote(VideoState *s) {
 	return ok;
 }
 
+/* Per-bank TLBIASID + TLBSYNC for runtime nG=1 updates (never touches other SMMU banks or global SCR0). */
 bool smmuTlbSync(const MmioWin &smmu, uint32_t cb, uint32_t asid) {
-	wr32(smmu, cb + 0x610u, asid); /* TLBIASID */
+	wr32(smmu, cb + 0x610u, asid);        /* TLBIASID */
 	wr32(smmu, cb + 0x7f0u, 0xffffffffu); /* TLBSYNC */
 	for (unsigned i = 0u; i < 5000u; ++i) {
 		if ((rd32(smmu, cb + 0x7f4u) & 1u) == 0u) {
@@ -587,6 +554,45 @@ bool smmuTlbSync(const MmioWin &smmu, uint32_t cb, uint32_t asid) {
 		IODelay(1u);
 	}
 	return false;
+}
+
+/* Context-bank TLBIALL + TLBSYNC for setup/teardown (flushes all ASIDs & global entries). */
+bool smmuTlbSyncAll(const MmioWin &smmu, uint32_t cb) {
+	wr32(smmu, cb + 0x618u, 0xffffffffu); /* TLBIALL (non-zero for Qualcomm trapped MMIO) */
+	wr32(smmu, cb + 0x7f0u, 0xffffffffu); /* TLBSYNC */
+	for (unsigned i = 0u; i < 10000u; ++i) {
+		if ((rd32(smmu, cb + 0x7f4u) & 1u) == 0u) {
+			return true;
+		}
+		IODelay(1u);
+	}
+	return false;
+}
+
+/* Global non-secure TLB invalidation (GR0 TLBIALLNSNH + sTLBGSYNC) after route publication or teardown.
+ * Caller MUST hold AppsSmmuLock. */
+bool smmuGlobalSync(const MmioWin &smmu) {
+	wr32(smmu, 0x68u, 0xffffffffu); /* GR0 TLBIALLNSNH */
+	wr32(smmu, 0x70u, 0xffffffffu); /* GR0 sTLBGSYNC */
+	for (unsigned i = 0u; i < 10000u; ++i) {
+		if ((rd32(smmu, 0x74u) & 1u) == 0u) { /* GR0 sTLBGSTATUS.GSACTIVE */
+			return true;
+		}
+		IODelay(1u);
+	}
+	return false;
+}
+
+bool smmuBankSync(VideoState *s) {
+	if (!s || !s->smmuActive || !s->smmu.va) return false;
+	const uint32_t cb = (s->smmuPages + s->smmuBank) << s->smmuShift;
+	return smmuTlbSync(s->smmu, cb, s->smmuAsid);
+}
+
+uint32_t smmuBankFsr(VideoState *s) {
+	if (!s || !s->smmuActive || !s->smmu.va) return 0u;
+	const uint32_t cb = (s->smmuPages + s->smmuBank) << s->smmuShift;
+	return rd32(s->smmu, cb + 0x58u) & kSmmuFsrFault;
 }
 
 /* Read-only L1 survey of GCC video branches and APPS SMMU video SIDs (zero writes, zero CB reads). */
@@ -621,7 +627,6 @@ void surveyL1(VideoState *s) {
 	         gccAhb, gccAxi0, gccAxi1, gccXo, cr0, id0, id1, id2, hits[0], hits[1], hits[2], hits[3]);
 }
 
-/* Unroute only the SMRs we actually wrote, in EXIDS-safe order, checking ownership first. */
 bool unrouteWrittenSmrsLocked(VideoState *s) {
 	bool ok = true;
 	for (unsigned k = s->smmuWrittenCount; k-- > 0u;) {
@@ -638,12 +643,10 @@ bool unrouteWrittenSmrsLocked(VideoState *s) {
 			continue;
 		}
 		if (s->smmuExids) {
-			/* EXIDS: clear S2CR valid bit (bit 10) FIRST, then SMR. */
 			wr32(s->smmu, 0xc00u + 4u * sl, 0u);
 			dsbSy();
 			wr32(s->smmu, 0x800u + 4u * sl, 0u);
 		} else {
-			/* Non-EXIDS: clear SMR valid bit (bit 31) FIRST, then S2CR. */
 			wr32(s->smmu, 0x800u + 4u * sl, 0u);
 			dsbSy();
 			wr32(s->smmu, 0xc00u + 4u * sl, 0u);
@@ -657,8 +660,17 @@ bool unrouteWrittenSmrsLocked(VideoState *s) {
 }
 
 /* Gunyah-safe SM8850P APPS SMMU Stage-1 setup for the 4 non-secure video SIDs.
- * NEVER writes SCR0; rejects ANY pre-existing match (EBUSY); never touches slot 0 or banks-1. */
-int setupVideoSmmu(VideoState *s) {
+ * NEVER writes SCR0; rejects ANY pre-existing match (EBUSY); never touches slot 0 or banks-1.
+ * fullPool=false allocates 4 pages (UC-only Stage 1); fullPool=true allocates 1284 non-contiguous
+ * 4 KiB table pages covering [0x40000000, 0xe0000000) for zero-copy + per-session arenas. */
+int setupVideoSmmu(VideoState *s, bool fullPool) {
+	if (s->smmuActive) {
+		return 0;
+	}
+	if (!s->smmuPool) {
+		s->smmuPool = static_cast<vsmmu::Pool *>(IOMallocZeroData(sizeof(vsmmu::Pool)));
+		if (!s->smmuPool) return ENOMEM;
+	}
 	AppsSmmuLock lock;
 	if (!lock.ready()) {
 		return ENOMEM;
@@ -696,6 +708,7 @@ int setupVideoSmmu(VideoState *s) {
 		return ENOTSUP;
 	}
 	const uint64_t paLimit = 1ULL << paBits;
+	s->smmuPaLimit = paLimit;
 
 	/* Record UFS slot 0 sentinel before touching anything. */
 	const uint32_t ufsSmr0 = rd32(s->smmu, 0x800u);
@@ -724,7 +737,6 @@ int setupVideoSmmu(VideoState *s) {
 		}
 		const uint32_t mask = (smr >> 16) & (exids ? 0xffffu : 0x7fffu);
 		const uint32_t sid = smr & (exids ? 0xffffu : 0x7fffu);
-		/* Refuse to hijack ANY pre-existing video SID mapping (including slot 0 or exact matches). */
 		for (unsigned k = 0u; k < BALDUR_VIDEO_SID_COUNT; ++k) {
 			if (((sid ^ kVideoSids[k]) & ~mask) == 0u) {
 				WUJI_LOG("BALDUR VPU: video SID %#x already mapped at slot %u (smr=%#x s2cr=%#x)\n",
@@ -750,26 +762,19 @@ int setupVideoSmmu(VideoState *s) {
 	}
 
 	for (uint32_t i = 0u; i < banks; ++i) {
-		if (!usedBank[i]) {
-			continue;
-		}
+		if (!usedBank[i]) continue;
 		const uint32_t cbar = rd32(s->smmu, gr1 + 4u * i);
 		if (((cbar >> 16) & 3u) == 3u && ((cbar >> 8) & 0xffu) < banks) {
 			usedBank[(cbar >> 8) & 0xffu] = true;
 		}
 	}
 
-	/* Pick one unused disabled stage-1 context bank top-down (banks-2 .. max(1, s2)). */
 	uint32_t bank = 0xffffffffu;
 	if (banks > s2 + 1u) {
 		for (uint32_t i = banks - 1u; i-- > s2;) {
-			if (i == 0u || usedBank[i]) {
-				continue;
-			}
+			if (i == 0u || usedBank[i]) continue;
 			const uint32_t cb = (pages + i) << shift;
-			if ((rd32(s->smmu, cb) & 1u) != 0u) {
-				continue;
-			}
+			if ((rd32(s->smmu, cb) & 1u) != 0u) continue;
 			if ((rd32(s->smmu, cb + 0x58u) & kSmmuFsrFault) == 0u) {
 				bank = i;
 				break;
@@ -780,30 +785,55 @@ int setupVideoSmmu(VideoState *s) {
 		return ENOSPC;
 	}
 
-	/* Allocate 4 contiguous 4 KiB page-table pages: [0]=L1, [1]=L2, [2]=L3[0], [3]=L3[1]. */
+	/* Allocate dynamic non-contiguous 4 KiB page-table pages (avoids physical fragmentation). */
+	const unsigned poolPages = fullPool ? vsmmu::kMaxPoolTablePages : vsmmu::kMinUcTablePages;
+	const uint64_t ptBytes = static_cast<uint64_t>(poolPages) * 4096ull;
+	const uint64_t physMask = (paLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
 	s->ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task,
-		static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-		4u * 4096u, (paLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK));
+		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), ptBytes, physMask);
 	if (!s->ptDesc || s->ptDesc->prepare() != kIOReturnSuccess) {
 		if (s->ptDesc) { s->ptDesc->release(); s->ptDesc = nullptr; }
 		return ENOMEM;
 	}
-	IOByteCount ptLen = 0;
-	s->ptPa = s->ptDesc->getPhysicalSegment(0, &ptLen, kIOMemoryMapperNone);
-	uint64_t *ptVa = static_cast<uint64_t *>(s->ptDesc->getBytesNoCopy());
-	if (!s->ptPa || (s->ptPa & 4095u) || ptLen < 4u * 4096u || !ptVa || s->ptPa + 4u * 4096u > paLimit) {
-		s->ptDesc->complete();
-		s->ptDesc->release();
-		s->ptDesc = nullptr;
+	uint8_t *ptBaseVa = static_cast<uint8_t *>(s->ptDesc->getBytesNoCopy());
+	if (!ptBaseVa) {
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
 		return EFAULT;
 	}
-	memset(ptVa, 0, 4u * 4096u);
+	memset(ptBaseVa, 0, ptBytes);
 
-	/* Allocate UC region (0x302000 B = 770 pages; scattered PAs mapped contiguously at 0x80000000). */
+	uint64_t **ptVas = static_cast<uint64_t **>(IOMallocZeroData(poolPages * sizeof(uint64_t *)));
+	uint64_t *ptPas = static_cast<uint64_t *>(IOMallocZeroData(poolPages * sizeof(uint64_t)));
+	if (!ptVas || !ptPas) {
+		if (ptVas) IOFreeData(ptVas, poolPages * sizeof(uint64_t *));
+		if (ptPas) IOFreeData(ptPas, poolPages * sizeof(uint64_t));
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		return ENOMEM;
+	}
+	bool ptOk = true;
+	for (unsigned p = 0u; p < poolPages; ++p) {
+		IOByteCount segLen = 0;
+		const addr64_t pa = s->ptDesc->getPhysicalSegment(static_cast<IOByteCount>(p) * 4096u, &segLen, kIOMemoryMapperNone);
+		if (!pa || (pa & 4095u) || segLen < 4096u || pa + 4096u > paLimit) {
+			ptOk = false;
+			break;
+		}
+		ptVas[p] = reinterpret_cast<uint64_t *>(ptBaseVa + static_cast<size_t>(p) * 4096u);
+		ptPas[p] = pa;
+	}
+	const bool poolInitOk = ptOk && s->smmuPool->initPages(ptVas, ptPas, poolPages, paLimit);
+	IOFreeData(ptVas, poolPages * sizeof(uint64_t *));
+	IOFreeData(ptPas, poolPages * sizeof(uint64_t));
+	if (!poolInitOk) {
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		return EFAULT;
+	}
+	s->ptRootPa = s->smmuPool->rootPa();
+
+	/* Allocate UC region + 1 trailing zeroed 4 KiB scratch page for [0x302000, 0x400000). */
+	const uint64_t ucAllocBytes = static_cast<uint64_t>(BALDUR_HFI_UC_BACKED_BYTES) + 4096ull;
 	s->ucDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut),
-		BALDUR_HFI_UC_BACKED_BYTES, (paLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK));
+		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), ucAllocBytes, physMask);
 	if (!s->ucDesc || s->ucDesc->prepare() != kIOReturnSuccess) {
 		if (s->ucDesc) { s->ucDesc->release(); s->ucDesc = nullptr; }
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
@@ -815,51 +845,108 @@ int setupVideoSmmu(VideoState *s) {
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
 		return EFAULT;
 	}
-	memset(ucVa, 0, BALDUR_HFI_UC_BACKED_BYTES);
+	memset(ucVa, 0, ucAllocBytes);
 
-	constexpr uint32_t kL1Idx = (BALDUR_VIDEO_IOVA_BASE >> 30) & 511u;
-	constexpr uint32_t kL2Idx0 = (BALDUR_VIDEO_IOVA_BASE >> 21) & 511u;
-	ptVa[kL1Idx] = (s->ptPa + 4096ULL) | 3ULL;
-	ptVa[512u + kL2Idx0] = (s->ptPa + 2ULL * 4096ULL) | 3ULL;
-	ptVa[512u + kL2Idx0 + 1u] = (s->ptPa + 3ULL * 4096ULL) | 3ULL;
-
-	constexpr uint32_t kUcPages = BALDUR_HFI_UC_BACKED_BYTES / 4096u;
-	for (uint32_t p = 0u; p < kUcPages; ++p) {
+	uint64_t *ucPas = static_cast<uint64_t *>(IOMallocZeroData(vsmmu::kUcPages * sizeof(uint64_t)));
+	if (!ucPas) {
+		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		return ENOMEM;
+	}
+	bool ucOk = true;
+	for (unsigned p = 0u; p < vsmmu::kUcPages; ++p) {
 		IOByteCount segLen = 0;
 		const addr64_t pa = s->ucDesc->getPhysicalSegment(static_cast<IOByteCount>(p) * 4096u, &segLen, kIOMemoryMapperNone);
 		if (!pa || (pa & 4095u) || segLen < 4096u || pa + 4096u > paLimit) {
-			s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
-			s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
-			return EFAULT;
+			ucOk = false;
+			break;
 		}
-		ptVa[1024u + p] = pa | kSmmuLeafFlags;
+		ucPas[p] = pa;
 	}
-	cleanToPoc(ptVa, 4u * 4096u);
-	cleanToPoc(ucVa, BALDUR_HFI_UC_BACKED_BYTES);
+	IOByteCount scrLen = 0;
+	const addr64_t scratchPa = s->ucDesc->getPhysicalSegment(BALDUR_HFI_UC_BACKED_BYTES, &scrLen, kIOMemoryMapperNone);
+	if (!scratchPa || (scratchPa & 4095u) || scrLen < 4096u || scratchPa + 4096u > paLimit) {
+		ucOk = false;
+	}
+	const bool mapUcOk = ucOk && s->smmuPool->mapUcRegion(ucPas, vsmmu::kUcPages, scratchPa,
+	                                                      [](const void *p, size_t n) { cleanToPoc(p, n); });
+	IOFreeData(ucPas, vsmmu::kUcPages * sizeof(uint64_t));
+	if (!mapUcOk) {
+		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		return EFAULT;
+	}
+	cleanToPoc(s->smmuPool->rootVa(), 4096u);
+	cleanToPoc(ucVa, ucAllocBytes);
 
-	/* Program the selected inactive Stage-1 bank (distinct high ASID 0xfc00 + bank). */
 	const uint32_t asid = 0xfc00u + (bank & 0xffu);
 	const uint32_t cb = (pages + bank) << shift;
+	wr32(s->smmu, cb, 0u);
+	if ((rd32(s->smmu, cb) & 1u) != 0u) {
+		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
+		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		return EIO;
+	}
+	const uint32_t tcr2Old = rd32(s->smmu, cb + 0x10u);
+	const uint32_t tcr2Want = (tcr2Old & ~kSmmuTcr2Crit) | 0x38010u | (psCode & 7u);
+	const uint64_t ttbr0Want = s->ptRootPa | (static_cast<uint64_t>(asid) << 48);
+	const uint64_t ttbr1Want = static_cast<uint64_t>(asid) << 48;
+
 	wr32(s->smmu, gr1 + 0x800u + 4u * bank, 1u);
 	wr32(s->smmu, gr1 + 4u * bank, kSmmuCbarS1);
-	const uint32_t tcr2Old = rd32(s->smmu, cb + 0x10u);
-	wr32(s->smmu, cb + 0x10u, (tcr2Old & ~kSmmuTcr2Crit) | 0x38010u | (psCode & 7u));
+	wr32(s->smmu, cb + 0x10u, tcr2Want);
 	wr32(s->smmu, cb + 0x30u, kSmmuTcrS1);
-	wr64(s->smmu, cb + 0x20u, s->ptPa | (static_cast<uint64_t>(asid) << 48));
-	wr64(s->smmu, cb + 0x28u, static_cast<uint64_t>(asid) << 48);
+	wr64(s->smmu, cb + 0x20u, ttbr0Want);
+	wr64(s->smmu, cb + 0x28u, ttbr1Want);
 	wr32(s->smmu, cb + 0x38u, 0xffu); /* MAIR0 idx 0 = Normal WB-RWA */
 	wr32(s->smmu, cb + 0x3cu, 0u);
 	wr32(s->smmu, cb + 0x34u, 0u);
-	if (!smmuTlbSync(s->smmu, cb, asid)) {
+	if (!smmuTlbSyncAll(s->smmu, cb)) {
 		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
 		return ETIMEDOUT;
 	}
 	wr32(s->smmu, cb, kSmmuSctlrS1);
-	if ((rd32(s->smmu, cb) & 1u) == 0u) {
+
+	/* Readback verification of every programmed context bank register (catches silent Gunyah traps). */
+	const uint32_t rbCba2r = rd32(s->smmu, gr1 + 0x800u + 4u * bank);
+	const uint32_t rbCbar = rd32(s->smmu, gr1 + 4u * bank);
+	const uint32_t rbTcr2 = rd32(s->smmu, cb + 0x10u);
+	const uint32_t rbTcr = rd32(s->smmu, cb + 0x30u);
+	const uint32_t rbTtbr0Lo = rd32(s->smmu, cb + 0x20u);
+	const uint32_t rbTtbr0Hi = rd32(s->smmu, cb + 0x24u);
+	const uint32_t rbTtbr1Lo = rd32(s->smmu, cb + 0x28u);
+	const uint32_t rbTtbr1Hi = rd32(s->smmu, cb + 0x2cu);
+	const uint32_t rbMair0 = rd32(s->smmu, cb + 0x38u);
+	const uint32_t rbMair1 = rd32(s->smmu, cb + 0x3cu);
+	const uint32_t rbCtxIdr = rd32(s->smmu, cb + 0x34u);
+	const uint32_t rbSctlr = rd32(s->smmu, cb);
+
+	const bool cbVerified =
+		(rbCba2r == 1u) &&
+		((rbCbar & 0x3ffffu) == kSmmuCbarS1) &&
+		((rbTcr2 & kSmmuTcr2Crit) == (tcr2Want & kSmmuTcr2Crit)) &&
+		(rbTcr == kSmmuTcrS1) &&
+		(rbTtbr0Lo == static_cast<uint32_t>(ttbr0Want)) &&
+		(rbTtbr0Hi == static_cast<uint32_t>(ttbr0Want >> 32)) &&
+		(rbTtbr1Lo == 0u) &&
+		(rbTtbr1Hi == static_cast<uint32_t>(ttbr1Want >> 32)) &&
+		(rbMair0 == 0xffu) &&
+		(rbMair1 == 0u) &&
+		(rbCtxIdr == 0u) &&
+		((rbSctlr & kSmmuSctlrS1) == kSmmuSctlrS1);
+
+	if (!cbVerified) {
+		WUJI_LOG("BALDUR VPU: SMMU CB %u readback FAIL cba2r=%#x cbar=%#x tcr2=%#x tcr=%#x ttbr0=%#x:%#x ttbr1=%#x:%#x mair=%#x:%#x ctx=%#x sctlr=%#x\n",
+		         bank, rbCba2r, rbCbar, rbTcr2, rbTcr, rbTtbr0Hi, rbTtbr0Lo,
+		         rbTtbr1Hi, rbTtbr1Lo, rbMair0, rbMair1, rbCtxIdr, rbSctlr);
 		wr32(s->smmu, cb, 0u);
-		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
-		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		const bool cbOff = (rd32(s->smmu, cb) & 1u) == 0u;
+		const bool cbSynced = smmuTlbSyncAll(s->smmu, cb);
+		if (cbOff && cbSynced) {
+			s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
+			s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		}
 		return EIO;
 	}
 
@@ -893,12 +980,18 @@ int setupVideoSmmu(VideoState *s) {
 	}
 	dsbSy();
 
-	if (!routeOk || rd32(s->smmu, 0x800u) != ufsSmr0 || rd32(s->smmu, 0xc00u) != ufsS2cr0) {
-		WUJI_LOG("BALDUR VPU: SMMU route/sentinel verification failed; rolling back\n");
+	const bool sentinelOk = (rd32(s->smmu, 0x800u) == ufsSmr0 && rd32(s->smmu, 0xc00u) == ufsS2cr0);
+	const bool globalSyncOk = routeOk && sentinelOk && smmuGlobalSync(s->smmu);
+
+	if (!routeOk || !sentinelOk || !globalSyncOk) {
+		WUJI_LOG("BALDUR VPU: SMMU route/sentinel/sync failed (route=%u sentinel=%u sync=%u); rolling back\n",
+		         routeOk ? 1u : 0u, sentinelOk ? 1u : 0u, globalSyncOk ? 1u : 0u);
 		const bool unrouted = unrouteWrittenSmrsLocked(s);
 		wr32(s->smmu, cb, 0u);
-		const bool synced = (rd32(s->smmu, cb) & 1u) == 0u && smmuTlbSync(s->smmu, cb, asid);
-		if (unrouted && synced) {
+		const bool cbOff = (rd32(s->smmu, cb) & 1u) == 0u;
+		const bool cbSynced = smmuTlbSyncAll(s->smmu, cb);
+		const bool rollGlobalOk = smmuGlobalSync(s->smmu);
+		if (unrouted && cbOff && cbSynced && rollGlobalOk) {
 			s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 			s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
 		}
@@ -906,16 +999,14 @@ int setupVideoSmmu(VideoState *s) {
 	}
 
 	s->smmuActive = true;
-	s->hfi.uc = static_cast<volatile uint32_t *>(ucVa);
-	s->hfi.iova = BALDUR_VIDEO_IOVA_BASE;
+	s->bridge->mem.uc = static_cast<volatile uint32_t *>(ucVa);
+	s->bridge->mem.iova = BALDUR_VIDEO_IOVA_BASE;
 
-	WUJI_LOG("BALDUR VPU: SMMU S1 bank=%u asid=%#x slots=[%u,%u,%u,%u] uc_iova=%#x (%u pages)\n",
-	         bank, asid, slots[0], slots[1], slots[2], slots[3], BALDUR_VIDEO_IOVA_BASE, kUcPages);
+	WUJI_LOG("BALDUR VPU: SMMU S1 bank=%u asid=%#x slots=[%u,%u,%u,%u] pool=%u pages uc_iova=%#x\n",
+	         bank, asid, slots[0], slots[1], slots[2], slots[3], poolPages, BALDUR_VIDEO_IOVA_BASE);
 	return 0;
 }
 
-/* Returns true only if DMA isolation (SMR unroute + CB disabled + TLBSYNC) is 100% confirmed.
- * If isolation cannot be proven, DMA descriptors are intentionally retained to prevent UAF. */
 bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 	if (!s->smmuActive) {
 		return true;
@@ -928,8 +1019,9 @@ bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 			const uint32_t cb = (s->smmuPages + s->smmuBank) << s->smmuShift;
 			wr32(s->smmu, cb, 0u);
 			const bool cbOff = (rd32(s->smmu, cb) & 1u) == 0u;
-			const bool synced = smmuTlbSync(s->smmu, cb, s->smmuAsid);
-			isolated = unrouted && cbOff && synced;
+			const bool cbSynced = smmuTlbSyncAll(s->smmu, cb);
+			const bool globSynced = smmuGlobalSync(s->smmu);
+			isolated = unrouted && cbOff && cbSynced && globSynced;
 		}
 	}
 	if (!isolated) {
@@ -948,97 +1040,55 @@ bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 		s->ptDesc->release();
 		s->ptDesc = nullptr;
 	}
-	s->hfi.uc = nullptr;
+	if (s->bridge) {
+		s->bridge->mem.uc = nullptr;
+	}
 	return true;
 }
 
 void drainDebugQueue(VideoState *s, uint32_t *scratch, uint32_t cap) {
+	if (!s || !s->bridge || !s->bridge->mem.uc) return;
 	uint32_t bytes = 0u;
+	char line[128];
 	for (unsigned n = 0u; n < 32u; ++n) {
-		if (hfiQueueRead(s->hfi, 2u, scratch, cap, &bytes) != 0) {
+		if (hfi::read(s->bridge->mem, hfi::kDbgq, scratch, cap, &bytes, [] { dsbSy(); }) != 0) {
 			break;
 		}
-		if (bytes >= 17u) {
-			const uint8_t *raw = reinterpret_cast<const uint8_t *>(scratch);
-			char line[128];
-			uint32_t out = 0u;
-			for (uint32_t i = 17u; i < bytes && out + 1u < sizeof(line); ++i) {
-				const uint8_t c = raw[i];
-				if (!c) break;
-				if (c == '\r' || c == '\n') continue;
-				line[out++] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?';
-			}
-			line[out] = '\0';
-			if (out > 0u) {
-				WUJI_LOG("BALDUR VPU DBG: %s\n", line);
-			}
+		if (hfi::debugText(scratch, bytes, line, sizeof(line)) && line[0]) {
+			WUJI_LOG("BALDUR VPU DBG: %s\n", line);
 		}
 	}
 }
 
 void readSfr(VideoState *s) {
-	if (!s->hfi.uc) return;
-	uint32_t out = 0u;
-	for (uint32_t i = 4u; i < BALDUR_HFI_SFR_BYTES && out + 1u < sizeof(s->sfr); ++i) {
-		const uint8_t c = static_cast<uint8_t>(s->hfi.ld(BALDUR_HFI_SFR_OFFSET + (i & ~3u)) >> (8u * (i & 3u)));
-		if (!c) break;
-		s->sfr[out++] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?';
-	}
-	s->sfr[out] = '\0';
+	if (!s || !s->bridge || !s->bridge->mem.uc) return;
+	hfi::sfrText(s->bridge->mem, s->sfr, sizeof(s->sfr));
 }
 
-bool parseSysReply(VideoState *s, const uint32_t *buf, uint32_t bytes, bool &initDone, bool &verDone) {
-	if (bytes < BALDUR_HFI_HEADER_BYTES + BALDUR_HFI_PACKET_BYTES || buf[0] != bytes) {
-		return false;
-	}
-	if (buf[1] != 0u) {
-		return false; /* No sessions opened in Stage 1 */
-	}
-	const uint32_t count = buf[7];
-	const uint32_t maxPkts = (bytes - BALDUR_HFI_HEADER_BYTES) / BALDUR_HFI_PACKET_BYTES;
-	if (count == 0u || count > maxPkts) {
-		return false;
-	}
-	uint32_t at = BALDUR_HFI_HEADER_BYTES;
-	for (uint32_t i = 0u; i < count; ++i) {
-		if (BALDUR_HFI_PACKET_BYTES > bytes - at) return false;
-		const uint32_t sz = buf[at / 4u];
-		if (sz < BALDUR_HFI_PACKET_BYTES || (sz & 3u) || sz > bytes - at) return false;
-		const uint32_t *p = buf + at / 4u;
-		const uint32_t type = p[1];
-		const uint32_t flags = p[2];
-		if ((flags & BALDUR_HFI_FW_SYS_ERROR) ||
-		    (type > BALDUR_HFI_SYS_ERR_BEGIN && type < BALDUR_HFI_SYS_ERR_END)) {
-			WUJI_LOG("BALDUR VPU: HFI SYS_ERROR type=%#x flags=%#x\n", type, flags);
-			return false;
-		}
-		if (type == BALDUR_HFI_CMD_INIT) {
-			if (flags & BALDUR_HFI_FW_SUCCESS) {
-				initDone = true;
-			} else {
-				WUJI_LOG("BALDUR VPU: HFI_CMD_INIT failed flags=%#x\n", flags);
-				return false;
-			}
-		} else if (type == BALDUR_HFI_PROP_IMAGE_VERSION) {
-			const uint32_t have = sz - BALDUR_HFI_PACKET_BYTES;
-			if (have < BALDUR_HFI_VERSION_CHARS - 1u) {
-				return false;
-			}
-			const uint8_t *str = reinterpret_cast<const uint8_t *>(p + 8);
-			for (uint32_t c = 0u; c < BALDUR_HFI_VERSION_CHARS - 1u; ++c) {
-				s->fwVersion[c] = str[c] ? static_cast<char>(str[c]) : ' ';
-			}
-			s->fwVersion[BALDUR_HFI_VERSION_CHARS - 1u] = '\0';
-			verDone = true;
-		}
-		at += sz;
-	}
-	return at == bytes;
+/* CoreBridge method implementations */
+int CoreBridge::send(uint32_t bytes, const char *) {
+	if (!vs || !mem.uc || !vs->vpu.va) return kErrHfi;
+	const int rc = hfi::write(mem, hfi::kCmdq, tx, bytes, [] { dsbSy(); });
+	if (rc != 0) return kErrHfi;
+	baldur_iris_vpu_raise(&vs->vpuIo);
+	return kOk;
 }
 
-/* Ordered Linux v7.3 teardown: close IRQ gate -> PAS shutdown (while clocks live) ->
- * APV power-off + APV CC off -> core power-off + HW CC off -> ctrl power-off + CC off ->
- * unconfigure PLLs -> unvote RPMh. Returns true iff every step succeeded cleanly. */
+void CoreBridge::drainDebug() {
+	if (vs) drainDebugQueue(vs, rx, sizeof(rx));
+}
+
+uint32_t CoreBridge::readWrapperIntrStatus() {
+	if (!vs || !vs->vpu.va || !vs->cc.controller_on) return 0u;
+	uint32_t st = rd32(vs->vpu, kWrapperIntrStat);
+	if (__atomic_load_n(&vs->wdFault, __ATOMIC_ACQUIRE)) st |= (1u << 3);
+	return st;
+}
+
+uint32_t CoreBridge::checkSmmuFault() {
+	return smmuBankFsr(vs);
+}
+
 bool powerDownAll(VideoState *s) {
 	bool ok = closeIrqGateAndDrain(s);
 
@@ -1046,7 +1096,8 @@ bool powerDownAll(VideoState *s) {
 		const int prc = videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_SHUTDOWN, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0);
 		if (prc != 0) {
 			WUJI_LOG("BALDUR VPU: PAS_SHUTDOWN(9) failed rc=%d x0=%#llx x1=%#llx\n",
-			         prc, s->lastScmX0, s->lastScmX1);
+			         prc, static_cast<unsigned long long>(s->lastScmX0),
+			         static_cast<unsigned long long>(s->lastScmX1));
 			ok = false;
 		} else {
 			s->pasLoaded = false;
@@ -1056,41 +1107,25 @@ bool powerDownAll(VideoState *s) {
 	if (s->cc.hardware_on) {
 		(void)baldur_video_cc_hardware_mode(&s->ccIo, &s->cc, false);
 		if (s->cc.apv_on) {
-			if (!baldur_iris_vpu_power_off_apv(&s->vpuIo)) {
-				ok = false;
-			}
-			if (!baldur_video_cc_apv_off(&s->ccIo, &s->cc)) {
-				ok = false;
-			}
+			if (!baldur_iris_vpu_power_off_apv(&s->vpuIo)) ok = false;
+			if (!baldur_video_cc_apv_off(&s->ccIo, &s->cc)) ok = false;
 		}
-		if (!baldur_iris_vpu_power_off_hw(&s->vpuIo)) {
-			ok = false;
-		}
-		if (!baldur_video_cc_hardware_off(&s->ccIo, &s->cc)) {
-			ok = false;
-		}
+		if (!baldur_iris_vpu_power_off_hw(&s->vpuIo)) ok = false;
+		if (!baldur_video_cc_hardware_off(&s->ccIo, &s->cc)) ok = false;
 	}
 
 	if (s->cc.controller_on) {
-		if (!baldur_iris_vpu_power_off_ctrl(&s->vpuIo)) {
-			ok = false;
-		}
-		if (!baldur_video_cc_controller_off(&s->ccIo, &s->cc)) {
-			ok = false;
-		}
+		if (!baldur_iris_vpu_power_off_ctrl(&s->vpuIo)) ok = false;
+		if (!baldur_video_cc_controller_off(&s->ccIo, &s->cc)) ok = false;
 	}
 
-	if (!baldur_video_cc_unconfigure(&s->ccIo, &s->cc)) {
-		ok = false;
-	}
-	if (!videoRpmhUnvote(s)) {
-		ok = false;
-	}
+	if (!baldur_video_cc_unconfigure(&s->ccIo, &s->cc)) ok = false;
+	if (!videoRpmhUnvote(s)) ok = false;
+	s->coreUp = false;
 	return ok;
 }
 
 void unmapAllWindows(VideoState *s) {
-	/* Keep vpu window mapped only if an IRQ handler was ever attached to ArmCpu. */
 	if (!s->irqAttached) {
 		unmapWin(s->vpu);
 	}
@@ -1110,17 +1145,365 @@ bool checkFirmwarePresent() {
 	return false;
 }
 
+/* Bring up VPU 4.0 core through HFI SYS_INIT + IMAGE_VERSION + INTRA_FRAME_PC (used by Stage 2 on-demand).
+ * Caller holds s->coreLock. */
+int ensureCoreUpLocked(VideoState *s) {
+	if (s->quarantineReason) return s->quarantineReason;
+	if (s->coreUp) return kOk;
+
+	if (!mapWin(s->gcc, BALDUR_GCC_VIDEO_BASE, BALDUR_GCC_VIDEO_SIZE) ||
+	    !mapWin(s->smmu, BALDUR_VIDEO_SMMU_BASE, BALDUR_VIDEO_SMMU_SIZE) ||
+	    !mapWin(s->videocc, BALDUR_VIDEO_CC_BASE, BALDUR_VIDEO_CC_SIZE) ||
+	    !mapWin(s->vpu, BALDUR_VPU_BASE, BALDUR_VPU_SIZE)) {
+		s->stage = -2;
+		s->err = ENOMEM;
+		publishSnap(s);
+		return kErrNoMemory;
+	}
+	s->ccIo = { s, ccReadCb, ccWriteCb, delayUsCb };
+	s->vpuIo = { s, vpuReadCb, vpuWriteCb, delayUsCb };
+
+	if (wuji_audio_files_ready(10u) != 0 || !checkFirmwarePresent()) {
+		s->stage = -3;
+		s->err = ENOENT;
+		publishSnap(s);
+		WUJI_LOG("BALDUR VPU: firmware %s/%s unavailable\n", kFwDir, kFwName);
+		return kErrFwFile;
+	}
+
+	const int smmuRc = setupVideoSmmu(s, true);
+	if (smmuRc != 0) {
+		s->stage = -4;
+		s->err = smmuRc;
+		publishSnap(s);
+		WUJI_LOG("BALDUR VPU: full-pool SMMU setup failed rc=%d\n", smmuRc);
+		return kErrSmmu;
+	}
+	hfi::initQueues(s->bridge->mem);
+	dsbSy();
+
+	int rc = videoRpmhVote(s);
+	if (rc) {
+		s->stage = -2;
+		s->err = rc;
+		if (!teardownVideoSmmu(s, true)) s->quarantineReason = kErrSmmu;
+		publishSnap(s);
+		return s->quarantineReason ? s->quarantineReason : kErrRpmh;
+	}
+	if (!baldur_video_cc_configure(&s->ccIo, &s->cc) ||
+	    !baldur_video_cc_controller_on(&s->ccIo, &s->cc)) {
+		s->stage = -2;
+		s->err = EIO;
+		const bool hwOff = powerDownAll(s);
+		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		publishSnap(s);
+		return s->quarantineReason ? s->quarantineReason : kErrGdsc;
+	}
+	s->efuse = rd32(s->vpu, BALDUR_VPU_EFUSE_OFF);
+	if (!baldur_video_cc_hardware_on(&s->ccIo, &s->cc, s->efuse)) {
+		s->stage = -2;
+		s->err = EIO;
+		const bool hwOff = powerDownAll(s);
+		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		publishSnap(s);
+		return s->quarantineReason ? s->quarantineReason : kErrGdsc;
+	}
+	baldur_iris_vpu_preset(&s->vpuIo);
+
+	rc = wuji_audio_pas_load(kFwDir, kFwBase, BALDUR_VIDEO_PAS_ID,
+	                         BALDUR_VIDEO_CARVEOUT_PA, BALDUR_VIDEO_CARVEOUT_SIZE);
+	if (rc) {
+		s->stage = -3;
+		s->err = rc;
+		const bool hwOff = powerDownAll(s);
+		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		publishSnap(s);
+		return s->quarantineReason ? s->quarantineReason : kErrFwImage;
+	}
+	s->pasLoaded = true;
+	if (videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_AUTH_AND_RESET, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0) != 0 ||
+	    videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
+	             BALDUR_CP_REGION1_ID, 0ULL, BALDUR_CP_REGION1_START, BALDUR_CP_REGION1_SIZE) != 0 ||
+	    videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
+	             BALDUR_CP_REGION2_ID, 0ULL, BALDUR_CP_REGION2_START, BALDUR_CP_REGION2_SIZE) != 0) {
+		s->stage = -3;
+		s->err = EIO;
+		const bool hwOff = powerDownAll(s);
+		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		publishSnap(s);
+		return s->quarantineReason ? s->quarantineReason : kErrScm;
+	}
+
+	/* Clear closing bit on IRQ gate before attaching/unmasking SPI 174. */
+	__atomic_store_n(&s->irqGate, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->wdFault, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->irqStormed, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->irqStormLogged, 0u, __ATOMIC_RELEASE);
+	s->storm = IrqStorm{};
+	nanoseconds_to_absolutetime(100000000ull, &s->ticks100ms);
+
+	if (!s->irqAttached) {
+		uint32_t rb = 0u;
+		uint64_t rtr = 0u;
+		const IOReturn irc = armcpu_spi_attach(BALDUR_VIDEO_INTID, false, vpuIrqHandler, s, &rb, &rtr);
+		if (irc == kIOReturnSuccess) {
+			s->irqAttached = true;
+			baldur_iris_vpu_irq_enable(&s->vpuIo, true);
+		} else {
+			baldur_iris_vpu_irq_enable(&s->vpuIo, false);
+			WUJI_LOG("BALDUR VPU: spi_attach(%u) rc=%#x (poll fallback)\n",
+			         BALDUR_VIDEO_INTID, static_cast<unsigned>(irc));
+		}
+	} else {
+		baldur_iris_vpu_irq_enable(&s->vpuIo, true);
+		(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, false);
+	}
+
+	const int bootRc = baldur_iris_vpu_boot(&s->vpuIo, BALDUR_VIDEO_IOVA_BASE,
+	                                        BALDUR_HFI_UC_DECLARED_BYTES,
+	                                        BALDUR_VIDEO_IOVA_BASE + BALDUR_HFI_SFR_OFFSET,
+	                                        &s->ctrlStatus);
+	if (bootRc != 0) {
+		readSfr(s);
+		s->stage = -4;
+		s->err = EIO;
+		s->quarantineReason = kErrBoot;
+		WUJI_LOG("BALDUR VPU: vpu_boot failed rc=%d ctrl=%#x fsr=%#x sfr=%s\n",
+		         bootRc, s->ctrlStatus, smmuBankFsr(s), s->sfr[0] ? s->sfr : kNone);
+		const bool hwOff = powerDownAll(s);
+		(void)teardownVideoSmmu(s, hwOff);
+		publishSnap(s);
+		return kErrBoot;
+	}
+
+	baldur_iris_vpu_prepare_hwmode(&s->vpuIo);
+	(void)baldur_video_cc_hardware_mode(&s->ccIo, &s->cc, true);
+
+	const uint32_t initBytes = hfi::sysInit(s->bridge->tx, s->bridge->ids);
+	int sendRc = s->bridge->send(initBytes, "SYS_INIT");
+	if (sendRc == kOk) {
+		const uint32_t verBytes = hfi::imageVersion(s->bridge->tx, s->bridge->ids);
+		sendRc = s->bridge->send(verBytes, "IMAGE_VERSION");
+	}
+	if (sendRc == kOk) {
+		const uint32_t ifpcBytes = hfi::interframePowerCollapse(s->bridge->tx, s->bridge->ids);
+		sendRc = s->bridge->send(ifpcBytes, "INTRA_FRAME_PC");
+	}
+
+	hfi::Reply rep;
+	bool protoErr = (sendRc != kOk);
+	for (unsigned ms = 0u; ms < 2000u && !protoErr && !(rep.initDone && rep.version); ms += 5u) {
+		if (__atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE)) {
+			protoErr = true;
+			break;
+		}
+		for (unsigned drained = 0u; drained < 64u; ++drained) {
+			uint32_t rxBytes = 0u;
+			const int qrc = hfi::read(s->bridge->mem, hfi::kMsgq, s->bridge->rx, sizeof(s->bridge->rx),
+			                          &rxBytes, [] { dsbSy(); });
+			if (qrc == 1) break;
+			if (qrc < 0 || !hfi::parse(s->bridge->rx, rxBytes, rep) || rep.sysError || rep.initFailed) {
+				protoErr = true;
+				break;
+			}
+		}
+		drainDebugQueue(s, s->bridge->rx, sizeof(s->bridge->rx));
+		if (protoErr || (rep.initDone && rep.version)) break;
+		IOSleep(5);
+	}
+
+	const uint32_t fsr = smmuBankFsr(s);
+	s->initOk = rep.initDone ? 1u : 0u;
+	s->verOk = rep.version ? 1u : 0u;
+	if (rep.version) {
+		memcpy(s->fwVersion, rep.text, sizeof(s->fwVersion));
+	}
+	if (protoErr || !rep.initDone || !rep.version || fsr != 0u) {
+		readSfr(s);
+		s->stage = -5;
+		s->err = (protoErr || fsr) ? EIO : ETIMEDOUT;
+		s->quarantineReason = fsr ? kErrFault : (protoErr ? kErrHfi : kErrHfiTimeout);
+		WUJI_LOG("BALDUR VPU: native HFI init FAIL init=%u ver=%u fsr=%#x sfr=%s\n",
+		         s->initOk, s->verOk, fsr, s->sfr[0] ? s->sfr : kNone);
+		const bool hwOff = powerDownAll(s);
+		(void)teardownVideoSmmu(s, hwOff);
+		publishSnap(s);
+		return s->quarantineReason;
+	}
+
+	s->coreUp = true;
+	s->stage = 5;
+	s->err = 0;
+	publishSnap(s);
+	WUJI_LOG("BALDUR VPU: VPU 4.0 native core UP (pipes=%u bank=%u fw='%s')\n",
+	         caps::kNumVppPipes, s->smmuBank, s->fwVersion);
+	return kOk;
+}
+
+/* ---- Session arena & zero-copy helpers (caller holds coreLock) ---- */
+void freeArenaBacking(ArenaBacking &a) {
+	if (a.mem) {
+		if (a.prepared) a.mem->complete();
+		a.mem->release();
+	}
+	if (a.pages) IOFreeData(a.pages, a.pagesBytes);
+	a = ArenaBacking{};
+}
+
+bool allocAndMapArenaLocked(VideoState *s, SessionLease &lease) {
+	const uint32_t span = lease.layout.arenaBytes();
+	if (!span || lease.arena.cpu || !s->arenaIova || !s->smmuPool) return false;
+	const uint32_t iova = s->arenaIova->take(span);
+	if (!iova) return false;
+
+	const unsigned arenaPages = span / 4096u;
+	const uint64_t pagesBytes = static_cast<uint64_t>(arenaPages) * sizeof(uint64_t);
+	const uint64_t physMask = (s->smmuPaLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
+	lease.arena.pages = static_cast<uint64_t *>(IOMallocZeroData(pagesBytes));
+	lease.arena.pagesBytes = lease.arena.pages ? pagesBytes : 0u;
+	lease.arena.mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), span, physMask);
+	if (!lease.arena.pages || !lease.arena.mem || lease.arena.mem->prepare() != kIOReturnSuccess) {
+		freeArenaBacking(lease.arena);
+		s->arenaIova->give(iova, span);
+		return false;
+	}
+	lease.arena.prepared = true;
+	uint8_t *cpu = static_cast<uint8_t *>(lease.arena.mem->getBytesNoCopy());
+	if (!cpu) {
+		freeArenaBacking(lease.arena);
+		s->arenaIova->give(iova, span);
+		return false;
+	}
+	memset(cpu, 0, span);
+	bool ok = true;
+	for (unsigned i = 0u; ok && i < arenaPages;) {
+		IOByteCount seg = 0;
+		const uint64_t pa = lease.arena.mem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
+		if (seg < 4096u || (pa & 4095ull)) { ok = false; break; }
+		const uint64_t run64 = seg / 4096u;
+		const unsigned run = run64 > (arenaPages - i) ? (arenaPages - i) : static_cast<unsigned>(run64);
+		for (unsigned k = 0u; k < run; ++k) {
+			const uint64_t p = pa + 4096ull * k;
+			if (!s->smmuPool->validPa(p)) { ok = false; break; }
+			lease.arena.pages[i + k] = p;
+		}
+		i += run;
+	}
+	if (!ok) {
+		freeArenaBacking(lease.arena);
+		s->arenaIova->give(iova, span);
+		return false;
+	}
+	lease.arena.cpu = cpu;
+	lease.arena.bytes = span;
+	lease.layout.place(iova, cpu);
+	if (!s->smmuPool->buildArena(lease.layout, lease.arena.pages, span,
+	                             [](const void *p, size_t n) { cleanToPoc(p, n); })) {
+		freeArenaBacking(lease.arena);
+		s->arenaIova->give(iova, span);
+		lease.layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
+		return false;
+	}
+	dsbSy();
+	if (!smmuBankSync(s)) {
+		s->quarantineReason = kErrSmmu;
+		return false;
+	}
+	return true;
+}
+
+int unmapAndFreeArenaLocked(VideoState *s, SessionLease &lease) {
+	if (!lease.arena.cpu) return kOk;
+	s->smmuPool->clearArena(lease.layout, lease.arena.bytes,
+	                        [](const void *p, size_t n) { cleanToPoc(p, n); });
+	dsbSy();
+	if (!smmuBankSync(s)) {
+		s->quarantineReason = kErrSmmu;
+		return kErrSmmu;
+	}
+	s->arenaIova->give(lease.layout.iovaBase, lease.arena.bytes);
+	freeArenaBacking(lease.arena);
+	lease.layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
+	return kOk;
+}
+
+void freeZeroCopyPin(void *h) {
+	auto *pin = static_cast<ZeroCopyPin *>(h);
+	if (!pin) return;
+	if (pin->md) {
+		pin->md->complete();
+		pin->md->release();
+	}
+	IOFreeData(pin, sizeof(ZeroCopyPin));
+}
+
+/* Collects unmapped zero-copy pin handles into outPins so caller frees them AFTER releasing coreLock. */
+int unbindAllExternalBuffersLocked(VideoState *s, SessionLease &lease, bool fwQuiesced,
+                                   void **outPins, unsigned *outPinCount) {
+	auto &slots = lease.extSlots;
+	const unsigned active = slots.activeCount();
+	if (!active) return kOk;
+	if (s->quarantineReason && s->coreUp) {
+		slots.leaked += active;
+		return s->quarantineReason;
+	}
+	if (!fwQuiesced && slots.anyInFlight()) return kErrArgument;
+	if (fwQuiesced) slots.markAllIdle();
+	for (unsigned i = 0u; i < slots.window.count && i < zerocopy::kMaxSlots; ++i) {
+		const auto &e = slots.entries[i];
+		if (e.active) {
+			s->smmuPool->unmap(e.iova, e.pages, [](const void *p, size_t n) { cleanToPoc(p, n); });
+		}
+	}
+	dsbSy();
+	if (s->coreUp && !smmuBankSync(s)) {
+		++slots.tlbFailures;
+		slots.leaked += active;
+		s->quarantineReason = kErrSmmu;
+		return kErrSmmu;
+	}
+	for (unsigned i = 0u; i < slots.window.count && i < zerocopy::kMaxSlots; ++i) {
+		void *h = slots.entries[i].active ? slots.entries[i].handle : nullptr;
+		if (slots.entries[i].active) slots.clearSlot(i);
+		if (h && outPins && outPinCount && *outPinCount < zerocopy::kMaxSlots) {
+			outPins[(*outPinCount)++] = h;
+		}
+	}
+	slots.restored += active;
+	return kOk;
+}
+
+NativeOwner *findDecoderLocked(VideoState *s, uint32_t sid) {
+	const int idx = s->sessions.index(sid);
+	return idx < 0 ? nullptr : s->decoders[idx];
+}
+
+int coreFatalErrorLocked(VideoState *s) {
+	if (s->quarantineReason) return s->quarantineReason;
+	if (__atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE) || (s->bridge && s->bridge->watchdogSeen))
+		return kErrWatchdog;
+	if (s->bridge && s->bridge->rep.fsr) return kErrFault;
+	return kOk;
+}
+
+void quarantineCoreLocked(VideoState *s, int rc) {
+	if (!s->quarantineReason) s->quarantineReason = rc;
+	(void)closeIrqGateAndDrain(s);
+	publishSnap(s);
+	WUJI_LOG("BALDUR VPU: core quarantined rc=%d (DMA retained safely)\n", s->quarantineReason);
+}
+
+/* ---- Stage 1 one-shot bring-up thread (baldur-video=1..4) ---- */
 void videoBringupThread(void *arg) {
 	auto *s = static_cast<VideoState *>(arg);
 	const uint32_t lvl = s->reqLevel;
 
-	/* Let audio/ADSP settle first so SCM/RPMh traffic does not contend at early boot. */
 	IOSleep(4000);
 	for (unsigned w = 0u; w < 30u && !wuji_audio_settled(); ++w) {
 		IOSleep(500);
 	}
 
-	/* Level 1: map ONLY GCC + SMMU, run read-only survey, unmap cleanly. */
 	if (!mapWin(s->gcc, BALDUR_GCC_VIDEO_BASE, BALDUR_GCC_VIDEO_SIZE) ||
 	    !mapWin(s->smmu, BALDUR_VIDEO_SMMU_BASE, BALDUR_VIDEO_SMMU_SIZE)) {
 		s->stage = -1;
@@ -1140,7 +1523,6 @@ void videoBringupThread(void *arg) {
 		return;
 	}
 
-	/* For Level >= 3, wait for Data volume & confirm vpu40_2v.mbn exists BEFORE powering clocks/RPMh. */
 	if (lvl >= 3u) {
 		int readyRc = EAGAIN;
 		for (unsigned tries = 0u; tries < 60u; ++tries) {
@@ -1162,9 +1544,8 @@ void videoBringupThread(void *arg) {
 		}
 	}
 
-	/* For Level 4, reserve and configure SMMU BEFORE touching PAS or releasing firmware reset. */
 	if (lvl >= 4u) {
-		const int smmuRc = setupVideoSmmu(s);
+		const int smmuRc = setupVideoSmmu(s, false);
 		if (smmuRc != 0) {
 			s->stage = -4;
 			s->err = smmuRc;
@@ -1174,7 +1555,8 @@ void videoBringupThread(void *arg) {
 			IOExitThread();
 			return;
 		}
-		hfiInitQueues(s->hfi);
+		hfi::initQueues(s->bridge->mem);
+		dsbSy();
 	}
 
 	if (!mapWin(s->videocc, BALDUR_VIDEO_CC_BASE, BALDUR_VIDEO_CC_SIZE) ||
@@ -1192,7 +1574,6 @@ void videoBringupThread(void *arg) {
 	s->ccIo = { s, ccReadCb, ccWriteCb, delayUsCb };
 	s->vpuIo = { s, vpuReadCb, vpuWriteCb, delayUsCb };
 
-	/* Level 2: RPMh + VIDEO_CC 4-PLL/5-GDSC + efuse read. */
 	int rc = videoRpmhVote(s);
 	if (rc) {
 		s->stage = -2;
@@ -1253,16 +1634,12 @@ void videoBringupThread(void *arg) {
 		return;
 	}
 
-	/* Level 3: PAS 9 load + auth + 2-region MP_VIDEO_VAR. */
 	(void)videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_IS_SUPPORTED, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0);
-	WUJI_LOG("BALDUR VPU L3: pas_is_supported(9) x0=%#llx x1=%#llx\n", s->lastScmX0, s->lastScmX1);
-
 	rc = wuji_audio_pas_load(kFwDir, kFwBase, BALDUR_VIDEO_PAS_ID,
 	                         BALDUR_VIDEO_CARVEOUT_PA, BALDUR_VIDEO_CARVEOUT_SIZE);
 	if (rc) {
 		s->stage = -3;
 		s->err = rc;
-		WUJI_LOG("BALDUR VPU L3: pas_load(%s/%s) failed rc=%d\n", kFwDir, kFwName, rc);
 		const bool hwOff = powerDownAll(s);
 		(void)teardownVideoSmmu(s, hwOff);
 		unmapAllWindows(s);
@@ -1271,40 +1648,13 @@ void videoBringupThread(void *arg) {
 		return;
 	}
 	s->pasLoaded = true;
-	rc = videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_AUTH_AND_RESET, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0);
-	if (rc) {
+	if (videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_AUTH_AND_RESET, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0) != 0 ||
+	    videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
+	             BALDUR_CP_REGION1_ID, 0ULL, BALDUR_CP_REGION1_START, BALDUR_CP_REGION1_SIZE) != 0 ||
+	    videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
+	             BALDUR_CP_REGION2_ID, 0ULL, BALDUR_CP_REGION2_START, BALDUR_CP_REGION2_SIZE) != 0) {
 		s->stage = -3;
-		s->err = rc;
-		WUJI_LOG("BALDUR VPU L3: PAS_AUTH_AND_RESET(9) failed rc=%d x0=%#llx x1=%#llx\n",
-		         rc, s->lastScmX0, s->lastScmX1);
-		const bool hwOff = powerDownAll(s);
-		(void)teardownVideoSmmu(s, hwOff);
-		unmapAllWindows(s);
-		publishSnap(s);
-		IOExitThread();
-		return;
-	}
-	rc = videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
-	              BALDUR_CP_REGION1_ID, 0ULL, BALDUR_CP_REGION1_START, BALDUR_CP_REGION1_SIZE);
-	if (rc) {
-		s->stage = -3;
-		s->err = rc;
-		WUJI_LOG("BALDUR VPU L3: MP_VIDEO_VAR(1) failed rc=%d x0=%#llx x1=%#llx\n",
-		         rc, s->lastScmX0, s->lastScmX1);
-		const bool hwOff = powerDownAll(s);
-		(void)teardownVideoSmmu(s, hwOff);
-		unmapAllWindows(s);
-		publishSnap(s);
-		IOExitThread();
-		return;
-	}
-	rc = videoScm(s, BALDUR_SCM_SVC_MP, BALDUR_SCM_MP_VIDEO_VAR, 4u,
-	              BALDUR_CP_REGION2_ID, 0ULL, BALDUR_CP_REGION2_START, BALDUR_CP_REGION2_SIZE);
-	if (rc) {
-		s->stage = -3;
-		s->err = rc;
-		WUJI_LOG("BALDUR VPU L3: MP_VIDEO_VAR(5) failed rc=%d x0=%#llx x1=%#llx\n",
-		         rc, s->lastScmX0, s->lastScmX1);
+		s->err = EIO;
 		const bool hwOff = powerDownAll(s);
 		(void)teardownVideoSmmu(s, hwOff);
 		unmapAllWindows(s);
@@ -1314,7 +1664,6 @@ void videoBringupThread(void *arg) {
 	}
 	s->stage = 3;
 	publishSnap(s);
-	WUJI_LOG("BALDUR VPU L3: PAS 9 + 2-region MP_VIDEO_VAR PASS\n");
 
 	if (lvl == 3u) {
 		const bool ok = powerDownAll(s);
@@ -1328,7 +1677,6 @@ void videoBringupThread(void *arg) {
 		return;
 	}
 
-	/* Level 4: attach SPI 174 (INTID 206), boot VPU, run HFI SYS_INIT + IMAGE_VERSION + PC_PREP. */
 	{
 		uint32_t rb = 0u;
 		uint64_t rtr = 0u;
@@ -1337,10 +1685,7 @@ void videoBringupThread(void *arg) {
 			s->irqAttached = true;
 			baldur_iris_vpu_irq_enable(&s->vpuIo, true);
 		} else {
-			/* Poll fallback: keep VPU IRQ sources masked. */
 			baldur_iris_vpu_irq_enable(&s->vpuIo, false);
-			WUJI_LOG("BALDUR VPU L4: spi_attach(%u) rc=%#x (polling with IRQ masked)\n",
-			         BALDUR_VIDEO_INTID, static_cast<unsigned>(irc));
 		}
 	}
 
@@ -1349,13 +1694,9 @@ void videoBringupThread(void *arg) {
 	                                        BALDUR_VIDEO_IOVA_BASE + BALDUR_HFI_SFR_OFFSET,
 	                                        &s->ctrlStatus);
 	if (bootRc != 0) {
-		const uint32_t cb = (s->smmuPages + s->smmuBank) << s->smmuShift;
-		const uint32_t fsr = rd32(s->smmu, cb + 0x58u);
 		readSfr(s);
 		s->stage = -4;
 		s->err = EIO;
-		WUJI_LOG("BALDUR VPU L4: vpu_boot failed rc=%d ctrl=%#x smmu_fsr=%#x sfr=%s\n",
-		         bootRc, s->ctrlStatus, fsr, s->sfr[0] ? s->sfr : kNone);
 		const bool hwOff = powerDownAll(s);
 		(void)teardownVideoSmmu(s, hwOff);
 		unmapAllWindows(s);
@@ -1367,31 +1708,16 @@ void videoBringupThread(void *arg) {
 	baldur_iris_vpu_prepare_hwmode(&s->vpuIo);
 	(void)baldur_video_cc_hardware_mode(&s->ccIo, &s->cc, true);
 
-	uint32_t *pktBuf = static_cast<uint32_t *>(IOMallocData(BALDUR_HFI_CORE_PKT_BYTES));
-	if (!pktBuf) {
-		s->stage = -4;
-		s->err = ENOMEM;
-		const bool hwOff = powerDownAll(s);
-		(void)teardownVideoSmmu(s, hwOff);
-		unmapAllWindows(s);
-		publishSnap(s);
-		IOExitThread();
-		return;
+	const uint32_t initBytes = hfi::sysInit(s->bridge->tx, s->bridge->ids);
+	int sendRc = s->bridge->send(initBytes, "SYS_INIT");
+	if (sendRc == kOk) {
+		const uint32_t verBytes = hfi::imageVersion(s->bridge->tx, s->bridge->ids);
+		sendRc = s->bridge->send(verBytes, "IMAGE_VERSION");
 	}
 
-	const uint32_t initBytes = hfiBuildSysInit(pktBuf, s->ids);
-	rc = hfiQueueWrite(s->hfi, 0u, pktBuf, initBytes);
-	if (rc == 0) {
-		baldur_iris_vpu_raise(&s->vpuIo);
-		const uint32_t verBytes = hfiBuildImageVersion(pktBuf, s->ids);
-		rc = hfiQueueWrite(s->hfi, 0u, pktBuf, verBytes);
-		if (rc == 0) {
-			baldur_iris_vpu_raise(&s->vpuIo);
-		}
-	}
-
-	bool initDone = false, verDone = false, protoErr = (rc != 0);
-	for (unsigned ms = 0u; ms < 2000u && !protoErr && !(initDone && verDone); ms += 10u) {
+	hfi::Reply rep;
+	bool protoErr = (sendRc != kOk);
+	for (unsigned ms = 0u; ms < 2000u && !protoErr && !(rep.initDone && rep.version); ms += 10u) {
 		if (__atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE)) {
 			protoErr = true;
 			break;
@@ -1399,41 +1725,36 @@ void videoBringupThread(void *arg) {
 		const uint32_t hadIrq = __atomic_exchange_n(&s->irqPending, 0u, __ATOMIC_ACQ_REL);
 		for (unsigned drained = 0u; drained < 64u; ++drained) {
 			uint32_t rxBytes = 0u;
-			const int qrc = hfiQueueRead(s->hfi, 1u, pktBuf, BALDUR_HFI_CORE_PKT_BYTES, &rxBytes);
-			if (qrc == 1) {
-				break; /* empty */
-			}
-			if (qrc < 0 || !parseSysReply(s, pktBuf, rxBytes, initDone, verDone)) {
+			const int qrc = hfi::read(s->bridge->mem, hfi::kMsgq, s->bridge->rx, sizeof(s->bridge->rx),
+			                          &rxBytes, [] { dsbSy(); });
+			if (qrc == 1) break;
+			if (qrc < 0 || !hfi::parse(s->bridge->rx, rxBytes, rep) || rep.sysError || rep.initFailed) {
 				protoErr = true;
 				break;
 			}
 		}
-		drainDebugQueue(s, pktBuf, BALDUR_HFI_CORE_PKT_BYTES);
+		drainDebugQueue(s, s->bridge->rx, sizeof(s->bridge->rx));
 		if (protoErr || __atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE)) {
 			protoErr = true;
 			break;
 		}
-		if (hadIrq && s->irqAttached && !(initDone && verDone)) {
+		if (hadIrq && s->irqAttached && !(rep.initDone && rep.version)) {
 			(void)armcpu_spi_mask(BALDUR_VIDEO_INTID, false);
 		}
-		if (!(initDone && verDone)) {
+		if (!(rep.initDone && rep.version)) {
 			IOSleep(10);
 		}
 	}
 
-	const uint32_t cb = (s->smmuPages + s->smmuBank) << s->smmuShift;
-	const uint32_t fsr = rd32(s->smmu, cb + 0x58u);
-	s->initOk = initDone ? 1u : 0u;
-	s->verOk = verDone ? 1u : 0u;
+	const uint32_t fsr = smmuBankFsr(s);
+	s->initOk = rep.initDone ? 1u : 0u;
+	s->verOk = rep.version ? 1u : 0u;
+	if (rep.version) memcpy(s->fwVersion, rep.text, sizeof(s->fwVersion));
 
-	if (protoErr || !initDone || !verDone || (fsr & kSmmuFsrFault) != 0u) {
+	if (protoErr || !rep.initDone || !rep.version || fsr != 0u) {
 		readSfr(s);
 		s->stage = -4;
-		s->err = (protoErr || (fsr & kSmmuFsrFault)) ? EIO : ETIMEDOUT;
-		WUJI_LOG("BALDUR VPU L4: HFI handshake FAIL init=%u ver=%u wd=%u irq=%u fsr=%#x sfr=%s\n",
-		         s->initOk, s->verOk, __atomic_load_n(&s->wdFault, __ATOMIC_RELAXED),
-		         __atomic_load_n(&s->irqCount, __ATOMIC_RELAXED), fsr, s->sfr[0] ? s->sfr : kNone);
-		IOFreeData(pktBuf, BALDUR_HFI_CORE_PKT_BYTES);
+		s->err = (protoErr || fsr) ? EIO : ETIMEDOUT;
 		const bool hwOff = powerDownAll(s);
 		(void)teardownVideoSmmu(s, hwOff);
 		unmapAllWindows(s);
@@ -1442,14 +1763,8 @@ void videoBringupThread(void *arg) {
 		return;
 	}
 
-	WUJI_LOG("BALDUR VPU L4: HFI SYS_INIT+VERSION PASS (irq=%u fsr=%#x fw='%s')\n",
-	         __atomic_load_n(&s->irqCount, __ATOMIC_RELAXED), fsr, s->fwVersion);
-
-	/* Exercise interframe PC + PC_PREP per Linux iris_vpu_common.c:136-174. */
-	const uint32_t ifpcBytes = hfiBuildIntraFramePc(pktBuf, s->ids);
-	if (hfiQueueWrite(s->hfi, 0u, pktBuf, ifpcBytes) == 0) {
-		baldur_iris_vpu_raise(&s->vpuIo);
-	}
+	const uint32_t ifpcBytes = hfi::interframePowerCollapse(s->bridge->tx, s->bridge->ids);
+	(void)s->bridge->send(ifpcBytes, "INTRA_FRAME_PC");
 	bool pcReady = false;
 	for (unsigned ms = 0u; ms < 500u; ms += 10u) {
 		const enum baldur_iris_pc_state st = baldur_iris_vpu_pc_state(&s->vpuIo);
@@ -1458,10 +1773,8 @@ void videoBringupThread(void *arg) {
 			break;
 		}
 		if (st == BaldurIrisPcPrepare) {
-			const uint32_t pcBytes = hfiBuildPcPrep(pktBuf, s->ids);
-			if (hfiQueueWrite(s->hfi, 0u, pktBuf, pcBytes) == 0) {
-				baldur_iris_vpu_raise(&s->vpuIo);
-			}
+			const uint32_t pcBytes = hfi::pcPrep(s->bridge->tx, s->bridge->ids);
+			(void)s->bridge->send(pcBytes, "PC_PREP");
 			pcReady = baldur_iris_vpu_pc_wait(&s->vpuIo);
 			break;
 		}
@@ -1472,23 +1785,21 @@ void videoBringupThread(void *arg) {
 			s->pcOk = 1u;
 		}
 	}
-	drainDebugQueue(s, pktBuf, BALDUR_HFI_CORE_PKT_BYTES);
-	IOFreeData(pktBuf, BALDUR_HFI_CORE_PKT_BYTES);
+	drainDebugQueue(s, s->bridge->rx, sizeof(s->bridge->rx));
 
-	const uint32_t postFsr = rd32(s->smmu, cb + 0x58u);
+	const uint32_t postFsr = smmuBankFsr(s);
 	const bool hwOff = powerDownAll(s);
 	const bool smmuOff = teardownVideoSmmu(s, hwOff);
 	unmapAllWindows(s);
 
 	const bool allOk = hwOff && smmuOff && s->pcOk != 0u &&
-	                   __atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE) == 0u &&
-	                   (postFsr & kSmmuFsrFault) == 0u;
+	                   __atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE) == 0u && postFsr == 0u;
 	s->stage = allOk ? 4 : -4;
 	s->err = allOk ? 0 : EIO;
 	publishSnap(s);
-	WUJI_LOG("BALDUR VPU L4: %s (init=%u ver=%u pc=%u irq=%u hwOff=%u smmuOff=%u fsr=%#x fw='%s')\n",
+	WUJI_LOG("BALDUR VPU L4: %s (init=%u ver=%u pc=%u irq=%llu hwOff=%u smmuOff=%u fsr=%#x fw='%s')\n",
 	         allOk ? "COMPLETE" : "INCOMPLETE", s->initOk, s->verOk, s->pcOk,
-	         __atomic_load_n(&s->irqCount, __ATOMIC_RELAXED),
+	         (unsigned long long)__atomic_load_n(&s->irqCount, __ATOMIC_RELAXED),
 	         hwOff ? 1u : 0u, smmuOff ? 1u : 0u, postFsr, s->fwVersion);
 	IOExitThread();
 }
@@ -1501,11 +1812,12 @@ int baldurVpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 		snap = s->snap;
 		IOLockUnlock(s->diagLock);
 	}
-	char text[384];
+	char text[448];
 	int n = snprintf(text, sizeof(text), kSysctlFmt,
 	                 snap.reqLevel, snap.stage, snap.err, snap.efuse, snap.ctrlStatus,
-	                 snap.initOk, snap.verOk, snap.pcOk, snap.irqCount, snap.wdFault,
-	                 snap.smmuBank, snap.ccFailStep, snap.ccFailVal,
+	                 snap.initOk, snap.verOk, snap.pcOk, (unsigned long long)snap.irqCount,
+	                 snap.wdFault, snap.smmuBank, snap.ccFailStep, snap.ccFailVal,
+	                 snap.nativeReady, snap.activeSessions, snap.quarantineReason,
 	                 snap.fwVersion[0] ? snap.fwVersion : kNone);
 	if (n < 0) n = 0;
 	if (static_cast<size_t>(n) >= sizeof(text)) n = static_cast<int>(sizeof(text) - 1u);
@@ -1528,9 +1840,16 @@ void registerVpuSysctl() {
 
 }  // namespace
 
+/* ---- Public probe & diagnostics ---- */
 extern "C" void baldur_video_probe(void) {
 	int32_t rawLevel = 0;
-	if (!PE_parse_boot_argn(kBootArg, &rawLevel, sizeof(rawLevel)) || rawLevel < 1 || rawLevel > 4) {
+	int32_t vtEnable = 0;
+	(void)PE_parse_boot_argn(kBootArg, &rawLevel, sizeof(rawLevel));
+	(void)PE_parse_boot_argn(kVtBootArg, &vtEnable, sizeof(vtEnable));
+	if (vtEnable != 0 && rawLevel < 5) {
+		rawLevel = 5;
+	}
+	if (rawLevel < 1 || rawLevel > 5) {
 		return;
 	}
 	if (__atomic_exchange_n(&gProbeStarted, 1u, __ATOMIC_ACQ_REL)) {
@@ -1543,25 +1862,44 @@ extern "C" void baldur_video_probe(void) {
 		return;
 	}
 	s->diagLock = IOLockAlloc();
-	if (!s->diagLock) {
-		IOFreeData(s, sizeof(VideoState));
-		WUJI_LOG("BALDUR VPU: failed to allocate diag lock\n");
+	s->coreLock = IOLockAlloc();
+	s->eventLock = IOLockAlloc();
+	s->bridge = static_cast<CoreBridge *>(IOMallocZeroData(sizeof(CoreBridge)));
+	if (rawLevel == 5) {
+		s->arenaIova = static_cast<vsmmu::IovaSpace<BALDUR_VIDEO_ARENA_BASE, BALDUR_VIDEO_IOVA_LIMIT> *>(
+			IOMallocZeroData(sizeof(*s->arenaIova)));
+		s->zcIova = static_cast<vsmmu::IovaSpace<BALDUR_VIDEO_ZEROCOPY_BASE, BALDUR_VIDEO_ZEROCOPY_END> *>(
+			IOMallocZeroData(sizeof(*s->zcIova)));
+	}
+	if (!s->diagLock || !s->coreLock || !s->eventLock || !s->bridge ||
+	    (rawLevel == 5 && (!s->arenaIova || !s->zcIova))) {
+		WUJI_LOG("BALDUR VPU: failed to allocate locks/bridge\n");
 		return;
 	}
+	s->bridge->vs = s;
 	s->reqLevel = static_cast<uint32_t>(rawLevel);
 	s->smmuBank = 0xffffffffu;
 	for (unsigned k = 0u; k < BALDUR_VIDEO_SID_COUNT; ++k) {
 		s->smmuSlots[k] = 0xffffffffu;
 	}
+	if (rawLevel == 5) {
+		s->nativeMode = true;
+		__atomic_store_n(&s->nativeReady, 1u, __ATOMIC_RELEASE);
+	}
 	publishSnap(s);
 	__atomic_store_n(&gVid, s, __ATOMIC_RELEASE);
 	registerVpuSysctl();
 
-	if (!IOCreateThread(videoBringupThread, s)) {
-		s->stage = -1;
-		s->err = ENOMEM;
-		publishSnap(s);
-		WUJI_LOG("BALDUR VPU: failed to create bring-up thread\n");
+	if (rawLevel <= 4) {
+		if (!IOCreateThread(videoBringupThread, s)) {
+			s->stage = -1;
+			s->err = ENOMEM;
+			publishSnap(s);
+			WUJI_LOG("BALDUR VPU: failed to create bring-up thread\n");
+		}
+	} else {
+		WUJI_LOG("BALDUR VPU: VPU 4.0 native decode engine armed (on-demand core, pipes=%u)\n",
+		         caps::kNumVppPipes);
 	}
 }
 
@@ -1577,4 +1915,746 @@ extern "C" bool baldur_video_diag(int32_t *outStage, int32_t *outErr, uint32_t *
 	if (outInit) *outInit = s->snap.initOk;
 	IOLockUnlock(s->diagLock);
 	return true;
+}
+
+/* ---- Native Decode C ABI (BaldurVideoNative.h) ---- */
+extern "C" bool baldur_video_native_ready(void) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	return s && s->nativeMode && s->coreLock &&
+	       __atomic_load_n(&s->nativeReady, __ATOMIC_ACQUIRE) != 0u &&
+	       s->quarantineReason == 0;
+}
+
+extern "C" int baldur_video_native_open(uint32_t *sessionId) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!baldur_video_native_ready() || !s || !sessionId) return -45;
+	IOLockLock(s->coreLock);
+	const int rc = s->quarantineReason ? -45 : s->sessions.acquire(sessionId);
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *format) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!baldur_video_native_ready() || !s || !format || !codec::nativeAdmitted(*format)) return -22;
+
+	IOLockLock(s->coreLock);
+	if (s->quarantineReason) {
+		IOLockUnlock(s->coreLock);
+		return -45;
+	}
+	const int index = s->sessions.index(sid);
+	if (index < 0 || s->decoders[index]) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+
+	auto *owner = static_cast<NativeOwner *>(IOMallocZeroData(sizeof(NativeOwner)));
+	if (!owner) {
+		IOLockUnlock(s->coreLock);
+		return kErrNoMemory;
+	}
+	new (owner) NativeOwner();
+	owner->tx.bind(*s->bridge, owner->lease.layout);
+	owner->tx.history = &owner->history;
+	owner->tx.streaming = true;
+	owner->tx.sessionId = sid;
+	owner->tx.initialRawCount = 0u;
+	owner->config = *format;
+	s->decoders[index] = owner;
+
+	const uint32_t align = format->codecAlign();
+	const uint32_t codedWidth = caps::codedAlignUp(format->s.codedWidth, align);
+	const uint32_t codedHeight = caps::codedAlignUp(format->s.codedHeight, align);
+	const auto *ccaps = caps::findById(format->codec());
+
+	auto &d = owner->lease.demand;
+	d.kind = format->format();
+	d.kindLimit = ccaps ? ccaps->maxSessions : vload::kMaxSessions;
+	d.mbpf = vload::mbpf(codedWidth, codedHeight);
+	d.fps = vload::kMaximumFps;
+	d.decoder = true;
+
+	int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight,
+	                                       format->depth, format->dpbFrames())
+	             ? kOk : kErrNoMemory;
+	if (rc == kOk) {
+		owner->tx.activeWidth = format->s.width;
+		owner->tx.activeHeight = format->s.height;
+		d.stage = owner->tx.hfiStageValue();
+		if (s->budget.admit(d) != vload::Admit::Ok || !s->budget.add(&d)) {
+			rc = kErrBusy;
+		} else {
+			owner->lease.admitted = true;
+		}
+	}
+	if (rc == kOk) {
+		rc = ensureCoreUpLocked(s);
+	}
+	if (rc == kOk && !allocAndMapArenaLocked(s, owner->lease)) {
+		rc = s->quarantineReason ? s->quarantineReason : kErrBusy;
+	}
+
+	owner->cleanReject = (!s->coreUp || rc == kErrBusy || rc == kErrNoMemory) && !s->quarantineReason;
+	owner->prepared = (rc == kOk);
+	if (rc == kOk) {
+		owner->tx.psc = session::Psc{};
+		owner->tx.r = session::Result{};
+		owner->tx.expectedPoc = format->s.pocType;
+		owner->tx.expectedProfile = format->hfiProfile();
+		owner->tx.expectedLevel = format->hfiLevel();
+		owner->tx.expectedDepth = format->depth;
+		owner->tx.expectedTier = format->hfiTier();
+		owner->tx.psc.poc = owner->tx.expectedPoc;
+		owner->tx.psc.profile = owner->tx.expectedProfile;
+		owner->tx.psc.level = owner->tx.expectedLevel;
+		owner->tx.psc.depth = (format->depth << 16) | format->depth;
+		owner->tx.psc.tier = owner->tx.expectedTier;
+		owner->tx.psc.n = ccaps ? ccaps->defaultMinOutput : 4u;
+		owner->tx.psc.resolution = (codedWidth << 16) | codedHeight;
+		owner->tx.psc.crop[0] = (format->s.left << 16) | format->s.top;
+		owner->tx.psc.crop[1] = ((format->s.right + codedWidth - format->s.codedWidth) << 16) |
+		                        (format->s.bottom + codedHeight - format->s.codedHeight);
+		owner->tx.psc.color = format->s.color;
+		owner->tx.initialPsc = owner->tx.psc;
+		owner->attempted = true;
+		rc = owner->tx.prepareInput();
+	}
+	if (rc != kOk && !owner->cleanReject) {
+		owner->error = rc;
+	}
+	publishSnap(s);
+	IOLockUnlock(s->coreLock);
+	return rc == kErrBusy ? -16 : rc;
+}
+
+extern "C" int baldur_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size,
+                                          uint64_t token, const codec::Config *format) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	codec::Picture pic;
+	if (!baldur_video_native_ready() || !s || !format || !codec::nativeAdmitted(*format) ||
+	    !codec::normalized(bytes, size, *format, &pic))
+		return -22;
+
+	const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
+	IOLockLock(s->coreLock);
+	if (s->quarantineReason || !s->coreUp) {
+		const int qrc = s->quarantineReason ? s->quarantineReason : -45;
+		IOLockUnlock(s->coreLock);
+		return qrc;
+	}
+	NativeOwner *owner = findDecoderLocked(s, sid);
+	if (!owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
+	    size > owner->lease.layout.inputBytes()) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	owner->lease.demand.queued(nowUs(), size);
+	int rc = 0;
+	if (!owner->tx.r.etb) {
+		if (!owner->tx.nativeInput(sid, bytes, size, token, expectNoShow)) {
+			IOLockUnlock(s->coreLock);
+			return -22;
+		}
+		rc = owner->tx.transaction();
+		if (rc == 0) s->sessions.start(sid);
+		else owner->error = rc;
+	} else {
+		rc = owner->tx.streamSubmit(bytes, size, token, expectNoShow);
+	}
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!frame || !s || !s->coreLock) return -22;
+
+	IOLockLock(s->coreLock);
+	if (s->quarantineReason) {
+		const int qrc = s->quarantineReason;
+		IOLockUnlock(s->coreLock);
+		return qrc;
+	}
+	NativeOwner *owner = findDecoderLocked(s, sid);
+	if (!owner) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	if (__atomic_load_n(&s->irqStormed, __ATOMIC_ACQUIRE) &&
+	    !__atomic_exchange_n(&s->irqStormLogged, 1u, __ATOMIC_ACQ_REL)) {
+		WUJI_LOG("BALDUR VPU: SPI %u storm detected (count=%llu); line masked\n",
+		         BALDUR_VIDEO_SPI, (unsigned long long)__atomic_load_n(&s->irqCount, __ATOMIC_RELAXED));
+	}
+
+	const unsigned deliveredBefore = s->bridge->router.delivered;
+	const int rc = owner->tx.pump();
+	const bool wakeOthers = (s->bridge->router.delivered != deliveredBefore);
+	bool moreMsgs = false;
+	if (s->bridge->mem.uc) {
+		const uint32_t h = hfi::qhdr(hfi::kMsgq);
+		moreMsgs = s->bridge->mem.ld(h + hfi::kQRead) != s->bridge->mem.ld(h + hfi::kQWrite);
+	}
+	if (rc != 0) {
+		IOLockUnlock(s->coreLock);
+		if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
+		return rc;
+	}
+	if (frame->hasFrame()) {
+		IOLockUnlock(s->coreLock);
+		if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
+		return 1;
+	}
+
+	session::Session<CoreBridge>::OutputFrame f;
+	if (!owner->tx.popOutput(f)) {
+		IOLockUnlock(s->coreLock);
+		if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
+		return 1;
+	}
+	if (f.index == ~0u) {
+		frame->memory = nullptr;
+		frame->cpu = nullptr;
+		frame->length = 0u;
+		frame->iova = 0u;
+		frame->token = f.token;
+		frame->index = ~0u;
+		frame->noOutput = true;
+		frame->zeroCopySlot = -1;
+		frame->layout = native::Layout{};
+		frame->layout.codec = owner->config.format();
+		frame->layout.bitdepth = owner->config.depth;
+		frame->layout.format = owner->config.pixelFormat();
+		IOLockUnlock(s->coreLock);
+		if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
+		return 0;
+	}
+
+	auto *b = owner->lease.layout.find(session::Raw, f.index);
+	if (!b || b->queued || b->pendingRelease || b->readonly || owner->loanActive[f.index]) {
+		IOLockUnlock(s->coreLock);
+		return kErrHfi;
+	}
+	IOMemoryDescriptor *loan = nullptr;
+	if (f.zeroCopySlot < 0) {
+		loan = IOSubMemoryDescriptor::withSubRange(owner->lease.arena.mem, b->off, b->size, kIODirectionInOut);
+		if (!loan) {
+			IOLockUnlock(s->coreLock);
+			return kErrNoMemory;
+		}
+	}
+	owner->loans[f.index] = loan;
+	owner->loanActive[f.index] = true;
+	frame->memory = loan;
+	frame->cpu = loan ? (owner->lease.layout.cpu + b->off) : nullptr;
+	frame->length = b->size;
+	frame->iova = b->iova();
+	frame->token = f.token;
+	frame->index = f.index;
+	frame->zeroCopySlot = f.zeroCopySlot;
+	const auto &l = owner->lease.layout;
+	const auto &psc = owner->tx.psc;
+	const uint32_t pixelBytes = owner->config.depth == 10u ? 2u : 1u;
+	frame->layout.width = owner->config.s.width;
+	frame->layout.height = owner->config.s.height;
+	frame->layout.codedWidth = l.geo.width;
+	frame->layout.codedHeight = l.geo.height;
+	frame->layout.cropLeft = psc.crop[0] >> 16;
+	frame->layout.cropTop = psc.crop[0] & 65535u;
+	frame->layout.stride = l.geo.stride;
+	frame->layout.scanlines = l.geo.scanlines;
+	frame->layout.yOffset = frame->layout.cropTop * l.geo.stride + frame->layout.cropLeft * pixelBytes;
+	frame->layout.uvOffset = l.uvOffset() + (frame->layout.cropTop / 2u) * l.geo.stride + frame->layout.cropLeft * pixelBytes;
+	frame->layout.bytes = l.rawBytes();
+	frame->layout.codec = owner->config.format();
+	frame->layout.bitdepth = owner->config.depth;
+	frame->layout.format = owner->config.pixelFormat();
+	frame->layout.rawCount = owner->tx.rawQueueCount();
+	frame->noOutput = (f.bytes == 0u);
+	IOLockUnlock(s->coreLock);
+	if (wakeOthers || moreMsgs) wakeEventWaitersFromThread(s);
+	return 0;
+}
+
+extern "C" bool baldur_video_native_layout(uint32_t sid, native::Layout *out) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!out || !s || !s->coreLock) return false;
+	IOLockLock(s->coreLock);
+	NativeOwner *owner = findDecoderLocked(s, sid);
+	if (!owner || !owner->tx.rawStarted) {
+		IOLockUnlock(s->coreLock);
+		return false;
+	}
+	const auto &l = owner->lease.layout;
+	const auto &psc = owner->tx.psc;
+	const uint32_t pixelBytes = owner->config.depth == 10u ? 2u : 1u;
+	out->width = owner->config.s.width;
+	out->height = owner->config.s.height;
+	out->codedWidth = l.geo.width;
+	out->codedHeight = l.geo.height;
+	out->cropLeft = psc.crop[0] >> 16;
+	out->cropTop = psc.crop[0] & 65535u;
+	out->stride = l.geo.stride;
+	out->scanlines = l.geo.scanlines;
+	out->yOffset = out->cropTop * out->stride + out->cropLeft * pixelBytes;
+	out->uvOffset = l.uvOffset() + (out->cropTop / 2u) * out->stride + out->cropLeft * pixelBytes;
+	out->bytes = l.rawBytes();
+	out->codec = owner->config.format();
+	out->bitdepth = owner->config.depth;
+	out->format = owner->config.pixelFormat();
+	out->rawCount = owner->tx.rawQueueCount();
+	IOLockUnlock(s->coreLock);
+	return true;
+}
+
+extern "C" bool baldur_video_native_zerocopy_init(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock || !s->zcIova) return false;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	if (!o || !o->tx.rawStarted || !s->coreUp || s->quarantineReason) {
+		IOLockUnlock(s->coreLock);
+		return false;
+	}
+	if (!o->lease.extSlots.window.count) {
+		const uint32_t bufBytes = o->lease.layout.rawBytes();
+		const uint64_t stride = (static_cast<uint64_t>(bufBytes) + 4095ull) & ~4095ull;
+		if (bufBytes && stride) {
+			unsigned want = o->tx.rawQueueCount() + stream::Credits;
+			if (want > zerocopy::kMaxSlots) want = zerocopy::kMaxSlots;
+			constexpr uint64_t kMinFloorBytes = 16ull << 20;
+			while (want > 0u) {
+				const uint64_t total = stride * want;
+				if (total <= vsmmu::kZeroCopyBytes) {
+					const uint32_t base = s->zcIova->take(static_cast<uint32_t>(total));
+					if (base) {
+						if (o->lease.extSlots.configure(bufBytes, base, static_cast<uint32_t>(total))) {
+							break;
+						}
+						s->zcIova->give(base, static_cast<uint32_t>(total));
+					}
+				}
+				if (want <= 1u) break;
+				unsigned next = want / 2u;
+				if (stride * next < kMinFloorBytes && total > kMinFloorBytes) {
+					const unsigned floorSlots = static_cast<unsigned>(kMinFloorBytes / stride);
+					if (floorSlots > next && floorSlots < want) next = floorSlots;
+				}
+				want = next;
+			}
+		}
+	}
+	const bool ok = (o->lease.extSlots.window.count > 0u);
+	IOLockUnlock(s->coreLock);
+	return ok;
+}
+
+extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor *md, uint64_t offset,
+                                                 uint32_t bytes, uint32_t *outIova, int *outSlot) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock || !md || !bytes || (bytes & 4095u) || (offset & 4095u) || !outIova || !outSlot)
+		return -22;
+
+	{
+		IOLockLock(s->coreLock);
+		NativeOwner *o = findDecoderLocked(s, sid);
+		if (!o) {
+			IOLockUnlock(s->coreLock);
+			return -22;
+		}
+		if (s->quarantineReason || !s->coreUp) {
+			const int rc = s->quarantineReason ? s->quarantineReason : kErrNoMemory;
+			IOLockUnlock(s->coreLock);
+			return rc;
+		}
+		uint32_t hitIova = 0u;
+		const int slot = o->lease.extSlots.tryHit(md, offset, bytes, &hitIova);
+		IOLockUnlock(s->coreLock);
+		if (slot >= 0) {
+			*outIova = hitIova;
+			*outSlot = slot;
+			return 0;
+		}
+		if (slot == -2) return 1;
+	}
+
+	if (offset > md->getLength() || bytes > md->getLength() - offset) return -22;
+	if (md->prepare() != kIOReturnSuccess) return kErrNoMemory;
+	const unsigned pageCount = bytes / 4096u;
+	uint64_t *pages = static_cast<uint64_t *>(IOMallocZeroData(static_cast<uint64_t>(pageCount) * sizeof(uint64_t)));
+	if (!pages) {
+		md->complete();
+		return kErrNoMemory;
+	}
+	bool ok = true;
+	for (unsigned i = 0u; ok && i < pageCount;) {
+		IOByteCount seg = 0;
+		const uint64_t pa = md->getPhysicalSegment(offset + 4096ull * i, &seg, kIOMemoryMapperNone);
+		if (seg < 4096u || (pa & 4095ull)) { ok = false; break; }
+		unsigned run = static_cast<unsigned>(seg / 4096u);
+		if (run > pageCount - i) run = pageCount - i;
+		for (unsigned k = 0u; k < run; ++k) {
+			const uint64_t p = pa + 4096ull * k;
+			if (!pmap_valid_address(p) || !s->smmuPool->validPa(p)) { ok = false; break; }
+			pages[i + k] = p;
+		}
+		i += run;
+	}
+	auto *pin = ok ? static_cast<ZeroCopyPin *>(IOMallocZeroData(sizeof(ZeroCopyPin))) : nullptr;
+	if (!ok || !pin) {
+		IOFreeData(pages, static_cast<uint64_t>(pageCount) * sizeof(uint64_t));
+		if (pin) IOFreeData(pin, sizeof(ZeroCopyPin));
+		md->complete();
+		return ok ? kErrNoMemory : -22;
+	}
+	md->retain();
+	pin->md = md;
+
+	void *evictedPin = nullptr;
+	bool handleOwned = false;
+	int rc = kErrNoMemory;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	if (!o) {
+		rc = -22;
+	} else if (s->quarantineReason || !s->coreUp) {
+		rc = s->quarantineReason ? s->quarantineReason : kErrNoMemory;
+	} else {
+		auto &extSlots = o->lease.extSlots;
+		const auto res = extSlots.planBind(md, bytes);
+		if (res.status == zerocopy::ReserveStatus::Full) {
+			rc = kErrNoMemory;
+		} else if (res.status == zerocopy::ReserveStatus::Busy) {
+			rc = 1;
+		} else if (res.status == zerocopy::ReserveStatus::Invalid || res.slot < 0) {
+			rc = kErrArgument;
+		} else {
+			bool evictOk = true;
+			if (res.status == zerocopy::ReserveStatus::Evict) {
+				s->smmuPool->unmap(res.evictedIova, res.evictedPages,
+				                   [](const void *p, size_t n) { cleanToPoc(p, n); });
+				dsbSy();
+				if (!smmuBankSync(s)) {
+					++extSlots.tlbFailures;
+					s->quarantineReason = kErrSmmu;
+					rc = kErrSmmu;
+					evictOk = false;
+				} else {
+					extSlots.clearSlot(static_cast<unsigned>(res.slot));
+					++extSlots.evictions;
+					++extSlots.restored;
+					evictedPin = res.evictedHandle;
+				}
+			}
+			if (evictOk) {
+				const uint32_t slotIova = extSlots.window.slotIova(static_cast<unsigned>(res.slot));
+				bool mappedOk = true;
+				unsigned mappedCount = 0u;
+				for (; mappedCount < pageCount; ++mappedCount) {
+					if (!s->smmuPool->map(slotIova + 4096u * mappedCount, pages[mappedCount],
+					                      [](const void *p, size_t n) { cleanToPoc(p, n); })) {
+						mappedOk = false;
+						break;
+					}
+				}
+				if (!mappedOk && !mappedCount) {
+					rc = kErrNoMemory;
+				} else {
+					bool walkOk = mappedOk;
+					for (unsigned i = 0u; walkOk && i < pageCount; ++i)
+						if (s->smmuPool->walk(slotIova + 4096u * i) != pages[i]) walkOk = false;
+					dsbSy();
+					if (!mappedOk || !walkOk || !smmuBankSync(s)) {
+						if (mappedOk && walkOk) ++extSlots.tlbFailures;
+						extSlots.commit(static_cast<unsigned>(res.slot), md, offset, bytes, mappedCount, pin);
+						handleOwned = true;
+						s->quarantineReason = kErrSmmu;
+						rc = kErrSmmu;
+					} else {
+						extSlots.commit(static_cast<unsigned>(res.slot), md, offset, bytes, pageCount, pin);
+						handleOwned = true;
+						*outIova = slotIova;
+						*outSlot = res.slot;
+						rc = kOk;
+					}
+				}
+			}
+		}
+	}
+	IOLockUnlock(s->coreLock);
+	IOFreeData(pages, static_cast<uint64_t>(pageCount) * sizeof(uint64_t));
+	if (evictedPin) {
+		freeZeroCopyPin(evictedPin);
+	}
+	if (rc && !handleOwned) {
+		freeZeroCopyPin(pin);
+	}
+	return rc;
+}
+
+extern "C" void baldur_video_native_zerocopy_release_inflight(uint32_t sid, int slot) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock || slot < 0) return;
+	IOLockLock(s->coreLock);
+	if (NativeOwner *o = findDecoderLocked(s, sid)) {
+		(void)o->lease.extSlots.releaseInFlight(static_cast<unsigned>(slot));
+	}
+	IOLockUnlock(s->coreLock);
+}
+
+extern "C" int baldur_video_native_raw_free_index(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return -22;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	const int rc = o ? o->tx.findFreeRaw() : -22;
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t extIova, int extSlot) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock || index >= stream::Raws) return -22;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	const int rc = o ? o->tx.requeueRaw(index, extIova, extSlot) : -22;
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
+                                                     uint32_t nextExtIova, int nextSlot, bool requeue) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!frame || !s || !s->coreLock) return -22;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	if (!o) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	if (frame->index == ~0u && !frame->memory && frame->noOutput) {
+		const uint64_t tok = frame->token;
+		*frame = native::Frame{};
+		const int rc = o->tx.ledger.retire(tok) ? 0 : -22;
+		IOLockUnlock(s->coreLock);
+		return rc;
+	}
+	if (!frame->hasFrame() || frame->index >= stream::Raws ||
+	    !o->loanActive[frame->index] || o->loans[frame->index] != frame->memory) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	const uint32_t index = frame->index;
+	const uint64_t tok = frame->token;
+	const int oldSlot = frame->zeroCopySlot;
+	if (o->loans[index]) {
+		o->loans[index]->release();
+		o->loans[index] = nullptr;
+	}
+	o->loanActive[index] = false;
+	*frame = native::Frame{};
+	if (oldSlot >= 0 && (!requeue || oldSlot != nextSlot)) {
+		(void)o->lease.extSlots.releaseInFlight(static_cast<unsigned>(oldSlot));
+	}
+	const int rc = o->tx.releaseOutput(index, tok, nextExtIova, nextSlot, requeue);
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_frame_release(uint32_t sid, native::Frame *frame) {
+	return baldur_video_native_frame_release_ext(sid, frame, 0u, -1, true);
+}
+
+extern "C" void baldur_video_native_cancel(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return;
+	IOLockLock(s->coreLock);
+	if (NativeOwner *o = findDecoderLocked(s, sid)) {
+		o->tx.cleanup = true;
+	}
+	IOLockUnlock(s->coreLock);
+}
+
+extern "C" int baldur_video_native_drain(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return -22;
+	IOLockLock(s->coreLock);
+	if (s->sessions.index(sid) < 0) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	NativeOwner *o = findDecoderLocked(s, sid);
+	const int rc = o ? o->tx.beginDrain() : 0;
+	IOLockUnlock(s->coreLock);
+	return rc;
+}
+
+extern "C" int baldur_video_native_drain_status(uint32_t sid, uint64_t *noOutputToken) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return -22;
+	IOLockLock(s->coreLock);
+	if (s->sessions.index(sid) < 0) {
+		IOLockUnlock(s->coreLock);
+		return -22;
+	}
+	NativeOwner *o = findDecoderLocked(s, sid);
+	if (!o) {
+		IOLockUnlock(s->coreLock);
+		return 1;
+	}
+	const int status = o->tx.drainStatus();
+	if (status != 2) {
+		IOLockUnlock(s->coreLock);
+		return status;
+	}
+	if (o->tx.outputCount || !o->tx.ledger.loansEmpty()) {
+		IOLockUnlock(s->coreLock);
+		return 0;
+	}
+	for (auto &f : o->tx.ledger.frames) {
+		if (f.phase == stream::Phase::Submitted) {
+			if (!noOutputToken) {
+				IOLockUnlock(s->coreLock);
+				return -22;
+			}
+			*noOutputToken = f.token;
+			const int rc = o->tx.retireNoOutput(f.token) ? kErrHfi : 2;
+			IOLockUnlock(s->coreLock);
+			return rc;
+		}
+	}
+	IOLockUnlock(s->coreLock);
+	return 0;
+}
+
+extern "C" int baldur_video_native_close(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return -45;
+	IOLockLock(s->coreLock);
+	const int index = s->sessions.index(sid);
+	NativeOwner *owner = index < 0 ? nullptr : s->decoders[index];
+	bool loans = false;
+	if (owner) {
+		for (unsigned i = 0u; i < stream::Raws; ++i)
+			loans |= (owner->loans[i] != nullptr || owner->loanActive[i]);
+	}
+	const int start = s->sessions.closing(sid, loans);
+	if (start) {
+		IOLockUnlock(s->coreLock);
+		return start;
+	}
+	int rc = 0;
+	void *pinsToFree[zerocopy::kMaxSlots] = {};
+	unsigned pinCount = 0u;
+	if (owner) {
+		const int coreRc = coreFatalErrorLocked(s);
+		const int sessRc = owner->error ? owner->error : owner->tx.r.error;
+		if (!coreRc && owner->cleanReject && !owner->attempted) {
+			rc = 0;
+		} else if (!coreRc && !sessRc && owner->attempted) {
+			owner->tx.ledger.cancel();
+			rc = owner->tx.shutdown(true, false);
+		} else if (!coreRc && sessRc && owner->prepared && owner->attempted && owner->tx.sessionRecoverable()) {
+			owner->tx.ledger.cancel();
+			const int closeRc = owner->tx.shutdown(true, true);
+			if (!closeRc && (!owner->tx.openSent || owner->tx.r.closed) && !owner->tx.coreFatal &&
+			    !coreFatalErrorLocked(s)) {
+				rc = 0;
+			} else {
+				rc = closeRc ? closeRc : sessRc;
+			}
+		} else {
+			rc = coreRc ? coreRc : sessRc;
+		}
+		if (rc) {
+			quarantineCoreLocked(s, rc);
+		}
+		const bool fwQuiesced = !s->coreUp || !owner->tx.rawStarted || owner->tx.r.stopRaw || owner->tx.r.closed;
+		if (!s->quarantineReason || !s->coreUp) {
+			const int zcRc = unbindAllExternalBuffersLocked(s, owner->lease, fwQuiesced, pinsToFree, &pinCount);
+			if (zcRc && !rc) {
+				rc = zcRc;
+				quarantineCoreLocked(s, rc);
+			}
+		} else {
+			owner->lease.extSlots.leaked += owner->lease.extSlots.activeCount();
+		}
+		if (!rc) {
+			if (owner->lease.admitted) {
+				s->budget.remove(&owner->lease.demand);
+				owner->lease.admitted = false;
+			}
+			if (owner->lease.extSlots.window.count) {
+				s->zcIova->give(owner->lease.extSlots.window.base, owner->lease.extSlots.window.size);
+				owner->lease.extSlots = zerocopy::Slots{};
+			}
+			rc = unmapAndFreeArenaLocked(s, owner->lease);
+			if (rc) quarantineCoreLocked(s, rc);
+		}
+		if (!rc) {
+			owner->tx.detach();
+			owner->~NativeOwner();
+			IOFreeData(owner, sizeof(NativeOwner));
+			s->decoders[index] = nullptr;
+		}
+	}
+	s->sessions.closed(sid, rc != 0);
+	publishSnap(s);
+	IOLockUnlock(s->coreLock);
+	for (unsigned i = 0u; i < pinCount; ++i) {
+		freeZeroCopyPin(pinsToFree[i]);
+	}
+	return rc;
+}
+
+extern "C" uint32_t baldur_video_native_event_seq(void) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	return s ? __atomic_load_n(&s->eventGen, __ATOMIC_SEQ_CST) : 0u;
+}
+
+extern "C" void baldur_video_native_wake(void) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (s) wakeEventWaitersFromThread(s);
+}
+
+extern "C" int baldur_video_native_wait(uint32_t seen, uint64_t deadlineUs) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->eventLock) return 2;
+	if (__atomic_load_n(&s->eventGen, __ATOMIC_SEQ_CST) != seen) return 0;
+
+	const uint64_t startUs = nowUs();
+	if (deadlineUs != UINT64_MAX && startUs >= deadlineUs) return 3;
+	const uint64_t targetUs = (deadlineUs == UINT64_MAX) ? (startUs + 60000000ull) : deadlineUs;
+
+	IOLockLock(s->eventLock);
+	while (__atomic_load_n(&s->eventGen, __ATOMIC_SEQ_CST) == seen) {
+		const uint64_t curUs = nowUs();
+		if (curUs >= targetUs) break;
+		/* Chunk sleep at 5 ms so instantaneous SPI 174 IOLockWakeup wakes immediately
+		 * while guaranteeing immunity to lockless ISR edge races. */
+		uint64_t stepUs = targetUs - curUs;
+		if (stepUs > 5000ull) stepUs = 5000ull;
+		uint64_t deltaAbs = 0;
+		nanoseconds_to_absolutetime(stepUs * 1000ull, &deltaAbs);
+		const AbsoluteTime wakeDeadline = mach_absolute_time() + deltaAbs;
+		(void)IOLockSleepDeadline(s->eventLock, &s->eventGen, wakeDeadline, THREAD_UNINT);
+	}
+	const bool signaled = __atomic_load_n(&s->eventGen, __ATOMIC_SEQ_CST) != seen;
+	IOLockUnlock(s->eventLock);
+	return signaled ? 1 : 2;
+}
+
+extern "C" uint64_t baldur_video_native_deadline_us(uint32_t sid) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	if (!s || !s->coreLock) return UINT64_MAX;
+	IOLockLock(s->coreLock);
+	NativeOwner *o = findDecoderLocked(s, sid);
+	const uint64_t dl = o ? o->tx.deadline : UINT64_MAX;
+	IOLockUnlock(s->coreLock);
+	return dl;
+}
+
+extern "C" uint64_t baldur_video_native_irq_count(void) {
+	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
+	return s ? __atomic_load_n(&s->irqCount, __ATOMIC_RELAXED) : 0ull;
 }

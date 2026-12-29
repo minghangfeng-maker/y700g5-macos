@@ -1189,6 +1189,160 @@ def check_m12b_sdam_and_esp(root: Path, errors: list[str]) -> None:
     print("m12b: PMIC SDAM2 switch, BaldurControl, LUN 0 ESP partitioner/packer & data-seed checks ran")
 
 
+def check_m13_video_vt(root: Path, errors: list[str]) -> None:
+    """M13 invariants: 19-KPI BaldurIosurfaceResolver, VT paravirt frontend, XNU 0017 sandbox patch, and VideoService plug-in."""
+    series_path = root / "patches/xnu/core/series"
+    if series_path.is_file():
+        series_lines = [l.strip() for l in read_text(series_path).splitlines() if l.strip() and not l.strip().startswith("#")]
+        if "0017-baldur-video-vt-sandbox.patch" not in series_lines:
+            errors.append("patches/xnu/core/series missing 0017-baldur-video-vt-sandbox.patch")
+    patch_path = root / "patches/xnu/core/0017-baldur-video-vt-sandbox.patch"
+    if not patch_path.is_file():
+        errors.append("Missing M13 XNU sandbox patch: patches/xnu/core/0017-baldur-video-vt-sandbox.patch")
+    else:
+        ptext = read_text(patch_path)
+        for needle in (
+            "AppleVideoToolboxParavirtualizationDriver",
+            "native_video_vt_open_grant",
+            "native_gpu_addon_parents",
+            '"/Library/"',
+            "/Library/Video/Plug-Ins",
+            "SF_RESTRICTED",
+        ):
+            if needle not in ptext:
+                errors.append(f"0017-baldur-video-vt-sandbox.patch missing required token {needle!r}")
+        # Verify IOUserClient.cpp uses dedicated native_video_vt_open_grant (NOT modifying native_sandbox_grant
+        # to return true for VT, which would bypass is_io_registry_entry_set_properties).
+        m_iouc = re.search(
+            r"diff --git a/iokit/Kernel/IOUserClient\.cpp.*?(?=^diff --git |\Z)",
+            ptext,
+            re.DOTALL | re.MULTILINE,
+        )
+        if not m_iouc:
+            errors.append("0017-baldur-video-vt-sandbox.patch missing iokit/Kernel/IOUserClient.cpp hunk")
+        else:
+            iouc_diff = m_iouc.group(0)
+            if "native_video_vt_open_grant(IOService" not in iouc_diff:
+                errors.append("0017 IOUserClient.cpp hunk must define dedicated native_video_vt_open_grant()")
+            if "!native_video_vt_open_grant(service)" not in iouc_diff:
+                errors.append("0017 IOUserClient.cpp hunk must check !native_video_vt_open_grant(service) at open")
+            if re.search(r"^\+.*return true;", iouc_diff, re.MULTILINE):
+                errors.append("0017 IOUserClient.cpp hunk must NOT add early 'return true;' inside native_sandbox_grant()")
+            if "is_io_registry_entry_set_properties" in iouc_diff and "native_video_vt_open_grant" in iouc_diff.split("is_io_registry_entry_set_properties")[0]:
+                # Only allow mention in the comment above native_video_vt_open_grant, never in a hunk header for set_properties.
+                if re.search(r"^@@.*is_io_registry_entry_set_properties", iouc_diff, re.MULTILINE):
+                    errors.append("0017 IOUserClient.cpp hunk must NOT touch is_io_registry_entry_set_properties()")
+            if "io_filter_resolver" in iouc_diff:
+                errors.append("0017 IOUserClient.cpp hunk must NOT bypass io_filter_resolver")
+        m_kexec = re.search(
+            r"diff --git a/bsd/kern/kern_exec\.c.*?(?=^diff --git |\Z)",
+            ptext,
+            re.DOTALL | re.MULTILINE,
+        )
+        if not m_kexec or "native_gpu_addon_parents" not in m_kexec.group(0) or '"/Library/"' not in m_kexec.group(0):
+            errors.append("0017 bsd/kern/kern_exec.c hunk must update native_gpu_addon_parents() for '/Library/'")
+
+    resolver_h = root / "package/BaldurTurnipGpu/BaldurIosurfaceResolver.h"
+    if resolver_h.is_file() and "bool videoReady;" not in read_text(resolver_h):
+        errors.append("BaldurIosurfaceResolver.h must declare decoupled 'bool videoReady;'")
+
+    resolver_cpp = root / "package/BaldurTurnipGpu/BaldurIosurfaceResolver.cpp"
+    if not resolver_cpp.is_file():
+        errors.append("Missing package/BaldurTurnipGpu/BaldurIosurfaceResolver.cpp")
+    else:
+        rtext = read_text(resolver_cpp)
+        for kpi in (
+            "IOSurface::getPixelFormat",
+            "IOSurface::getPlaneCount",
+            "IOSurface::getPlaneWidth",
+            "IOSurface::getPlaneHeight",
+            "IOSurface::getPlaneOffset",
+            "IOSurface::getPlaneBytesPerRow",
+            "IOSurface::getCompressionTypeOfPlane",
+            "IOSurface::deviceLockSurface",
+            "IOSurface::deviceUnlockSurface",
+            "0xfffffff00aee2744ull",
+            "0xfffffff00aee5bfcull",
+            "SymCoreCount",
+            "gApi.videoReady",
+        ):
+            if kpi not in rtext:
+                errors.append(f"BaldurIosurfaceResolver.cpp missing M13 video IOSurface KPI/token {kpi!r}")
+        m_fix = re.search(r"kSymbolFixtures26C5035r\[SymCount\]\s*=\s*\{(.*?)\};", rtext, re.DOTALL)
+        if not m_fix or len(re.findall(r"0xfffffff0[0-9a-fA-F]+ull", m_fix.group(1))) != 19:
+            errors.append("BaldurIosurfaceResolver.cpp must contain exactly 19 verified IOSurface KPI fixtures")
+
+    for rel in (
+        "package/BaldurMacos27Services/video/vt/BaldurVideoCodec.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoAVC.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoHEVC.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoHevcRandomAccess.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVP9.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoAV1.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTWire.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTContract.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTSurface.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTCallerSurface.h",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTHost.cpp",
+        "package/BaldurMacos27Services/video/vt/BaldurVideoVTParavirt.cpp",
+        "userland/video-service/BaldurVideoService.cpp",
+        "userland/video-service/inventory.cpp",
+        "userland/video-service/tests/test_info.py",
+        "tools/ci_video_service.py",
+    ):
+        if not (root / rel).is_file():
+            errors.append(f"Missing M13 deliverable: {rel}")
+
+    caller_surf = root / "package/BaldurMacos27Services/video/vt/BaldurVideoVTCallerSurface.h"
+    if caller_surf.is_file():
+        ctext = read_text(caller_surf)
+        if "BaldurIosurfaceResolve" not in ctext:
+            errors.append("BaldurVideoVTCallerSurface.h must use BaldurIosurfaceResolve()")
+        if "videoReady" not in ctext:
+            errors.append("BaldurVideoVTCallerSurface.h must check api->videoReady before calling video KPIs")
+        if "kIOReturnSuccess" not in ctext:
+            errors.append("BaldurVideoVTCallerSurface.h must check deviceLockSurface() == kIOReturnSuccess")
+        if re.search(r"\b__asm(?:__)?\s*\(", ctext):
+            errors.append("BaldurVideoVTCallerSurface.h must NOT contain direct __asm kext references")
+
+    svc_cpp = root / "userland/video-service/BaldurVideoService.cpp"
+    if svc_cpp.is_file():
+        stext = read_text(svc_cpp)
+        if "BaldurVideoServiceCreateInstance" not in stext:
+            errors.append("userland/video-service/BaldurVideoService.cpp missing BaldurVideoServiceCreateInstance")
+        has_pragma_vis = (
+            "#pragma GCC visibility push(default)" in stext
+            and "#pragma GCC visibility pop" in stext
+            and stext.index("#pragma GCC visibility push(default)")
+            < stext.index("kVTVideoDecoderSpecification_DecoderID")
+            < stext.index("VTSelectAndCreateVideoDecoderInstance")
+            < stext.index("#pragma GCC visibility pop")
+        )
+        has_attr_vis = (
+            bool(re.search(r'visibility\("default"\).*kVTVideoDecoderSpecification_DecoderID', stext, re.DOTALL))
+            and bool(re.search(r'visibility\("default"\).*VTSelectAndCreateVideoDecoderInstance', stext, re.DOTALL))
+        )
+        if not (has_pragma_vis or has_attr_vis):
+            errors.append(
+                "userland/video-service/BaldurVideoService.cpp must set default visibility on "
+                "kVTVideoDecoderSpecification_DecoderID and VTSelectAndCreateVideoDecoderInstance"
+            )
+
+    kernel_wf = root / ".github/workflows/macos-kernel.yml"
+    if kernel_wf.is_file() and "tools/ci_video_service.py" not in read_text(kernel_wf):
+        errors.append(".github/workflows/macos-kernel.yml missing tools/ci_video_service.py build step")
+
+    for packer in ("scripts/pack-m3-stage2-boot.py", "scripts/pack-esp-payload.py"):
+        pp = root / packer
+        if pp.is_file():
+            ptext = read_text(pp)
+            for tok in ("--video-service-dir", "inject_video_service"):
+                if tok not in ptext:
+                    errors.append(f"{packer} missing M13 video service hook {tok!r}")
+
+    print("m13: 19-KPI IOSurface resolver, VT paravirt frontend, XNU 0017 patch & VideoService checks ran")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
@@ -1214,6 +1368,7 @@ def main() -> None:
     check_workflow_policy(root, errors)
     check_m12a_memory_and_storage(root, errors)
     check_m12b_sdam_and_esp(root, errors)
+    check_m13_video_vt(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

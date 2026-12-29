@@ -20,6 +20,7 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_aks_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurKeyStore.cpp");
+extern "C" void baldur_video_vt_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurVideoVTParavirt.cpp");
 extern "C" void baldur_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
 extern "C" void baldur_soft_gpu_meta_init(void) __asm__("__GLOBAL__sub_I_NativeSoftGpu.cpp") __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
@@ -47,6 +48,7 @@ extern "C" void wuji_extdisp_windowserver_exit(void);
 extern "C" void wuji_audio_publish(void);
 extern "C" void wuji_audio_start(void);
 extern "C" void baldur_video_probe(void);
+extern "C" int baldur_video_vt_attach(void);
 extern "C" bool baldur_video_diag(int32_t *outStage, int32_t *outErr, uint32_t *outEfuse, uint32_t *outInit);
 extern "C" volatile int32_t wuji_soccp_stats[16];
 extern "C" volatile int32_t native_battery_stats[16];
@@ -333,6 +335,7 @@ extern "C" void native_baldur_services_start(void)
         return;
     }
     baldur_aks_meta_init();
+    baldur_video_vt_meta_init();
     if (aesParentOk) {
         baldur_aes_meta_init();
     }
@@ -420,6 +423,7 @@ extern "C" void native_baldur_services_start(void)
     wuji_audio_publish();
     wuji_audio_start();
     baldur_video_probe();
+    (void)baldur_video_vt_attach();
 
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);

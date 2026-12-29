@@ -27,8 +27,20 @@ struct BaldurIosurfaceApi {
     int (*cacheSetCurrent)(IOSurfaceDeviceCache *cache);
     void (*cacheProcessorDataUpdated)(IOSurfaceDeviceCache *cache, bool flush);
     void (*eventSignalCompleted)(IOSurfaceSharedEvent *event, uint64_t value);
+    uint32_t (*getPixelFormat)(const OSObject *surface);
+    uint32_t (*getPlaneCount)(const OSObject *surface);
+    uint64_t (*getPlaneWidth)(const OSObject *surface, uint32_t plane);
+    uint64_t (*getPlaneHeight)(const OSObject *surface, uint32_t plane);
+    uint64_t (*getPlaneOffset)(const OSObject *surface, uint32_t plane);
+    uint64_t (*getPlaneBytesPerRow)(const OSObject *surface, uint32_t plane);
+    uint8_t (*getCompressionTypeOfPlane)(const OSObject *surface, uint32_t plane);
+    IOReturn (*deviceLockSurface)(OSObject *surface, uint32_t options);
+    IOReturn (*deviceUnlockSurface)(OSObject *surface, uint32_t options);
+    bool videoReady;
 };
 
-/* Resolves and validates all 10 com.apple.iokit.IOSurface entry points once (idempotent).
- * Returns nullptr if IOSurface.kext is not loaded or validation fails. */
+/* Resolves and validates the 10 core com.apple.iokit.IOSurface entry points once (idempotent).
+ * The 9 VideoToolbox KPIs are validated independently and gate `videoReady` without ever
+ * failing core TurnipMetal resolution. Returns nullptr if IOSurface.kext is not loaded or
+ * core validation fails. */
 const BaldurIosurfaceApi *BaldurIosurfaceResolve(void);

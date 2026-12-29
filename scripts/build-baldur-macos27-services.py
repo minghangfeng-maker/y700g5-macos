@@ -142,9 +142,11 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     dp_dir = svc_dir / "dp"
     audio_dir = svc_dir / "audio"
     video_dir = svc_dir / "video"
+    video_vt_dir = video_dir / "vt"
+    turnip_gpu_dir = device / "package/BaldurTurnipGpu"
     wifi_vendor = device / "package/BaldurWifi/vendor"
     touch_dir = device / "package/BaldurTouch"
-    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, dp_dir, audio_dir, video_dir, wifi_vendor, touch_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
+    includes = [output, svc_dir, acm_dir, bt_dir, power_dir, pmic_dir, dp_dir, audio_dir, video_dir, video_vt_dir, turnip_gpu_dir, wifi_vendor, touch_dir, aes_dir, tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (svc_dir / "BaldurKeyStore.cpp", [], False),
         (svc_dir / "BaldurFairPlayIdentity.cpp", [], False),
@@ -196,6 +198,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (video_dir / "BaldurVideoCc.c", [], True),
         (video_dir / "BaldurIrisVpu.c", [], True),
         (video_dir / "BaldurVideoBringup.cpp", [], False),
+        (video_vt_dir / "BaldurVideoVTHost.cpp", [], False),
+        (video_vt_dir / "BaldurVideoVTParavirt.cpp", [], False),
         (svc_dir / "NativeSoftGpu.cpp", [], False),
         (svc_dir / "Macos27Services.cpp", [], False),
     ]
@@ -209,6 +213,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         "BaldurAppleSmc.cpp",
         "WujiBattery.cpp",
         "ShengAudioService.cpp",
+        "BaldurVideoVTParavirt.cpp",
     }
     objects: list[Path] = []
     for path, extra, is_c in sources:
