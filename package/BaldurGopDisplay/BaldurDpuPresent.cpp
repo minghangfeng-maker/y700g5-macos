@@ -30,6 +30,7 @@ void native_legacy_gpu_complete(void *display, int status);
 uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 boolean_t preemption_enabled(void);
+bool baldur_display_is_on(void);
 /* Optional per-surface GPU write wait overridden strongly by libBaldurTurnipGpu.a.
  * Returns -1 when absent (BaldurA840), 0 when GPU writes to memory are done, else errno. */
 __attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uint64_t timeout_ns) {
@@ -73,7 +74,6 @@ struct State {
     IOLock *cursorLock;
     bool on, pending, presenting;
     bool ubwcEnabled, cursorEnabled;
-    uint32_t powered;
     Frame frame;
     uint64_t prepareSeq, offeredSeq, restoredSeq, prepareAt;
     uint64_t *pages;
@@ -84,6 +84,8 @@ struct State {
     uint32_t mode, panelW, panelH;
     uint64_t clock;
     uint64_t stats[10];
+    uint64_t rej[6];      // [0] !on, [1] !powered, [2] !meta, [3] !ctx, [4] fmt/geom, [5] pending
+    uint64_t skipNotFull; // kickOnce skipped offer due to !nativeFull or gpuBypass
 };
 
 State g;
@@ -122,7 +124,6 @@ static void dpuActivate(uint32_t mode, bool explicitSysctl) {
         g.cursorEnabled = false;
         g.shown = g.previous = -1;
         g.mode = mode;
-        __atomic_store_n(&g.powered, 1u, __ATOMIC_RELEASE);
         g.panelW = (uint32_t)video.v_width;
         g.panelH = (uint32_t)video.v_height;
         if (!g.lock) g.lock = IOLockAlloc();
@@ -162,13 +163,18 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     baldur_dpu_ext_counts(&ubwcFlips, &curSets, &curHides, &curCap);
     uint64_t vbIrqs = 0;
     uint32_t vbArmed = 0, vbStray = 0, vbStorm = 0;
+    int32_t vbRc = 0;
+    uint32_t vbHwInit = 0, vbHwPost = 0, vbIntf = 0;
     baldur_dpu_vblank_stats(&vbIrqs, &vbArmed, &vbStray, &vbStorm);
-    char buf[420];
-    snprintf(buf, sizeof(buf),
-             "mode=%u on=%d ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
+    baldur_dpu_vblank_diag(&vbRc, &vbHwInit, &vbHwPost, &vbIntf);
+    char buf[896];
+    const int n = snprintf(buf, sizeof(buf),
+             "mode=%u on=%d pwr=%u ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
              "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
-             "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u)",
+             "rej=%llu/%llu/%llu/%llu/%llu/%llu nf=%llu "
+             "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u,rc=%d,hw=%x->%x,i=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
+             baldur_display_is_on() ? 1u : 0u,
              baldur_dpu_ready() ? 1 : 0, baldur_dpu_on_panel() ? 1 : 0,
              g.panelW, g.panelH,
              (unsigned long long)c[0], (unsigned long long)c[1],
@@ -177,11 +183,20 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              (unsigned long long)g.stats[0], (unsigned long long)g.stats[1],
              (unsigned long long)g.stats[2], (unsigned long long)g.stats[7],
              (unsigned long long)g.stats[8],
+             (unsigned long long)__atomic_load_n(&g.rej[0], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.rej[1], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.rej[2], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.rej[3], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.rej[4], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.rej[5], __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g.skipNotFull, __ATOMIC_RELAXED),
              g.ubwcEnabled ? 1u : 0u, (unsigned long long)ubwcFlips,
              g.cursorEnabled ? 1u : 0u, curCap ? 1u : 0u,
              (unsigned long long)curSets, (unsigned long long)curHides,
-             (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm);
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+             (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm,
+             vbRc, vbHwInit, vbHwPost, vbIntf);
+    const size_t outLen = (n < 0) ? 0u : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1u : (size_t)n);
+    return SYSCTL_OUT(req, buf, outLen + 1u);
 }
 
 bool releaseSlot(Slot &s) {
@@ -287,23 +302,26 @@ void fallback(const Frame &f) {
     native_legacy_gpu_complete(f.display, kIOReturnUnsupported);
 }
 
+bool linearFrameFits(uint32_t format, uint32_t width, uint32_t height, uint64_t stride,
+                     uint64_t memLen, const struct baldur_dpu_frame_meta &meta) {
+    const uint64_t rowBytes = (uint64_t)width * 4u;
+    return meta.valid &&
+           meta.base_offset != UINT64_MAX &&
+           meta.alloc_bytes == memLen &&
+           meta.fourcc == kFourccLinearBgra &&
+           meta.planes == 0u &&
+           format == kBgrx8888 &&
+           width == g.panelW && height == g.panelH &&
+           stride >= rowBytes && stride < 0x10000u && (stride & 3u) == 0u &&
+           (meta.base_offset & 3ull) == 0ull &&
+           baldur_gop_plane_span(meta.base_offset, stride, height, memLen, nullptr, nullptr);
+}
+
 void present(const Frame &f) {
     if (!baldur_dpu_ready() && g.stats[7] != g.stats[8]) releaseAll();
     const uint64_t memLen = f.memory->getLength();
     /* Use ONLY the immutable per-frame metadata captured at offer time (zero raw-pointer cache). */
-    if (!f.meta.valid || f.meta.base_offset == UINT64_MAX || f.meta.alloc_bytes != memLen ||
-        f.meta.fourcc == kFourccUbwcBga) {
-        fallback(f);
-        return;
-    }
-
-    const uint64_t rowBytes = (uint64_t)f.width * 4u;
-    const bool linearFits = f.format == kBgrx8888 &&
-                            f.meta.fourcc == kFourccLinearBgra && f.meta.planes == 0u &&
-                            f.width == g.panelW && f.height == g.panelH &&
-                            f.stride >= rowBytes && f.stride < 0x10000u && (f.stride & 3u) == 0u &&
-                            (f.meta.base_offset & 3ull) == 0ull &&
-                            baldur_gop_plane_span(f.meta.base_offset, f.stride, f.height, memLen, nullptr, nullptr);
+    const bool linearFits = linearFrameFits(f.format, f.width, f.height, f.stride, memLen, f.meta);
     const int slot = (linearFits && baldur_dpu_ready()) ? slotFor(f.memory) : -1;
     if (slot < 0) {
         fallback(f);
@@ -369,7 +387,7 @@ void present(const Frame &f) {
 void worker(void *, wait_result_t) {
     IOLockLock(g.lock);
     for (;;) {
-        if (!__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE)) {
+        if (!baldur_display_is_on()) {
             Frame dropped = {};
             bool hadPending = false;
             if (g.pending) {
@@ -391,7 +409,7 @@ void worker(void *, wait_result_t) {
                 if (dropped.memory) dropped.memory->release();
             }
             IOLockLock(g.lock);
-            if (!__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE)) {
+            if (!baldur_display_is_on()) {
                 IOLockSleep(g.lock, &g.frame, THREAD_UNINT);
             }
             continue;
@@ -463,7 +481,7 @@ extern "C" void baldur_dpu_start(void) {
 
 extern "C" void baldur_dpu_note_prepare(void) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
+        !baldur_display_is_on() ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
         return;
     }
@@ -475,41 +493,53 @@ extern "C" void baldur_dpu_note_prepare(void) {
 }
 
 extern "C" void baldur_dpu_power(bool on) {
-    if (!on) {
-        sheng_dpu_vblank_arm(false);
-    }
+    baldur_dpu_vblank_suspend(!on);
     if (g.lock && !ml_at_interrupt_context() && ml_get_interrupts_enabled() && preemption_enabled()) {
         IOLockLock(g.lock);
-        __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
             IOLockWakeup(g.lock, &g.frame, true);
         }
         IOLockUnlock(g.lock);
     } else {
-        __atomic_store_n(&g.powered, on ? 1u : 0u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
             thread_wakeup(&g.frame);
         }
     }
 }
 
+extern "C" void baldur_dpu_note_skip_notfull(void) {
+    __atomic_fetch_add(&g.skipNotFull, 1u, __ATOMIC_RELAXED);
+}
+
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                  uint32_t width, uint32_t height, uint32_t format,
                                  const struct baldur_dpu_frame_meta *meta) {
-    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
-        !display || !memory || !meta || !meta->valid ||
-        meta->base_offset == UINT64_MAX || meta->fourcc == kFourccUbwcBga ||
-        ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g.rej[0], 1u, __ATOMIC_RELAXED);
         return false;
     }
-    if ((format != kBgrx8888 || meta->fourcc != kFourccLinearBgra || meta->planes != 0u ||
-         width != g.panelW || height != g.panelH || !baldur_dpu_ready()) &&
+    if (!baldur_display_is_on()) {
+        __atomic_fetch_add(&g.rej[1], 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    if (!display || !memory || !meta || !meta->valid ||
+        meta->base_offset == UINT64_MAX || meta->fourcc == kFourccUbwcBga) {
+        __atomic_fetch_add(&g.rej[2], 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    if (ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
+        __atomic_fetch_add(&g.rej[3], 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint64_t memLen = memory->getLength();
+    if ((!linearFrameFits(format, width, height, stride, memLen, *meta) || !baldur_dpu_ready()) &&
         baldur_dpu_on_panel()) {
+        __atomic_fetch_add(&g.rej[4], 1u, __ATOMIC_RELAXED);
         static uint32_t rejectLogged = 0;
         if (!__atomic_exchange_n(&rejectLogged, 1u, __ATOMIC_RELAXED)) {
-            printf("BALDUR DPU: offer fallback (got %ux%u fmt=%u fourcc=%08x pl=%u stride=%llu, want %ux%u BGRA ready=%d)\n",
+            printf("BALDUR DPU: offer fallback (got %ux%u fmt=%u fourcc=%08x pl=%u stride=%llu off=%llu len=%llu, want %ux%u BGRA ready=%d)\n",
                    width, height, format, meta->fourcc, meta->planes, (unsigned long long)stride,
+                   (unsigned long long)meta->base_offset, (unsigned long long)memLen,
                    g.panelW, g.panelH, baldur_dpu_ready() ? 1 : 0);
         }
         IOLockLock(g.lock);
@@ -527,6 +557,8 @@ extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint
         g.offeredSeq = g.prepareSeq;
         g.stats[0]++;
         IOLockWakeup(g.lock, &g.frame, true);
+    } else {
+        __atomic_fetch_add(&g.rej[5], 1u, __ATOMIC_RELAXED);
     }
     IOLockUnlock(g.lock);
     return taken;
@@ -537,7 +569,7 @@ extern "C" bool baldur_dpu_cursor_offer(IOMemoryDescriptor *memory, uint32_t str
                                         int32_t panel_x, int32_t panel_y,
                                         uint32_t w, uint32_t h) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&g.powered, __ATOMIC_ACQUIRE) ||
+        !baldur_display_is_on() ||
         !g.cursorEnabled || !baldur_dpu_cursor_capable() ||
         !memory || !g.cursorLock || !g.cursorPages ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {

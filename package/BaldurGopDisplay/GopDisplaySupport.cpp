@@ -591,7 +591,7 @@ void stashThreadSurfaceMeta(OSObject *surface, IOMemoryDescriptor *memory, uint6
     }
     gHandoff[pick] = {
         self, memory, w, h, st,
-        { fourcc, planes, baseOff, allocBytes, ++gHandoffSeq, baseOff != UINT64_MAX }
+        { fourcc, planes, baseOff, allocBytes, __atomic_add_fetch(&gHandoffSeq, 1u, __ATOMIC_RELAXED), baseOff != UINT64_MAX }
     };
     IOLockUnlock(lock);
 }
@@ -1136,6 +1136,24 @@ extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memor
                                         uint32_t width, uint32_t height, uint32_t format)
 {
     const struct baldur_dpu_frame_meta meta = consumeThreadSurfaceMeta(memory, stride, width, height);
+    return baldur_dpu_offer(display, memory, stride, width, height, format, &meta);
+}
+
+extern "C" bool native_legacy_gpu_offer_meta(void *display, IOMemoryDescriptor *memory, uint64_t stride,
+                                             uint32_t width, uint32_t height, uint32_t format,
+                                             uint32_t fourcc, uint32_t planes,
+                                             uint64_t baseOffset, uint64_t allocBytes)
+{
+    /* Direct stack-passed metadata from NativeLegacyDisplay::kickOnce(), avoiding
+     * any thread-local stash/consume race or mismatch. */
+    struct baldur_dpu_frame_meta meta = {
+        fourcc,
+        planes,
+        baseOffset,
+        allocBytes,
+        __atomic_add_fetch(&gHandoffSeq, 1u, __ATOMIC_RELAXED),
+        baseOffset != UINT64_MAX && allocBytes != 0u
+    };
     return baldur_dpu_offer(display, memory, stride, width, height, format, &meta);
 }
 

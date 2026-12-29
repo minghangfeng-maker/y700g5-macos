@@ -37,6 +37,8 @@ void baldur_dpu_counts(uint64_t out[8]);
 void baldur_dpu_ext_counts(uint64_t *ubwc_flips, uint64_t *cursor_sets, uint64_t *cursor_hides,
                            bool *cursor_capable);
 void baldur_dpu_vblank_stats(uint64_t *irqs, uint32_t *armed, uint32_t *stray, uint32_t *storm);
+void baldur_dpu_vblank_diag(int32_t *rc, uint32_t *hw_init, uint32_t *hw_post, uint32_t *intf_idx);
+void baldur_dpu_vblank_suspend(bool off);
 void sheng_dpu_vblank_arm(bool enable);
 
 /* DPU v13.0 hardware cursor plane (DMA4 left + DMA5 right across dual-LM split). */
@@ -58,6 +60,7 @@ struct baldur_dpu_frame_meta {
 
 void baldur_dpu_start(void);
 void baldur_dpu_note_prepare(void);
+void baldur_dpu_note_skip_notfull(void);
 void baldur_dpu_power(bool on);
 bool baldur_dpu_scanout_on(void);
 

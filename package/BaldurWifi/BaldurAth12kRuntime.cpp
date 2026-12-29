@@ -103,7 +103,7 @@ uint64_t gHealthAt = 0;
 volatile uint64_t gPollTicks = 0;
 volatile uint64_t gDmaAllocations = 0;
 volatile uint64_t gLastActivityMs = 0;
-volatile uint32_t gPsMode = 1u;      /* baldur-wifi-ps: 0=off, 1=auto (dark/macos-ps/idle), 2=always on STA_UP */
+volatile uint32_t gPsMode = 0u;      /* baldur-wifi-ps: 0=off (default: reliable SSH/ARP on dark screen), 1=auto, 2=always on STA_UP */
 volatile uint32_t gPsNetHint = 0u;   /* Apple80211 kPowerSave hint (0..2) */
 volatile uint32_t gPsActive = 0u;    /* 1 when firmware STA power-save is currently applied */
 volatile int32_t gPsStations = 0;
@@ -1043,9 +1043,9 @@ void wifiWorker(void *, wait_result_t)
     const uint32_t startEpoch = __atomic_load_n(&gStopEpoch, __ATOMIC_ACQUIRE);
 
     if (!gSnapLock) gSnapLock = IOLockAlloc();
-    uint32_t psBoot = 1u;
+    uint32_t psBoot = 0u;
     (void)PE_parse_boot_argn("baldur-wifi-ps", &psBoot, sizeof(psBoot));
-    if (psBoot > 2u) psBoot = 1u;
+    if (psBoot > 2u) psBoot = 0u;
     __atomic_store_n(&gPsMode, psBoot, __ATOMIC_RELEASE);
     wifiRegisterSysctls();
     publishSnapshot(0u, 0u);
@@ -1391,13 +1391,15 @@ void wifiWorker(void *, wait_result_t)
                 if (psMode == 2u) {
                     wantPs = true;
                 } else if (psMode == 1u) {
-                    wantPs = displayOff || (psHint != 0u) || linkIdle;
+                    /* Require linkIdle even when displayOff so active SSH/ARP traffic wakes STA PS cleanly. */
+                    wantPs = linkIdle && (displayOff || (psHint != 0u) || ((now - lastTrafficMs) >= 15000ull));
                 }
-                /* Hysteresis + bounded retry backoff on 0-STA or negative rc. */
-                const bool canToggle = (now >= psRetryAt) &&
-                                       ((psChangedAt == 0ull) || (now >= psChangedAt + 2000ull) ||
-                                        (psMode == 0u) || displayOff);
-                if (wantPs != psApplied && canToggle) {
+                /* Separate failure backoff (psRetryAt) from post-success hysteresis (psChangedAt)
+                 * so waking (!wantPs) or psMode==0 immediately disables STA PS without a 2s stall. */
+                const bool retryAllowed = (now >= psRetryAt);
+                const bool hysteresisOk = (psChangedAt == 0ull) || (now >= psChangedAt + 2000ull) ||
+                                          (psMode == 0u) || !wantPs;
+                if (wantPs != psApplied && retryAllowed && hysteresisOk) {
                     /* bit 1 = ON, bits 16..23 = listen interval 1 beacon (zero missed DTIM/mDNS). */
                     const uint32_t how = wantPs ? ((1u << 16) | 2u) : 0u;
                     const int nsta = nw_ath12k_power_save(how);
@@ -1405,7 +1407,7 @@ void wifiWorker(void *, wait_result_t)
                     if (nsta > 0) {
                         psApplied = wantPs;
                         psChangedAt = now;
-                        psRetryAt = now + 2000ull;
+                        psRetryAt = 0ull;
                         psBackoffMs = 2000u;
                         __atomic_store_n(&gPsActive, psApplied ? 1u : 0u, __ATOMIC_RELEASE);
                         __atomic_store_n(&gPsStations, nsta, __ATOMIC_RELEASE);
