@@ -20,6 +20,12 @@ struct BaldurHidConfig {
     bool digitizer;
     bool builtIn;
     const char *displayUuid;
+    bool skipEventDriverMatch;  // false (default) registers IOHIDEventDriver match (touch/buttons/keyboard); true for vendor control 0xFF00 so IOHIDLibUserClient serves userland directly
+    bool hasCountryCode;
+    uint32_t countryCode;
+    IOReturn (*getReportCallback)(void *ctx, IOMemoryDescriptor *report, uint32_t reportType, IOOptionBits options);
+    IOReturn (*setReportCallback)(void *ctx, IOMemoryDescriptor *report, uint32_t reportType, IOOptionBits options);
+    void *callbackCtx;
 };
 
 extern "C" bool baldur_hid_ensure_ready(void);

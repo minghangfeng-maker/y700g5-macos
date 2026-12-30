@@ -34,6 +34,7 @@
 #include "BaldurAddonFw.h"
 #include "BaldurGeniSpi.h"
 #include "BaldurHidDevice.h"
+#include "BaldurKbd.h"
 #include "BaldurTouchHid.h"
 
 extern "C" bool sm8850_apps_smmu_lock(void);
@@ -1440,6 +1441,25 @@ void touchWorker(void *, wait_result_t)
         return;
     }
 
+    // Bring up virtual HID keyboard + vendor control (Feature Report ID 7) as soon as
+    // platform + IOHIDDevice adoption are available, independent of NT36536 SPI bringup.
+    bool hidReady = false;
+    for (unsigned tries = 0; tries < 25u; ++tries) {
+        if (baldur_hid_ensure_ready()) {
+            hidReady = true;
+            break;
+        }
+        IOSleep(200);
+    }
+    if (hidReady) {
+        baldur_kbd_start(platform);
+    }
+    if (!gTouchMode) {
+        gTouchStep = "kbd-only";
+        thread_terminate(current_thread());
+        return;
+    }
+
     gFwBuf = reinterpret_cast<uint8_t *>(IOMallocData(kNvtFwChunkLen + 4u));
     if (!gFwBuf) {
         gTouchStep = "no-mem";
@@ -1527,8 +1547,7 @@ void touchWorker(void *, wait_result_t)
         gTouchSysctlReg = true;
     }
 
-    bool hidReady = false;
-    for (unsigned tries = 0; tries < 25u; ++tries) {
+    for (unsigned tries = 0; !hidReady && tries < 25u; ++tries) {
         if (baldur_hid_ensure_ready()) {
             hidReady = true;
             break;
@@ -1542,6 +1561,7 @@ void touchWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
+    baldur_kbd_start(platform);
     // baldur-touch=2 (default): pure-native 8-slot HID Digitizer (0x0D/0x04)
     // baldur-touch=1: legacy absolute pointer + software gesture fallback (0x01/0x02)
     const bool nativeDigitizer = (gTouchMode >= 2u);
@@ -1633,6 +1653,7 @@ void touchWorker(void *, wait_result_t)
     uint32_t noiseFloodCount = 0u;
 
     bool hadContacts = false;
+    bool legacyDirectTouch = false;
     uint64_t lastPacketMs = 0;
     uint64_t totalPackets = 0;
     uint64_t totalReports = 0;
@@ -1660,6 +1681,7 @@ void touchWorker(void *, wait_result_t)
             dims = baldurtouch::rotateTouchPoint(rotateDeg, 0, 0);
             baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
             hadContacts = false;
+            legacyDirectTouch = false;
             gTouchReports = totalReports;
             IOLog("BALDUR Touch: applied rot=%u logical=%dx%d\n", rotateDeg, dims.width, dims.height);
         }
@@ -1682,6 +1704,8 @@ void touchWorker(void *, wait_result_t)
                         baldurtouch::GestureOut out;
                         baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
                         emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                        legacyDirectTouch = false;
+                        gesture.cfg.gestures = gcfg.gestures;
                     }
                     gTouchReports = totalReports;
                     if (cachedFw && fwLen && nvtUploadFirmware(cachedFw, fwLen)) {
@@ -1699,6 +1723,8 @@ void touchWorker(void *, wait_result_t)
                     bool seenSlot[kNvtMaxTouches] = {};
                     baldurtouch::GestureContact legContacts[kNvtMaxTouches];
                     baldurtouch::NativeContact natContacts[kNvtMaxTouches];
+                    int32_t physX[kNvtMaxTouches] = {};
+                    int32_t physY[kNvtMaxTouches] = {};
                     unsigned count = 0;
 
                     for (unsigned i = 0; i < kNvtMaxTouches; ++i) {
@@ -1721,6 +1747,8 @@ void touchWorker(void *, wait_result_t)
                         const int32_t py = int32_t((uint64_t(ry) * uint64_t(baldurtouch::kPanelHeight - 1)) /
                                                    uint64_t(kRawMaxY));
                         const baldurtouch::LogicalPoint lp = baldurtouch::rotateTouchPoint(rotateDeg, px, py);
+                        physX[count] = px;
+                        physY[count] = py;
                         legContacts[count] = baldurtouch::GestureContact{uint8_t(rawId + 1u), lp.x, lp.y};
                         natContacts[count] = baldurtouch::NativeContact{uint8_t(rawId + 1u), isPalm, lp.x, lp.y};
                         ++count;
@@ -1750,6 +1778,7 @@ void touchWorker(void *, wait_result_t)
                                 gout.push(0u, gesture.lastX, gesture.lastY, gesture.width, gesture.height);
                                 emitGestureReports(hidDev, reportDesc, reportBytes, gout, totalReports);
                                 baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+                                legacyDirectTouch = false;
                             }
                             gTouchReports = totalReports;
                         }
@@ -1779,10 +1808,19 @@ void touchWorker(void *, wait_result_t)
                             }
                         }
                     } else if (!suppressed && (count > 0u || hadContacts)) {
+                        if (!hadContacts && count == 1u &&
+                            baldur_kbd_in_direct_rect(physX[0], physY[0])) {
+                            legacyDirectTouch = true;
+                            gesture.cfg.gestures = false;
+                        }
                         hadContacts = (count > 0u);
                         baldurtouch::GestureOut out;
                         baldurtouch::gestureUpdate(gesture, legContacts, count, now, out);
                         emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                        if (!hadContacts && legacyDirectTouch) {
+                            legacyDirectTouch = false;
+                            gesture.cfg.gestures = gcfg.gestures;
+                        }
                         gTouchReports = totalReports;
                         if (totalPackets == 1u && count > 0u) {
                             IOLog("BALDUR Touch: first contact (count=%u reports=%llu)\n",
@@ -1808,6 +1846,10 @@ void touchWorker(void *, wait_result_t)
                     baldurtouch::GestureOut out;
                     baldurtouch::gestureUpdate(gesture, nullptr, 0u, now, out);
                     emitGestureReports(hidDev, reportDesc, reportBytes, out, totalReports);
+                    if (legacyDirectTouch) {
+                        legacyDirectTouch = false;
+                        gesture.cfg.gestures = gcfg.gestures;
+                    }
                 }
                 gTouchReports = totalReports;
             } else if (!nativeDigitizer) {
@@ -1840,7 +1882,9 @@ extern "C" void native_baldur_touch_start(void)
     if (!PE_parse_boot_argn("baldur-touch", &mode, sizeof(mode))) {
         mode = 2u;
     }
-    if (!mode) {
+    uint32_t kbdEnabled = 1u;
+    (void)PE_parse_boot_argn("baldur-kbd", &kbdEnabled, sizeof(kbdEnabled));
+    if (!mode && !kbdEnabled) {
         return;
     }
     if (__atomic_exchange_n(&gTouchStarted, 1u, __ATOMIC_ACQ_REL)) {
@@ -1850,7 +1894,7 @@ extern "C" void native_baldur_touch_start(void)
     thread_t thread = nullptr;
     if (kernel_thread_start(touchWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
-        printf("BALDUR Touch: worker launched (baldur-touch=%u)\n", mode);
+        printf("BALDUR Touch: worker launched (baldur-touch=%u baldur-kbd=%u)\n", mode, kbdEnabled);
     } else {
         printf("BALDUR Touch: worker launch failed\n");
     }

@@ -68,6 +68,7 @@ def main() -> None:
     jobs = [
         (c_record, src_dir / "BaldurGeniSpi.c", output / "BaldurGeniSpi.o", c_flags, True),
         (cxx_record, src_dir / "BaldurHidDevice.cpp", output / "BaldurHidDevice.o", cxx_flags, False),
+        (cxx_record, src_dir / "BaldurKbd.cpp", output / "BaldurKbd.o", cxx_flags, False),
         (cxx_record, src_dir / "BaldurTouch.cpp", output / "BaldurTouch.o", cxx_flags, False),
     ]
     for _, src_path, _, _, _ in jobs:

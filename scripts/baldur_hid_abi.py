@@ -19,6 +19,9 @@ REQUIRED_SLOTS = {
     "BALDUR_HID_SLOT_NEW_LOCATION": "19newLocationIDNumberEv",
     "BALDUR_HID_SLOT_NEW_USAGE_PAGE": "25newPrimaryUsagePageNumberEv",
     "BALDUR_HID_SLOT_NEW_USAGE": "21newPrimaryUsageNumberEv",
+    "BALDUR_HID_SLOT_NEW_COUNTRY_CODE": "20newCountryCodeNumberEv",
+    "BALDUR_HID_SLOT_GET_REPORT": "9getReportEP18IOMemoryDescriptor15IOHIDReportTypej",
+    "BALDUR_HID_SLOT_SET_REPORT": "9setReportEP18IOMemoryDescriptor15IOHIDReportTypej",
 }
 
 

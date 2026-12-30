@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner label (default macos-26)
+        description: macOS runner label (requires macOS 26 SDK)
         type: choice
-        options: [macos-26, macos-15, macos-14]
+        options: [macos-26]
         default: macos-26
 
 permissions:
@@ -14,34 +14,111 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - name: Check out y700g5-macos
         uses: actions/checkout@v4
 
-      - name: Compile BaldurKeyboard.app (arm64)
+      - name: Verify Xcode and macOS 26+ SDK
         run: |
           set -euo pipefail
+          xcodebuild -version
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK: ${SDK_VER} (${SDK_PATH})"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [ "${SDK_MAJOR}" -lt 26 ]; then
+            echo "ERROR: macOS SDK >= 26 is required, found ${SDK_VER}" >&2
+            exit 1
+          fi
+
+      - name: Run C++ Keyboard Protocol Host Tests (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -fsanitize=address,undefined \
+            -Ipackage/BaldurTouch \
+            package/BaldurTouch/tests/baldur_kbd_host_test.cpp \
+            -o /tmp/baldur_kbd_host_test
+          /tmp/baldur_kbd_host_test
+
+      - name: Run Swift Keyboard Engine & Layout Host Tests
+        run: |
+          set -euo pipefail
+          swiftc -O -parse-as-library \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardEngine.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardLayout.swift \
+            userland/BaldurKeyboard/tests/kbd_engine_swift_test.swift \
+            -o /tmp/baldur_kbd_swift_test
+          /tmp/baldur_kbd_swift_test
+
+      - name: Compile BaldurKeyboard.app and baldur-kbd-inject (arm64)
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
           APP="out/BaldurKeyboard.app"
+          rm -rf out
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
           cp userland/BaldurKeyboard/Info.plist "${APP}/Contents/Info.plist"
-          swiftc -O \
-            -target arm64-apple-macos15.0 \
-            -framework Cocoa \
+
+          echo "==> Compiling BaldurHidBridge.mm"
+          clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+            -std=c++17 -fobjc-arc -O2 -Wall -Wextra \
+            -Ipackage/BaldurTouch \
+            -c userland/BaldurKeyboard/BaldurHidBridge.mm \
+            -o out/BaldurHidBridge.o
+
+          echo "==> Compiling BaldurKeyboard (Swift + ObjC++)"
+          swiftc -parse-as-library -target arm64-apple-macos26.0 -sdk "$SDK" -O \
+            -import-objc-header userland/BaldurKeyboard/BaldurHidBridge.h \
+            userland/BaldurKeyboard/Keyboard/BaldurInputSourceManager.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardEngine.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardIPC.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurQuickTypeEngine.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardLayout.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurTopBarView.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurMultiTouchKeyView.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurKeyboardPanel.swift \
+            userland/BaldurKeyboard/Keyboard/BaldurFocusMonitor.swift \
+            userland/BaldurKeyboard/BaldurKeyboardApp.swift \
+            out/BaldurHidBridge.o \
+            -framework AppKit \
+            -framework SwiftUI \
+            -framework Combine \
+            -framework QuartzCore \
+            -framework CoreText \
+            -framework IOKit \
+            -framework CoreFoundation \
+            -framework Carbon \
             -framework ApplicationServices \
-            userland/BaldurKeyboard/T9Engine.swift \
-            userland/BaldurKeyboard/MecabraBridge.swift \
-            userland/BaldurKeyboard/KeySender.swift \
-            userland/BaldurKeyboard/KeyboardView.swift \
-            userland/BaldurKeyboard/AppMain.swift \
+            -framework AVFoundation \
+            -Xlinker -lc++ \
             -o "${APP}/Contents/MacOS/BaldurKeyboard"
+
+          echo "==> Compiling baldur-kbd-inject CLI"
+          clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+            -std=c++17 -fobjc-arc -O2 -Wall -Wextra \
+            -Ipackage/BaldurTouch \
+            userland/BaldurKeyboard/baldur-kbd-inject.mm \
+            -framework Foundation \
+            -framework IOKit \
+            -framework CoreFoundation \
+            -o out/baldur-kbd-inject
+
+          echo "==> Signing and verifying binaries"
           codesign --force --sign - --identifier org.baldur.keyboard "${APP}"
-          file "${APP}/Contents/MacOS/BaldurKeyboard"
-          tar -czf out/baldur-keyboard-arm64.tar.gz -C out BaldurKeyboard.app
+          codesign --force --sign - --identifier org.baldur.kbd-inject out/baldur-kbd-inject
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+          codesign --verify --deep --strict --verbose=2 out/baldur-kbd-inject
+          file "${APP}/Contents/MacOS/BaldurKeyboard" out/baldur-kbd-inject
+          otool -L "${APP}/Contents/MacOS/BaldurKeyboard"
+          otool -L out/baldur-kbd-inject
+
+          tar -czf out/baldur-keyboard-arm64.tar.gz -C out BaldurKeyboard.app baldur-kbd-inject
           shasum -a 256 out/baldur-keyboard-arm64.tar.gz
 
-      - name: Upload BaldurKeyboard.app artifact
+      - name: Upload BaldurKeyboard artifact
         uses: actions/upload-artifact@v4
         with:
           name: baldur-keyboard-arm64

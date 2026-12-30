@@ -36,11 +36,16 @@ struct BaldurHidObj {
 static_assert(offsetof(BaldurHidObj, cfg) == BALDUR_HID_INSTANCE_SIZE,
               "Family storage must match 26C5035r IOHIDDevice instance size");
 
+constexpr uint32_t kHidStateUninit = 0u;
+constexpr uint32_t kHidStateInit   = 1u;
+constexpr uint32_t kHidStateReady  = 2u;
+constexpr uint32_t kHidStateFailed = 3u;
+
 const OSMetaClass *gHidMeta = nullptr;
 const volatile uint64_t *gLiveHidVtable = nullptr;
 uintptr_t gHidC2Addr = 0;
 uint64_t gAdoptedHidVtable[BALDUR_HID_SLOT_COUNT];
-uint32_t gHidReady = 0;
+uint32_t gHidState = kHidStateUninit;
 
 bool canonicalKernelVa(uintptr_t addr)
 {
@@ -125,6 +130,36 @@ OSNumber *hid_newPrimaryUsageNumber(const void *self)
     return OSNumber::withNumber(obj->cfg.primaryUsage, 32);
 }
 
+OSNumber *hid_newCountryCodeNumber(const void *self)
+{
+    const auto *obj = static_cast<const BaldurHidObj *>(self);
+    if (obj->cfg.hasCountryCode) {
+        return OSNumber::withNumber(obj->cfg.countryCode, 32);
+    }
+    typedef OSNumber *(*NewCountryCodeFn)(const void *);
+    return hidSlot<NewCountryCodeFn>(BALDUR_HID_SLOT_NEW_COUNTRY_CODE)(self);
+}
+
+IOReturn hid_getReport(void *self, IOMemoryDescriptor *report, uint32_t reportType, IOOptionBits options)
+{
+    auto *obj = static_cast<BaldurHidObj *>(self);
+    if (obj->cfg.getReportCallback) {
+        return obj->cfg.getReportCallback(obj->cfg.callbackCtx, report, reportType, options);
+    }
+    typedef IOReturn (*GetReportFn)(void *, IOMemoryDescriptor *, uint32_t, IOOptionBits);
+    return hidSlot<GetReportFn>(BALDUR_HID_SLOT_GET_REPORT)(self, report, reportType, options);
+}
+
+IOReturn hid_setReport(void *self, IOMemoryDescriptor *report, uint32_t reportType, IOOptionBits options)
+{
+    auto *obj = static_cast<BaldurHidObj *>(self);
+    if (obj->cfg.setReportCallback) {
+        return obj->cfg.setReportCallback(obj->cfg.callbackCtx, report, reportType, options);
+    }
+    typedef IOReturn (*SetReportFn)(void *, IOMemoryDescriptor *, uint32_t, IOOptionBits);
+    return hidSlot<SetReportFn>(BALDUR_HID_SLOT_SET_REPORT)(self, report, reportType, options);
+}
+
 IOReturn hid_newReportDescriptor(const void *self, IOMemoryDescriptor **descriptor)
 {
     if (!descriptor) {
@@ -187,91 +222,142 @@ bool setU32(OSDictionary *d, const char *k, uint32_t v)
 
 extern "C" bool baldur_hid_ensure_ready(void)
 {
-    if (__atomic_load_n(&gHidReady, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&gHidState, __ATOMIC_ACQUIRE) == kHidStateReady) {
         return true;
     }
 
-    const OSMetaClass *baseMeta = findMetaClass("IOHIDDevice");
-    if (!baseMeta) {
-        (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-        baseMeta = findMetaClass("IOHIDDevice");
-    }
-    if (!baseMeta) {
-        printf("BALDUR HidDevice: IOHIDDevice metaclass missing\n");
-        return false;
-    }
-    const unsigned int instSize = baseMeta->getClassSize();
-    if (instSize != BALDUR_HID_INSTANCE_SIZE) {
-        printf("BALDUR HidDevice: instance size mismatch got=0x%x want=0x%x\n",
-               instSize, (unsigned)BALDUR_HID_INSTANCE_SIZE);
-        return false;
-    }
-    const uintptr_t slide = (uintptr_t)baseMeta - BALDUR_HID_METACLASS_VA;
-    if ((slide & 0x3fffull) != 0) {
-        printf("BALDUR HidDevice: unaligned slide %llx\n", (unsigned long long)slide);
-        return false;
-    }
-
-    const uintptr_t liveVtableAddr = BALDUR_HID_VTABLE_VA + slide;
-    const uintptr_t c2Addr = BALDUR_HID_C2_VA + slide;
-    if (!canonicalKernelVa(liveVtableAddr) || (liveVtableAddr & 7u) != 0 ||
-        !canonicalKernelVa(c2Addr) || (c2Addr & 3u) != 0) {
-        printf("BALDUR HidDevice: invalid vtable=%p or c2=%p\n",
-               (void *)liveVtableAddr, (void *)c2Addr);
-        return false;
-    }
-
-    const volatile uint64_t *liveVtable = (const volatile uint64_t *)liveVtableAddr;
-    for (unsigned s = 0; s < BALDUR_HID_SLOT_COUNT; ++s) {
-        const uintptr_t target = (uintptr_t)ptrauth_strip((void *)(uintptr_t)liveVtable[s],
-                                                          ptrauth_key_function_pointer);
-        if (!canonicalKernelVa(target) || (target & 3u) != 0) {
-            printf("BALDUR HidDevice: live vtable slot %u invalid (%p)\n", s, (void *)target);
+    bool claimed = false;
+    for (unsigned attempt = 0; attempt < 2u && !claimed; ++attempt) {
+        uint32_t expected = kHidStateUninit;
+        if (__atomic_compare_exchange_n(&gHidState, &expected, kHidStateInit, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            claimed = true;
+            break;
+        }
+        if (expected == kHidStateReady) {
+            return true;
+        }
+        // Another thread is initializing; wait up to 5 s without holding any spinlock.
+        uint32_t st = expected;
+        for (unsigned i = 0; i < 500u && st == kHidStateInit; ++i) {
+            IOSleep(10);
+            st = __atomic_load_n(&gHidState, __ATOMIC_ACQUIRE);
+        }
+        if (st == kHidStateReady) {
+            return true;
+        }
+        if (st != kHidStateUninit) {
             return false;
         }
+        // Initializer failed and reset state to kHidStateUninit; retry CAS once.
+    }
+    if (!claimed) {
+        return __atomic_load_n(&gHidState, __ATOMIC_ACQUIRE) == kHidStateReady;
     }
 
-    gLiveHidVtable = liveVtable;
-    gHidC2Addr = c2Addr;
-    for (unsigned s = 0; s < BALDUR_HID_SLOT_COUNT; ++s) {
-        const uint16_t div = baldur_hid_slot_diversity[s];
-        void *resigned = ptrauth_auth_and_resign(
-            (void *)(uintptr_t)liveVtable[s],
-            ptrauth_key_function_pointer,
-            ptrauth_blend_discriminator((void *)(uintptr_t)&liveVtable[s], div),
-            ptrauth_key_function_pointer,
-            ptrauth_blend_discriminator((void *)&gAdoptedHidVtable[s], div));
-        gAdoptedHidVtable[s] = (uint64_t)(uintptr_t)resigned;
-    }
+    bool ok = false;
+    bool permanentFail = false;
+    do {
+        const OSMetaClass *baseMeta = findMetaClass("IOHIDDevice");
+        if (!baseMeta) {
+            (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+            baseMeta = findMetaClass("IOHIDDevice");
+        }
+        if (!baseMeta) {
+            printf("BALDUR HidDevice: IOHIDDevice metaclass missing\n");
+            break;
+        }
+        const unsigned int instSize = baseMeta->getClassSize();
+        if (instSize != BALDUR_HID_INSTANCE_SIZE) {
+            printf("BALDUR HidDevice: instance size mismatch got=0x%x want=0x%x\n",
+                   instSize, (unsigned)BALDUR_HID_INSTANCE_SIZE);
+            break;
+        }
+        const uintptr_t slide = (uintptr_t)baseMeta - BALDUR_HID_METACLASS_VA;
+        if ((slide & 0x3fffull) != 0) {
+            printf("BALDUR HidDevice: unaligned slide %llx\n", (unsigned long long)slide);
+            break;
+        }
 
-    installHidOverride(BALDUR_HID_SLOT_GET_METACLASS,  (void *)&hid_getMetaClass);
-    installHidOverride(BALDUR_HID_SLOT_NEW_TRANSPORT,  (void *)&hid_newTransportString);
-    installHidOverride(BALDUR_HID_SLOT_NEW_MANUF,      (void *)&hid_newManufacturerString);
-    installHidOverride(BALDUR_HID_SLOT_NEW_PRODUCT,    (void *)&hid_newProductString);
-    installHidOverride(BALDUR_HID_SLOT_NEW_VID,        (void *)&hid_newVendorIDNumber);
-    installHidOverride(BALDUR_HID_SLOT_NEW_PID,        (void *)&hid_newProductIDNumber);
-    installHidOverride(BALDUR_HID_SLOT_NEW_LOCATION,   (void *)&hid_newLocationIDNumber);
-    installHidOverride(BALDUR_HID_SLOT_NEW_USAGE_PAGE, (void *)&hid_newPrimaryUsagePageNumber);
-    installHidOverride(BALDUR_HID_SLOT_NEW_USAGE,      (void *)&hid_newPrimaryUsageNumber);
-    installHidOverride(BALDUR_HID_SLOT_NEW_DESC,       (void *)&hid_newReportDescriptor);
+        const uintptr_t liveVtableAddr = BALDUR_HID_VTABLE_VA + slide;
+        const uintptr_t c2Addr = BALDUR_HID_C2_VA + slide;
+        if (!canonicalKernelVa(liveVtableAddr) || (liveVtableAddr & 7u) != 0 ||
+            !canonicalKernelVa(c2Addr) || (c2Addr & 3u) != 0) {
+            printf("BALDUR HidDevice: invalid vtable=%p or c2=%p\n",
+                   (void *)liveVtableAddr, (void *)c2Addr);
+            break;
+        }
 
-    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!modHandle) {
-        printf("BALDUR HidDevice: preModLoad failed\n");
-        return false;
-    }
-    gHidMeta = new (gHidMetaStorage) AdoptedHidMetaClass(
-        "BaldurHidDevice", baseMeta, (unsigned int)sizeof(BaldurHidObj));
-    const OSReturn postRc = OSMetaClass::postModLoad(modHandle);
-    if (postRc != kOSReturnSuccess) {
-        printf("BALDUR HidDevice: postModLoad failed %x\n", postRc);
-        return false;
-    }
+        const volatile uint64_t *liveVtable = (const volatile uint64_t *)liveVtableAddr;
+        bool slotsValid = true;
+        for (unsigned s = 0; s < BALDUR_HID_SLOT_COUNT; ++s) {
+            const uintptr_t target = (uintptr_t)ptrauth_strip((void *)(uintptr_t)liveVtable[s],
+                                                              ptrauth_key_function_pointer);
+            if (!canonicalKernelVa(target) || (target & 3u) != 0) {
+                printf("BALDUR HidDevice: live vtable slot %u invalid (%p)\n", s, (void *)target);
+                slotsValid = false;
+                break;
+            }
+        }
+        if (!slotsValid) {
+            break;
+        }
 
-    __atomic_store_n(&gHidReady, 1u, __ATOMIC_RELEASE);
-    printf("BALDUR HidDevice: adopted IOHIDDevice (%u slots, size=0x%x, slide=%llx)\n",
-           (unsigned)BALDUR_HID_SLOT_COUNT, instSize, (unsigned long long)slide);
-    return true;
+        gLiveHidVtable = liveVtable;
+        gHidC2Addr = c2Addr;
+        for (unsigned s = 0; s < BALDUR_HID_SLOT_COUNT; ++s) {
+            const uint16_t div = baldur_hid_slot_diversity[s];
+            void *resigned = ptrauth_auth_and_resign(
+                (void *)(uintptr_t)liveVtable[s],
+                ptrauth_key_function_pointer,
+                ptrauth_blend_discriminator((void *)(uintptr_t)&liveVtable[s], div),
+                ptrauth_key_function_pointer,
+                ptrauth_blend_discriminator((void *)&gAdoptedHidVtable[s], div));
+            gAdoptedHidVtable[s] = (uint64_t)(uintptr_t)resigned;
+        }
+
+        installHidOverride(BALDUR_HID_SLOT_GET_METACLASS,  (void *)&hid_getMetaClass);
+        installHidOverride(BALDUR_HID_SLOT_NEW_TRANSPORT,  (void *)&hid_newTransportString);
+        installHidOverride(BALDUR_HID_SLOT_NEW_MANUF,      (void *)&hid_newManufacturerString);
+        installHidOverride(BALDUR_HID_SLOT_NEW_PRODUCT,    (void *)&hid_newProductString);
+        installHidOverride(BALDUR_HID_SLOT_NEW_VID,        (void *)&hid_newVendorIDNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_PID,        (void *)&hid_newProductIDNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_LOCATION,   (void *)&hid_newLocationIDNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_USAGE_PAGE,   (void *)&hid_newPrimaryUsagePageNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_USAGE,        (void *)&hid_newPrimaryUsageNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_COUNTRY_CODE, (void *)&hid_newCountryCodeNumber);
+        installHidOverride(BALDUR_HID_SLOT_NEW_DESC,         (void *)&hid_newReportDescriptor);
+        installHidOverride(BALDUR_HID_SLOT_GET_REPORT,       (void *)&hid_getReport);
+        installHidOverride(BALDUR_HID_SLOT_SET_REPORT,       (void *)&hid_setReport);
+
+        if (!gHidMeta) {
+            void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (!modHandle) {
+                printf("BALDUR HidDevice: preModLoad failed\n");
+                break;
+            }
+            AdoptedHidMetaClass *meta = new (gHidMetaStorage) AdoptedHidMetaClass(
+                "BaldurHidDevice", baseMeta, (unsigned int)sizeof(BaldurHidObj));
+            const OSReturn postRc = OSMetaClass::postModLoad(modHandle);
+            if (postRc != kOSReturnSuccess) {
+                printf("BALDUR HidDevice: postModLoad failed %x\n", postRc);
+                permanentFail = true;
+                break;
+            }
+            gHidMeta = meta;
+        }
+
+        ok = true;
+        printf("BALDUR HidDevice: adopted IOHIDDevice (%u slots, size=0x%x, slide=%llx)\n",
+               (unsigned)BALDUR_HID_SLOT_COUNT, instSize, (unsigned long long)slide);
+    } while (false);
+
+    if (ok) {
+        __atomic_store_n(&gHidState, kHidStateReady, __ATOMIC_RELEASE);
+        return true;
+    }
+    __atomic_store_n(&gHidState, permanentFail ? kHidStateFailed : kHidStateUninit, __ATOMIC_RELEASE);
+    return false;
 }
 
 extern "C" bool baldur_hid_register_event_driver_match(uint32_t vendorId, uint32_t productId, bool digitizer)
@@ -354,7 +440,12 @@ extern "C" IOService *baldur_hid_create_device(IOService *provider, const Baldur
     if (!provider || !cfg || !baldur_hid_ensure_ready()) {
         return nullptr;
     }
-    (void)baldur_hid_register_event_driver_match(cfg->vendorId, cfg->productId, cfg->digitizer);
+    if (!cfg->skipEventDriverMatch) {
+        if (!baldur_hid_register_event_driver_match(cfg->vendorId, cfg->productId, cfg->digitizer)) {
+            printf("BALDUR HidDevice: warning: addDrivers failed for vid=0x%04x pid=0x%04x\n",
+                   cfg->vendorId, cfg->productId);
+        }
+    }
 
     void *mem = OSObject::operator new(sizeof(BaldurHidObj));
     if (!mem) {
@@ -381,6 +472,10 @@ extern "C" IOService *baldur_hid_create_device(IOService *provider, const Baldur
         printf("BALDUR HidDevice: init failed for %s\n", cfg->product ? cfg->product : "HID");
         svc->release();
         return nullptr;
+    }
+    svc->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+    if (cfg->hasCountryCode) {
+        svc->setProperty("CountryCode", static_cast<unsigned long long>(cfg->countryCode), 32);
     }
     if (cfg->builtIn || cfg->digitizer) {
         svc->setProperty("Built-In", kOSBooleanTrue);
@@ -415,7 +510,7 @@ extern "C" IOService *baldur_hid_create_device(IOService *provider, const Baldur
 extern "C" IOReturn baldur_hid_handle_report(IOService *dev, IOMemoryDescriptor *report,
                                              uint32_t reportType, IOOptionBits options)
 {
-    if (!dev || !report || !__atomic_load_n(&gHidReady, __ATOMIC_ACQUIRE)) {
+    if (!dev || !report || __atomic_load_n(&gHidState, __ATOMIC_ACQUIRE) != kHidStateReady) {
         return kIOReturnNotReady;
     }
     typedef IOReturn (*HandleReportFn)(void *, IOMemoryDescriptor *, uint32_t, IOOptionBits);
