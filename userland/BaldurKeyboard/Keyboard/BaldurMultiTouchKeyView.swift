@@ -336,7 +336,7 @@ final class BaldurMultiTouchKeyView: NSView {
     private var modifierTracker = BaldurModifierTracker()
     private var hidComposer = BaldurHidStateComposer()
     private let soundEngine = BaldurKeySoundEngine()
-    private var lastSentReport: BaldurHidReport = .empty
+    private var lastSentReport: BaldurHidReport? = .empty
 
     private struct TouchContactID: Hashable, @unchecked Sendable {
         let key: AnyHashable
