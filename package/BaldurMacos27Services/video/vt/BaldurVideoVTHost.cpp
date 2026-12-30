@@ -854,7 +854,16 @@ int start(Session *s, const Header &h, const uint8_t *m, uint32_t n, bool tiles)
   s->starting = true;
   IOLockUnlock(s->lock);
 
-  auto finishStartFail = [&](int err) {
+  auto finishStartFail = [&](int err, uint32_t closeId = 0) {
+    if (closeId) {
+      const int cerr = baldur_video_native_close(closeId);
+      IOLockLock(s->lock);
+      s->closeError = cerr;
+      s->starting = false;
+      IOLockWakeup(s->lock, &s->starting, false);
+      IOLockUnlock(s->lock);
+      return err;
+    }
     IOLockLock(s->lock);
     s->starting = false;
     IOLockWakeup(s->lock, &s->starting, false);
@@ -870,14 +879,12 @@ int start(Session *s, const Header &h, const uint8_t *m, uint32_t n, bool tiles)
   const int rc = baldur_video_native_open(&nativeId);
   if (rc) return finishStartFail(rc == -16 ? kNotAvailableNow : kDecodeError);
   if (const int prc = baldur_video_native_prepare(nativeId, &s->config)) {
-    const int cerr = baldur_video_native_close(nativeId);
-    IOLockLock(s->lock); s->closeError = cerr; IOLockUnlock(s->lock);
-    return finishStartFail(prc == -16 ? kNotAvailableNow : kDecodeError);
+    return finishStartFail(prc == -16 ? kNotAvailableNow : kDecodeError, nativeId);
   }
 
   // Allocate & build tile requirements only AFTER baldur_video_native_prepare() returns,
   // off the 16 KiB XNU kernel stack.
-  constexpr uint32_t kReqBytes = 1024u;
+  constexpr uint32_t kReqBytes = contract::kTdsrMaxBytes;
   uint8_t *requirements = nullptr;
   uint32_t requirementsLen = 0;
   if (tiles) {
@@ -886,20 +893,20 @@ int start(Session *s, const Header &h, const uint8_t *m, uint32_t n, bool tiles)
     if (!p || !requirements) {
       if (requirements) IOFreeData(requirements, kReqBytes);
       delete p;
-      const int cerr = baldur_video_native_close(nativeId);
-      IOLockLock(s->lock); s->closeError = cerr; IOLockUnlock(s->lock);
-      return finishStartFail(kNoMemory);
+      return finishStartFail(kNoMemory, nativeId);
     }
     Writer w(requirements, kReqBytes);
+    w.header(cc("TDsr"), 0, s->uuid, 0);
     const int cba = contract::canvasAttributes(*p, s->config.pixelFormat());
+    w.plist(cc(",cba"), *p, cba);
+    p->reset();
     const int tdr = contract::tileRequirements(*p, *baldurvideo::caps::findById(s->config.codec()));
-    w.header(cc("TDsr"), 0, s->uuid, 0); w.plist(cc(",cba"), *p, cba); w.plist(cc(",tdr"), *p, tdr);
+    w.plist(cc(",tdr"), *p, tdr);
     delete p;
     if (!w.ok()) {
+      IOLog("BaldurVideoVT: dsts TDsr serialize overflow cap=%u codec=%08x\n", kReqBytes, s->config.format());
       IOFreeData(requirements, kReqBytes);
-      const int cerr = baldur_video_native_close(nativeId);
-      IOLockLock(s->lock); s->closeError = cerr; IOLockUnlock(s->lock);
-      return finishStartFail(kNoMemory);
+      return finishStartFail(kNoMemory, nativeId);
     }
     requirementsLen = w.size();
   }
@@ -908,13 +915,9 @@ int start(Session *s, const Header &h, const uint8_t *m, uint32_t n, bool tiles)
                                                                 s->config.s.codedWidth, s->config.s.codedHeight, s->config.depth);
   IOLockLock(s->lock);
   if (s->stopping || s->invalidating) {
-    s->starting = false;
-    IOLockWakeup(s->lock, &s->starting, false);
     IOLockUnlock(s->lock);
     if (requirements) IOFreeData(requirements, kReqBytes);
-    const int cerr = baldur_video_native_close(nativeId);
-    IOLockLock(s->lock); s->closeError = cerr; IOLockUnlock(s->lock);
-    return kBadState;
+    return finishStartFail(kBadState, nativeId);
   }
   s->native = nativeId;
   s->dpbaExtRight = initAttr.extendedPixelsRight;
@@ -922,33 +925,51 @@ int start(Session *s, const Header &h, const uint8_t *m, uint32_t n, bool tiles)
   s->tiles = tiles;
   s->started = true;
   s->workerRunning = true;
-  s->starting = false;
-  IOLockWakeup(s->lock, &s->starting, false);
   IOLockUnlock(s->lock);
 
   thread_t t = nullptr;
   if (kernel_thread_start(worker, s, &t) != KERN_SUCCESS) {
     if (requirements) IOFreeData(requirements, kReqBytes);
     IOLockLock(s->lock);
-    s->workerRunning = false;
     s->stopping = true;
     const uint32_t closeId = s->native;
     s->native = 0;
-    IOLockWakeup(s->lock, &s->workerRunning, false);
     IOLockUnlock(s->lock);
+    int cerr = 0;
     if (closeId) {
-      const int cerr = baldur_video_native_close(closeId);
-      IOLockLock(s->lock); s->closeError = cerr; IOLockUnlock(s->lock);
+      cerr = baldur_video_native_close(closeId);
     }
+    IOLockLock(s->lock);
+    if (closeId) s->closeError = cerr;
+    s->workerRunning = false;
+    s->starting = false;
+    IOLockWakeup(s->lock, &s->workerRunning, false);
+    IOLockWakeup(s->lock, &s->starting, false);
+    IOLockUnlock(s->lock);
     return kNoMemory;
   }
   thread_deallocate(t);
   if (tiles) {
-    sendRaw(s->client, requirements, requirementsLen);
+    const bool sent = sendRaw(s->client, requirements, requirementsLen);
     IOFreeData(requirements, kReqBytes);
+    if (!sent) {
+      failure(s, 21, kDecodeError);
+      IOLockLock(s->lock);
+      s->stopping = true;
+      s->starting = false;
+      IOLockWakeup(s->lock, &s->starting, false);
+      IOLockUnlock(s->lock);
+      baldur_video_native_wake();
+      IOLog("BaldurVideoVT: dsts TDsr send failed session %u len=%u\n", nativeId, requirementsLen);
+      return kDecodeError;
+    }
   } else {
     attributes(s, s->config.s.codedWidth, s->config.s.codedHeight);
   }
+  IOLockLock(s->lock);
+  s->starting = false;
+  IOLockWakeup(s->lock, &s->starting, false);
+  IOLockUnlock(s->lock);
   IOLog("BaldurVideoVT: %s native session %u %ux%u codec %08x profile %u level %u depth %u\n", tiles ? "dsts tile" : "dsta",
         nativeId, s->config.s.width, s->config.s.height, s->config.format(), s->config.s.profile, s->config.s.level, s->config.depth);
   return 0;

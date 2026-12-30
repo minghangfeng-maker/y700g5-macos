@@ -30,10 +30,10 @@ volatile uint32_t baldur_vtpv_sent, baldur_vtpv_dropped;
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;
 constexpr uint64_t MaxSendBytes = baldurvideo::vtcontract::kMaxMessageBytes;
-constexpr uint32_t QueueBytes = 256 * 1024; // 256 KiB host->guest IOSharedDataQueue
+constexpr uint32_t QueueBytes = baldurvideo::vtcontract::kHostQueueBytes; // 256 KiB host->guest IOSharedDataQueue
 constexpr uint32_t HeaderBytes = 48;        // 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
-constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = baldurvideo::vtcontract::kCaptureSlotBytes;
 
 uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
@@ -79,7 +79,9 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     if (!dup && cur < CaptureEntries) {
         uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
         uint8_t *slot = region + cur * CaptureBytes;
-        const uint32_t kept = length < CaptureBytes - 8 ? length : CaptureBytes - 8;
+        const uint32_t kept = length <= baldurvideo::vtcontract::kCapturePayloadBytes
+                                  ? length
+                                  : baldurvideo::vtcontract::kCapturePayloadBytes;
         memcpy(slot + 4, &direction, 4);
         memcpy(slot + 8, bytes, kept);
         memcpy(slot, &length, 4);

@@ -183,6 +183,7 @@ public:
         return n;
     }
     bool ok() const { return !failed && nodeCount > 0; }
+    void reset() { nodeCount = 0; kidCount = 0; failed = false; }
 
     // The bplist00 bytes of the tree whose top object is `top`, into out; 0 when it does not fit.
     uint32_t write(int top, uint8_t *out, uint32_t capacity) const {
@@ -291,7 +292,7 @@ private:
     uint32_t cap, len = 0;
     bool good = true;
     void bytes(const void *src, uint32_t n) {
-        if (!good || len + n > cap) { good = false; return; }
+        if (!good || n > cap - len) { good = false; return; }
         memcpy(out + len, src, n);
         len += n;
     }

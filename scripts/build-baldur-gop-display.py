@@ -979,14 +979,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) ||\n'
          '               !putNumber(source,"IOMFBCompressionSupport",0) ||\n'
          '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
-        # M13.6: Advertise 1:1 IOMFBScalingLimits (matching BaldurExtDisplay) so
-        # WindowServer never offloads 4.5% underscan/layer scaling to IOMFB
-        # (dst=43,122+1818x2901), eliminating CPU nearest-neighbor broken ink and
-        # keeping nativeFull=true for DPU zero-copy scanout. Boot-arg
-        # baldur-fb-scale=4 restores the upstream 4x scaling advertisement.
+        # M13.6: Keep 4x IOMFBScalingLimits by default so macOS HDMI display
+        # mirroring (e.g. 1920x1080 -> 1904x3040 on internal panel) passes
+        # IOMobileFramebuffer verify_swap instead of failing with e00002c2.
+        # Boot-arg baldur-fb-scale=1 remains available as a 1:1 scaling escape hatch.
         ('if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
-         'unsigned scaleLimit=1;PE_parse_boot_argn("baldur-fb-scale",&scaleLimit,sizeof(scaleLimit));\n'
-         '            if(scaleLimit<1 || scaleLimit>4)scaleLimit=1;\n'
+         'unsigned scaleLimit=4;PE_parse_boot_argn("baldur-fb-scale",&scaleLimit,sizeof(scaleLimit));\n'
+         '            if(scaleLimit<1 || scaleLimit>4)scaleLimit=4;\n'
          '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",scaleLimit) || !putNumber(scaling,"RGBLayer_MaxScale",scaleLimit))break;'),
         ('setProperty("TimingElements",timings) && ',
          'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) && '

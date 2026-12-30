@@ -27,6 +27,7 @@
 #include "../BaldurVideoStreamState.h"
 #include "../BaldurVideoDiagnostics.h"
 #include "../BaldurVideoSession.h"
+#include "../vt/BaldurVideoVTContract.h"
 
 using namespace baldurvideo;
 
@@ -580,12 +581,404 @@ static void testSmmuPoolAndZeroCopy() {
          mappedCnt, guardCnt, pool->usedPages, pool->pageCount);
 }
 
+static void testChunkedArenaMappingAndRollback() {
+  constexpr uint32_t kMaxDmaChunkBytes = 16u << 20;
+  constexpr unsigned kMaxArenaChunks = 256u;
+  constexpr uint64_t kRamBasePa = 0x880000000ull; // SM8850P 16 GiB RAM starts above 32 GiB (requires >=36-bit OAS)
+  constexpr uint64_t kOas36Limit = 1ull << 36;    // 64 GiB
+
+  auto pool = std::make_unique<vsmmu::Pool>();
+  const unsigned totalPages = vsmmu::kMaxPoolTablePages; // 1284
+  std::vector<uint64_t> ptBacking(size_t(totalPages) * 512u, 0ull);
+  std::vector<uint64_t *> ptVas(totalPages);
+  std::vector<uint64_t> ptPas(totalPages);
+  for (unsigned i = 0u; i < totalPages; ++i) {
+    ptVas[i] = ptBacking.data() + size_t(i) * 512u;
+    ptPas[i] = kRamBasePa + uint64_t(i) * 4096ull;
+  }
+  assert(pool->initPages(ptVas.data(), ptPas.data(), totalPages, kOas36Limit));
+  // Verify OAS=36 admits 16 GiB RAM [0x8_8000_0000, 0xC_8000_0000), last valid page,
+  // and rejects 0, unaligned, >= 64 GiB, and wraparound addresses near UINT64_MAX (P2-3).
+  assert(pool->validPa(0x880000000ull));
+  assert(pool->validPa(0xc7ffff000ull));
+  assert(pool->validPa(kOas36Limit - 4096ull));
+  assert(!pool->validPa(0ull));
+  assert(!pool->validPa(4095ull));
+  assert(!pool->validPa(4097ull));
+  assert(!pool->validPa(kOas36Limit - 4095ull));
+  assert(!pool->validPa(kOas36Limit));
+  assert(!pool->validPa(kOas36Limit + 4096ull));
+  assert(!pool->validPa(UINT64_MAX - 4095ull));
+  assert(!pool->validPa(UINT64_MAX));
+  // Direct static validPa(pa, paLimit) edge cases including high limits and small limits.
+  static_assert(vsmmu::Pool::validPa(kOas36Limit - 4096ull, kOas36Limit), "last valid page");
+  static_assert(!vsmmu::Pool::validPa(kOas36Limit, kOas36Limit), "exact limit rejected");
+  static_assert(!vsmmu::Pool::validPa(UINT64_MAX - 4095ull, kOas36Limit), "wraparound PA rejected");
+  static_assert(!vsmmu::Pool::validPa(UINT64_MAX - 4095ull, UINT64_MAX), "highest aligned page wraps 64-bit end");
+  static_assert(vsmmu::Pool::validPa(UINT64_MAX - 4095ull - 4096ull, UINT64_MAX), "last full page below UINT64_MAX");
+  static_assert(!vsmmu::Pool::validPa(4096ull, 4096ull), "pa == limit rejected");
+  static_assert(!vsmmu::Pool::validPa(4096ull, 0ull), "zero limit rejected");
+
+  vsmmu::IovaSpace<BALDUR_VIDEO_ARENA_BASE, BALDUR_VIDEO_IOVA_LIMIT> arenaSpace;
+
+  const struct {
+    const char *label;
+    caps::CodecId id;
+    uint32_t w, h, depth, minDpb;
+  } matrix[] = {
+    {"4K AV1 8-bit",   caps::CodecId::Av1,  3840u, 2160u,  8u, 11u},
+    {"4K AV1 10-bit",  caps::CodecId::Av1,  3840u, 2160u, 10u, 11u},
+    {"4K HEVC 8-bit",  caps::CodecId::Hevc, 3840u, 2176u,  8u, 16u},
+    {"4K HEVC 10-bit", caps::CodecId::Hevc, 3840u, 2176u, 10u, 16u},
+    {"1080p AVC 8b",   caps::CodecId::Avc,  1920u, 1088u,  8u, 16u},
+    {"1080p HEVC 10b", caps::CodecId::Hevc, 1920u, 1088u, 10u,  6u},
+    {"8K HEVC 8-bit",  caps::CodecId::Hevc, 7680u, 4320u,  8u,  6u},
+    {"8K AV1 8-bit",   caps::CodecId::Av1,  7680u, 4320u,  8u, 11u},
+  };
+
+  for (const auto &tc : matrix) {
+    session::Layout layout;
+    assert(layout.initCodec(tc.id, tc.w, tc.h, tc.depth, tc.minDpb));
+    const uint32_t span = layout.arenaBytes();
+    assert(span > 0u && span <= session::kArenaBytes);
+    const uint32_t iova = arenaSpace.take(span);
+    assert(iova == BALDUR_VIDEO_ARENA_BASE);
+    layout.place(iova, nullptr); // Chunked kernel path: no single contiguous arena VA!
+    pool->unmap(iova, span / 4096u);
+
+    std::vector<std::vector<uint8_t>> cpuBufs;
+    std::vector<uint64_t> expectedPa(span / 4096u, 0ull);
+    uint64_t nextPa = kRamBasePa + 0x10000000ull; // 0x8_9000_0000
+    unsigned chunks = 0u;
+    uint32_t backed = 0u;
+    uint32_t maxChunk = 0u;
+    uint32_t maxDmaChunk = 0u;
+
+    for (unsigned bi = 0u; bi < layout.used; ++bi) {
+      auto &b = layout.buf[bi];
+      const uint32_t alignedCap = session::Layout::bufferMappedBytes(b);
+      const bool needsCpu = session::Layout::bufferNeedsCpu(b.type);
+      const uint32_t maxStep = needsCpu ? alignedCap : kMaxDmaChunkBytes;
+
+      if (needsCpu) {
+        cpuBufs.emplace_back(alignedCap, 0u);
+        b.va = cpuBufs.back().data();
+        // Exercise CPU read/write at head & tail of every Bitstream and Raw buffer.
+        const uint8_t tag = uint8_t((bi + 1u) & 0xffu);
+        uint8_t *va = const_cast<uint8_t *>(layout.bufferCpu(b));
+        assert(va == b.va);
+        va[0] = tag;
+        va[b.capacity - 1u] = uint8_t(~tag);
+        assert(va[0] == tag && va[b.capacity - 1u] == uint8_t(~tag));
+      } else {
+        assert(b.va == nullptr && layout.bufferCpu(b) == nullptr);
+      }
+
+      for (uint32_t done = 0u; done < alignedCap;) {
+        uint32_t chunkBytes = alignedCap - done;
+        if (chunkBytes > maxStep) chunkBytes = maxStep;
+        assert(chunks < kMaxArenaChunks);
+        ++chunks;
+        backed += chunkBytes;
+        if (chunkBytes > maxChunk) maxChunk = chunkBytes;
+        if (!needsCpu && chunkBytes > maxDmaChunk) maxDmaChunk = chunkBytes;
+
+        const unsigned chunkPages = chunkBytes / 4096u;
+        std::vector<uint64_t> slicePas(chunkPages);
+        const unsigned basePage = (b.off + done) / 4096u;
+        for (unsigned p = 0u; p < chunkPages; ++p) {
+          slicePas[p] = nextPa;
+          expectedPa[basePage + p] = nextPa;
+          nextPa += 4096ull;
+        }
+        assert(pool->mapArenaSlice(iova + b.off + done, slicePas.data(), chunkPages));
+        done += chunkBytes;
+      }
+    }
+
+    assert(chunks <= kMaxArenaChunks);
+    assert(maxDmaChunk <= kMaxDmaChunkBytes);
+    assert(backed == layout.mappedBytes());
+    assert(backed < span); // Physical pages saved on 16 KiB guard gaps & 2 MiB rounding
+    assert(pool->verifyArenaGuards(layout, span));
+
+    // Independently verify every single mapped page and every unmapped guard gap page!
+    const unsigned totalArenaPages = span / 4096u;
+    unsigned mappedCount = 0u, guardCount = 0u;
+    for (unsigned p = 0u; p < totalArenaPages; ++p) {
+      const uint64_t got = pool->walk(iova + 4096u * p);
+      assert(got == expectedPa[p]);
+      if (expectedPa[p]) ++mappedCount;
+      else ++guardCount;
+    }
+    assert(mappedCount == backed / 4096u && guardCount > 0u);
+
+    printf("  [METRIC] %-14s: span=%6.2f MiB -> backed=%6.2f MiB (saved=%4.2f MiB) chunks=%3u maxChunk=%5.2f MiB (maxDma=%5.2f MiB)\n",
+           tc.label, double(span) / 1048576.0, double(backed) / 1048576.0,
+           double(span - backed) / 1048576.0, chunks,
+           double(maxChunk) / 1048576.0, double(maxDmaChunk) / 1048576.0);
+
+    // Clean teardown and verify complete unmap + IOVA reclamation.
+    pool->clearArena(layout, span);
+    for (unsigned p = 0u; p < totalArenaPages; ++p)
+      assert(pool->walk(iova + 4096u * p) == 0ull);
+    arenaSpace.give(iova, span);
+    layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
+    for (unsigned bi = 0u; bi < layout.used; ++bi)
+      assert(layout.buf[bi].va == nullptr);
+    assert(arenaSpace.take(span) == BALDUR_VIDEO_ARENA_BASE);
+    arenaSpace.give(BALDUR_VIDEO_ARENA_BASE, span);
+  }
+
+  // Mid-allocation failure rollback test on 4K AV1 10-bit (bad PA >= paLimit).
+  {
+    session::Layout layout;
+    assert(layout.initCodec(caps::CodecId::Av1, 3840u, 2160u, 10u, 11u));
+    const uint32_t span = layout.arenaBytes();
+    const uint32_t iova = arenaSpace.take(span);
+    assert(iova == BALDUR_VIDEO_ARENA_BASE);
+    layout.place(iova, nullptr);
+    pool->unmap(iova, span / 4096u);
+
+    // Map first 3 buffers cleanly, then attempt a slice with an out-of-range PA.
+    uint64_t nextPa = kRamBasePa + 0x20000000ull;
+    for (unsigned bi = 0u; bi < 3u; ++bi) {
+      const auto &b = layout.buf[bi];
+      const unsigned pages = session::Layout::bufferMappedBytes(b) / 4096u;
+      std::vector<uint64_t> pas(pages);
+      for (unsigned p = 0u; p < pages; ++p) { pas[p] = nextPa; nextPa += 4096ull; }
+      assert(pool->mapArenaSlice(iova + b.off, pas.data(), pages));
+    }
+    const auto &badBuf = layout.buf[3];
+    const unsigned badPages = session::Layout::bufferMappedBytes(badBuf) / 4096u;
+    std::vector<uint64_t> badPas(badPages, nextPa);
+    badPas[badPages - 1u] = kOas36Limit; // Out of range!
+    assert(!pool->mapArenaSlice(iova + badBuf.off, badPas.data(), badPages));
+    // Partial arena must fail guard verification before rollback.
+    assert(!pool->verifyArenaGuards(layout, span));
+    // Rollback unmaps every partial PTE and returns IOVA cleanly.
+    pool->clearArena(layout, span);
+    for (unsigned p = 0u; p < span / 4096u; ++p)
+      assert(pool->walk(iova + 4096u * p) == 0ull);
+    arenaSpace.give(iova, span);
+    layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
+    assert(arenaSpace.take(span) == BALDUR_VIDEO_ARENA_BASE);
+    arenaSpace.give(BALDUR_VIDEO_ARENA_BASE, span);
+  }
+
+  // End-to-end 4K AV1 10-bit Session with per-buffer b.va (layout.cpu == nullptr!).
+  {
+    MockOwner owner;
+    owner.ebdEchoFlags = 0x200000d0u;
+    owner.pscW = 3840u;
+    owner.pscH = 2160u;
+    owner.pscDepth = 10u;
+    owner.pscN = 11u;
+
+    session::Layout layout;
+    assert(layout.initCodec(caps::CodecId::Av1, 3840u, 2160u, 10u, 11u));
+    layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
+    assert(layout.cpu == nullptr);
+
+    // Back ONLY Bitstream and Raw buffers with independent CPU allocations (DMA-only stay va==nullptr).
+    std::vector<std::vector<uint8_t>> cpuBacking;
+    for (unsigned bi = 0u; bi < layout.used; ++bi) {
+      auto &b = layout.buf[bi];
+      if (session::Layout::bufferNeedsCpu(b.type)) {
+        cpuBacking.emplace_back(session::Layout::bufferMappedBytes(b), 0u);
+        b.va = cpuBacking.back().data();
+      }
+    }
+
+    session::Session<MockOwner> sess(owner, layout);
+    sess.sessionId = 0x56340010u;
+    sess.streaming = true;
+    sess.initialRawCount = 2u;
+    sess.activeWidth = 3840u;
+    sess.activeHeight = 2152u; // MockOwner replyPsc sets crop[1] = 8 -> 2160 - 8 = 2152
+    sess.expectedDepth = 10u;
+    sess.expectedProfile = 0u;
+    sess.expectedLevel = 13u;
+    sess.psc.depth = (10u << 16) | 10u;
+    sess.psc.resolution = (3840u << 16) | 2160u;
+    sess.psc.n = 11u;
+    sess.initialPsc = sess.psc;
+
+    assert(sess.prepareInput() == 0);
+    const uint8_t au1[48] = {0x12, 0x00, 0x0a, 0x0c, 0xaa, 0xbb, 0xcc, 0xdd};
+    assert(sess.nativeInput(0x56340010u, au1, sizeof(au1), 5001ull));
+    assert(sess.transaction() == 0);
+    // Verify Bitstream[0] received exact bytes via per-buffer va without layout.cpu!
+    assert(memcmp(const_cast<const uint8_t *>(layout.find(session::Bitstream, 0u)->va), au1, sizeof(au1)) == 0);
+
+    assert(sess.pump() == 0);
+    session::Session<MockOwner>::OutputFrame out;
+    assert(sess.popOutput(out) && out.token == 5001ull);
+    assert(sess.releaseOutput(out.index, out.token) == 0);
+
+    const uint8_t au2[32] = {0x32, 0x1e, 0xde, 0xad, 0xbe, 0xef};
+    assert(sess.streamSubmit(au2, sizeof(au2), 5002ull) == 0);
+    assert(memcmp(const_cast<const uint8_t *>(layout.find(session::Bitstream, 0u)->va), au2, sizeof(au2)) == 0 ||
+           memcmp(const_cast<const uint8_t *>(layout.find(session::Bitstream, 1u)->va), au2, sizeof(au2)) == 0);
+    assert(sess.pump() == 0);
+    assert(sess.popOutput(out) && out.token == 5002ull);
+    assert(sess.releaseOutput(out.index, out.token) == 0);
+
+    assert(sess.beginDrain() == 0);
+    assert(sess.pump() == 0);
+    assert(sess.drainStatus() == 1);
+    assert(sess.shutdown(true) == 0);
+    assert(sess.r.stopRaw && sess.r.stopInput && sess.r.closed);
+  }
+
+  printf("[PASS] Chunked Arena Mapping, Guard Gaps, Rollback & 4K AV1 Per-Buffer VA Session\n");
+}
+
+static void testVtWireMessages() {
+  using namespace vtwire;
+  namespace contract = baldurvideo::vtcontract;
+
+  constexpr uint32_t kReqBytes = contract::kTdsrMaxBytes;
+  constexpr uint32_t kQueueBytes = contract::kHostQueueBytes;
+  constexpr uint32_t kCapturePayloadBytes = contract::kCapturePayloadBytes;
+  static_assert(kReqBytes == kCapturePayloadBytes, "TDsr capacity must match diagnostic capture net payload");
+  static_assert(kReqBytes == contract::kCaptureSlotBytes - contract::kCaptureHeaderBytes, "capture header accounting");
+  const uint8_t uuid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+  // 1. Test dsts TDsr (,cba + ,tdr) for ALL 4 codecs x 8-bit & 10-bit pixel formats!
+  auto plist = std::make_unique<Plist>();
+  uint32_t maxTdsrSize = 0u;
+  uint32_t maxSharedPlistTdsrSize = 0u;
+  for (uint32_t i = 0u; i < caps::kCodecCount; ++i) {
+    const auto &c = caps::kCodecs[i];
+    const uint32_t depths[2] = {8u, 10u};
+    for (uint32_t depth : depths) {
+      if (!caps::is10BitPixelFormatSupported(c.id, depth)) continue;
+      const uint32_t pixFmt = (depth == 10u) ? cc("x420") : cc("420v");
+
+      // Separate Plist serialization (via p->reset(), matching BaldurVideoVTHost.cpp fix)
+      std::vector<uint8_t> buf(kReqBytes, 0u);
+      Writer w(buf.data(), kReqBytes);
+      w.header(cc("TDsr"), 0u, uuid, 0u);
+      plist->reset();
+      const int cba = contract::canvasAttributes(*plist, pixFmt);
+      assert(plist->ok() && cba >= 0);
+      w.plist(cc(",cba"), *plist, cba);
+      plist->reset();
+      const int tdr = contract::tileRequirements(*plist, c);
+      assert(plist->ok() && tdr >= 0);
+      w.plist(cc(",tdr"), *plist, tdr);
+
+      assert(w.ok());
+      assert(w.size() > HeaderBytes && w.size() <= kReqBytes);
+      assert(w.size() <= kCapturePayloadBytes && w.size() < kQueueBytes);
+      assert(contract::message(buf.data(), w.size()));
+      Param pCba, pTdr;
+      assert(param(buf.data(), w.size(), cc(",cba"), pCba) && pCba.type == cc("=pls") &&
+             pCba.size >= 40u && memcmp(pCba.value, "bplist00", 8) == 0);
+      assert(param(buf.data(), w.size(), cc(",tdr"), pTdr) && pTdr.type == cc("=pls") &&
+             pTdr.size >= 40u && memcmp(pTdr.value, "bplist00", 8) == 0);
+      if (w.size() > maxTdsrSize) maxTdsrSize = w.size();
+      printf("  [VT TDsr] %-4s %2u-bit (%08x): total=%u B (cba=%u B, tdr=%u B) <= kReqBytes=%u\n",
+             c.fourccStr, depth, pixFmt, w.size(), pCba.size, pTdr.size, kReqBytes);
+
+      // Confirm why the legacy 1024-byte single-Plist buffer overflowed (> 1024 B)
+      std::vector<uint8_t> sharedBuf(kReqBytes, 0u);
+      Writer ws(sharedBuf.data(), kReqBytes);
+      plist->reset();
+      const int scba = contract::canvasAttributes(*plist, pixFmt);
+      const int stdr = contract::tileRequirements(*plist, c);
+      ws.header(cc("TDsr"), 0u, uuid, 0u);
+      ws.plist(cc(",cba"), *plist, scba);
+      ws.plist(cc(",tdr"), *plist, stdr);
+      assert(ws.ok());
+      assert(ws.size() > 1024u); // Reproduces the exact -12904 bug under old kReqBytes=1024!
+      if (ws.size() > maxSharedPlistTdsrSize) maxSharedPlistTdsrSize = ws.size();
+    }
+  }
+
+  // Exact boundary check for shared TDsr / capture net payload capacity (P2-4):
+  // kTdsrMaxBytes (8184 B) fits completely; kTdsrMaxBytes + 1 B is rejected by Writer.
+  {
+    constexpr uint32_t kParaHeaderBytes = 16u;
+    constexpr uint32_t kExactPayload = kReqBytes - HeaderBytes - kParaHeaderBytes;
+    std::vector<uint8_t> payload(kExactPayload + 1u, 0x5au);
+    std::vector<uint8_t> out(kReqBytes, 0u);
+
+    Writer wExact(out.data(), kReqBytes);
+    wExact.header(cc("TDsr"), 0u, uuid, 0u);
+    wExact.raw(cc(",dat"), cc("=dat"), payload.data(), kExactPayload);
+    assert(wExact.ok());
+    assert(wExact.size() == kReqBytes);
+    assert(wExact.size() == kCapturePayloadBytes);
+    assert(contract::message(out.data(), wExact.size()));
+
+    Writer wOver(out.data(), kReqBytes);
+    wOver.header(cc("TDsr"), 0u, uuid, 0u);
+    wOver.raw(cc(",dat"), cc("=dat"), payload.data(), kExactPayload + 1u);
+    assert(!wOver.ok());
+  }
+
+  // 2. Audit all other VTHost Plist/Writer buffers (decs, dcap, Dpba) for generous headroom.
+  {
+    // decs inventory (all 4 codecs) vs kInventoryBytes = 4096
+    std::vector<uint8_t> invBuf(4096u, 0u);
+    plist->reset();
+    int entries[caps::kCodecCount] = {};
+    for (uint32_t i = 0u; i < caps::kCodecCount; ++i)
+      entries[i] = contract::inventoryEntry(*plist, caps::kCodecs[i]);
+    const int list = plist->array(entries, caps::kCodecCount);
+    assert(plist->ok() && list >= 0);
+    Writer w(invBuf.data(), uint32_t(invBuf.size()));
+    w.header(cc("decs"), FlagReply, uuid, 1u);
+    w.plist(cc(",dec"), *plist, list);
+    w.u32(cc(",ver"), 6u);
+    assert(w.ok() && contract::message(invBuf.data(), w.size()));
+    printf("  [VT decs] 4-codec inventory: %u B / 4096 B\n", w.size());
+  }
+  {
+    // dcap per codec vs kCapabilitiesBytes = 2048
+    uint32_t maxDcap = 0u;
+    for (uint32_t i = 0u; i < caps::kCodecCount; ++i) {
+      std::vector<uint8_t> capBuf(2048u, 0u);
+      plist->reset();
+      const int root = contract::capabilities(*plist, caps::kCodecs[i]);
+      assert(plist->ok() && root >= 0);
+      Writer w(capBuf.data(), uint32_t(capBuf.size()));
+      w.header(cc("dcap"), FlagReply, uuid, 2u);
+      w.s32(cc(",err"), 0);
+      w.u32(cc(",ver"), 6u);
+      w.plist(cc(",dca"), *plist, root);
+      assert(w.ok() && contract::message(capBuf.data(), w.size()));
+      if (w.size() > maxDcap) maxDcap = w.size();
+    }
+    printf("  [VT dcap] max per-codec:     %u B / 2048 B\n", maxDcap);
+  }
+  {
+    // Dpba (with both ExtendedPixelsBottom and ExtendedPixelsRight) vs stack b[768]
+    uint8_t dpbaBuf[768] = {};
+    plist->reset();
+    const int attrs = contract::pixelBufferAttributes(*plist, 672u, 378u, 688u, 384u, cc("420v"), 8u);
+    assert(plist->ok() && attrs >= 0);
+    Writer w(dpbaBuf, sizeof(dpbaBuf));
+    w.header(cc("Dpba"), 0u, uuid, 0u);
+    w.plist(cc(",pba"), *plist, attrs);
+    assert(w.ok() && contract::message(dpbaBuf, w.size()));
+    printf("  [VT Dpba] max w/ extRight+Bottom: %u B / 768 B\n", w.size());
+  }
+
+  printf("[PASS] BaldurVideoVT Wire Messages (TDsr max=%u B [old shared=%u B > 1024], kReqBytes=%u, QueueBytes=%u)\n",
+         maxTdsrSize, maxSharedPlistTdsrSize, kReqBytes, kQueueBytes);
+}
+
 int main() {
   testCaps();
   testVpu4Geometry();
   testBuffersAndLoad();
   testSessionVpu4AndPatch0094();
   testSmmuPoolAndZeroCopy();
+  testChunkedArenaMappingAndRollback();
+  testVtWireMessages();
   printf("ALL BALDUR VPU 4.0 HOST TESTS PASSED!\n");
   return 0;
 }

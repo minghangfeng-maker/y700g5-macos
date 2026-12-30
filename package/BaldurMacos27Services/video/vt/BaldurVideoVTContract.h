@@ -12,6 +12,19 @@ constexpr uint32_t kMaxAuBytes = 8u << 20;
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 16u << 20;
+// Host->guest IOSharedDataQueue & diagnostic capture slot geometry shared across
+// BaldurVideoVTParavirt.cpp, BaldurVideoVTHost.cpp, and host unit tests.
+// Each capture slot is kCaptureSlotBytes (8192 B) with an 8-byte header (length + direction),
+// leaving kCapturePayloadBytes (8184 B) of net payload without truncation.
+constexpr uint32_t kHostQueueBytes = 256u * 1024u;
+constexpr uint32_t kCaptureSlotBytes = 8192u;
+constexpr uint32_t kCaptureHeaderBytes = 8u;
+constexpr uint32_t kCapturePayloadBytes = kCaptureSlotBytes - kCaptureHeaderBytes;
+// Maximum serialized dsts TDsr payload: aligned to kCapturePayloadBytes so every valid TDsr
+// fits cleanly inside both a diagnostic capture slot (no truncation) and the host->guest queue.
+constexpr uint32_t kTdsrMaxBytes = kCapturePayloadBytes;
+static_assert(kTdsrMaxBytes == 8184u && kTdsrMaxBytes <= kCapturePayloadBytes && kTdsrMaxBytes < kHostQueueBytes,
+              "TDsr payload limit must fit within diagnostic capture net capacity and host->guest queue");
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // supports up to 8K P010 IOSurface
 // A tile session's canvas: up to the decoder's own picture side, as P010 with IOSurface row/plane padding.
 constexpr uint32_t kMaxCanvasSide = caps::kMaxWidth, kMaxCanvasBytes = 256u << 20;

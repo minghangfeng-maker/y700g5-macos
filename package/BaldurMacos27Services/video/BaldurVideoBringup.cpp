@@ -227,13 +227,28 @@ struct BridgeReport {
 	uint32_t fsr;
 };
 
-struct ArenaBacking {
+constexpr uint32_t kMaxDmaChunkBytes = 16u << 20; /* 16 MiB cap per DMA-only chunk */
+constexpr unsigned kMaxArenaChunks   = 256u;      /* mathematical upper bound <= kSlots(141) + 1532/16(95) = 236 */
+constexpr unsigned kArenaBatchPages  = 4096u;     /* 16 MiB transient PA batch (32 KiB) */
+
+struct ArenaChunk {
 	IOBufferMemoryDescriptor *mem;
-	uint64_t *pages;
-	uint64_t pagesBytes;
-	volatile uint8_t *cpu;
 	uint32_t bytes;
 	bool prepared;
+};
+
+struct ArenaBacking {
+	ArenaChunk chunks[kMaxArenaChunks];
+	IOBufferMemoryDescriptor *bufMem[baldurvideo::session::kSlots]; /* non-owning view for single-chunk CPU buffers */
+	unsigned chunkCount;
+	uint32_t iovaBytes;
+	uint32_t backedBytes;
+	bool mapped;
+
+	IOBufferMemoryDescriptor *bufferMem(ptrdiff_t idx) const {
+		if (idx < 0 || static_cast<size_t>(idx) >= baldurvideo::session::kSlots) return nullptr;
+		return bufMem[idx];
+	}
 };
 
 struct ZeroCopyPin {
@@ -342,6 +357,8 @@ struct VideoState {
 	vload::Sessions sessions;
 	vload::Budget budget;
 	NativeOwner *decoders[vload::kMaxSessions];
+	uint64_t lastDiagLogUs;
+	uint32_t diagLogCount;
 
 	uint32_t reqLevel;
 	int32_t stage;
@@ -363,6 +380,17 @@ uint32_t gProbeStarted = 0u;
 struct sysctl_oid gVpuOid = {};
 bool gVpuSysctlReg = false;
 
+inline int32_t loadQuarantineReason(const VideoState *s) {
+	return __atomic_load_n(&s->quarantineReason, __ATOMIC_ACQUIRE);
+}
+
+inline void setQuarantineReason(VideoState *s, int32_t reason) {
+	if (!reason) return;
+	if (!__atomic_load_n(&s->quarantineReason, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&s->quarantineReason, reason, __ATOMIC_RELEASE);
+	}
+}
+
 void publishSnap(VideoState *s) {
 	if (!s || !s->diagLock) {
 		return;
@@ -383,7 +411,7 @@ void publishSnap(VideoState *s) {
 	s->snap.ccFailVal = s->cc.failed_value;
 	s->snap.nativeReady = __atomic_load_n(&s->nativeReady, __ATOMIC_RELAXED);
 	s->snap.activeSessions = s->budget.count;
-	s->snap.quarantineReason = s->quarantineReason;
+	s->snap.quarantineReason = loadQuarantineReason(s);
 	memcpy(s->snap.fwVersion, s->fwVersion, sizeof(s->snap.fwVersion));
 	IOLockUnlock(s->diagLock);
 }
@@ -629,7 +657,10 @@ void surveyL1(VideoState *s) {
 
 bool unrouteWrittenSmrsLocked(VideoState *s) {
 	bool ok = true;
-	for (unsigned k = s->smmuWrittenCount; k-- > 0u;) {
+	bool cleared[BALDUR_VIDEO_SID_COUNT] = {};
+	const unsigned count = s->smmuWrittenCount <= BALDUR_VIDEO_SID_COUNT
+		? s->smmuWrittenCount : BALDUR_VIDEO_SID_COUNT;
+	for (unsigned k = count; k-- > 0u;) {
 		const uint32_t sl = s->smmuSlots[k];
 		if (sl < 1u || sl >= 128u) {
 			ok = false;
@@ -653,10 +684,137 @@ bool unrouteWrittenSmrsLocked(VideoState *s) {
 		}
 		if (rd32(s->smmu, 0x800u + 4u * sl) != 0u || rd32(s->smmu, 0xc00u + 4u * sl) != 0u) {
 			ok = false;
+		} else {
+			cleared[k] = true;
 		}
 	}
-	s->smmuWrittenCount = 0u;
+	unsigned keep = 0u;
+	for (unsigned k = 0u; k < count; ++k) {
+		if (!cleared[k]) {
+			if (keep != k) {
+				s->smmuSlots[keep] = s->smmuSlots[k];
+				s->smmuWrittenSmr[keep] = s->smmuWrittenSmr[k];
+				s->smmuWrittenS2cr[keep] = s->smmuWrittenS2cr[k];
+			}
+			++keep;
+		}
+	}
+	s->smmuWrittenCount = keep;
 	return ok;
+}
+
+bool allowDiagLogLocked(VideoState *s) {
+	if (!s) return true;
+	const uint64_t now = nowUs();
+	if (s->diagLogCount < 20u || now < s->lastDiagLogUs || now - s->lastDiagLogUs >= 2000000ull) {
+		s->lastDiagLogUs = now;
+		++s->diagLogCount;
+		return true;
+	}
+	return false;
+}
+
+bool checkDescriptorPagesWithinLimit(IOBufferMemoryDescriptor *desc, uint64_t bytes, uint64_t paLimit,
+                                     uint64_t *outBadPa, bool *outAboveLimit) {
+	if (outBadPa) *outBadPa = 0ull;
+	if (outAboveLimit) *outAboveLimit = false;
+	if (!desc || !bytes || (bytes & 4095ull)) return false;
+	for (uint64_t off = 0ull; off < bytes;) {
+		IOByteCount seg = 0;
+		const addr64_t pa = desc->getPhysicalSegment(static_cast<IOByteCount>(off), &seg, kIOMemoryMapperNone);
+		const uint64_t rem = bytes - off;
+		const uint64_t seg64 = static_cast<uint64_t>(seg);
+		const uint64_t run = (seg64 < rem ? seg64 : rem) & ~4095ull;
+		if (!pa || (pa & 4095ull) || run < 4096ull) {
+			if (outBadPa) *outBadPa = pa;
+			return false;
+		}
+		if (pa >= paLimit || run > paLimit - pa) {
+			if (outBadPa) *outBadPa = pa;
+			if (outAboveLimit) *outAboveLimit = true;
+			return false;
+		}
+		off += run;
+	}
+	return true;
+}
+
+/* Allocate a DMA-capable IOBufferMemoryDescriptor whose pages all lie strictly below paLimit.
+ * When paLimit >= 64 GiB (1ULL << 36, covering all 16 GiB RAM on SM8850P), prefer
+ * inTaskWithOptions() so XNU allocates regular non-contiguous 4 KiB pages instead of routing
+ * through IOKernelAllocateWithPhysicalRestrict -> kmem_alloc_contig. Fall back to
+ * inTaskWithPhysicalMask() only when paLimit < 64 GiB or a page >= paLimit is observed. */
+bool allocDmaBuffer(uint64_t bytes, uint64_t paLimit, IOBufferMemoryDescriptor **outMem,
+                    bool *outUsedMask, uint64_t *outBadPa, const char **outFailStep) {
+	if (outMem) *outMem = nullptr;
+	if (outUsedMask) *outUsedMask = false;
+	if (outBadPa) *outBadPa = 0ull;
+	if (outFailStep) *outFailStep = "arg";
+	if (!bytes || (bytes & 4095ull) || paLimit < (1ULL << 32) || !outMem) return false;
+
+	if (paLimit >= (1ULL << 36)) {
+		IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithOptions(
+			kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, 4096u);
+		if (!desc) {
+			if (outFailStep) *outFailStep = "iobmd_alloc";
+			return false;
+		}
+		if (desc->prepare() != kIOReturnSuccess) {
+			desc->release();
+			if (outFailStep) *outFailStep = "iobmd_prepare";
+			return false;
+		}
+		if (!desc->getBytesNoCopy()) {
+			desc->complete();
+			desc->release();
+			if (outFailStep) *outFailStep = "iobmd_va";
+			return false;
+		}
+		bool aboveLimit = false;
+		if (checkDescriptorPagesWithinLimit(desc, bytes, paLimit, outBadPa, &aboveLimit)) {
+			*outMem = desc;
+			if (outUsedMask) *outUsedMask = false;
+			if (outFailStep) *outFailStep = "ok";
+			return true;
+		}
+		desc->complete();
+		desc->release();
+		if (!aboveLimit) {
+			if (outFailStep) *outFailStep = "valid_pa";
+			return false;
+		}
+	}
+
+	/* Fallback path: paLimit < 64 GiB or a page >= paLimit was encountered. */
+	const uint64_t physMask = (paLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
+	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, physMask);
+	if (!desc) {
+		if (outFailStep) *outFailStep = "iobmd_mask_alloc";
+		return false;
+	}
+	if (desc->prepare() != kIOReturnSuccess) {
+		desc->release();
+		if (outFailStep) *outFailStep = "iobmd_mask_prepare";
+		return false;
+	}
+	if (!desc->getBytesNoCopy()) {
+		desc->complete();
+		desc->release();
+		if (outFailStep) *outFailStep = "iobmd_mask_va";
+		return false;
+	}
+	bool aboveLimit = false;
+	if (!checkDescriptorPagesWithinLimit(desc, bytes, paLimit, outBadPa, &aboveLimit)) {
+		desc->complete();
+		desc->release();
+		if (outFailStep) *outFailStep = "valid_pa_mask";
+		return false;
+	}
+	*outMem = desc;
+	if (outUsedMask) *outUsedMask = true;
+	if (outFailStep) *outFailStep = "ok";
+	return true;
 }
 
 /* Gunyah-safe SM8850P APPS SMMU Stage-1 setup for the 4 non-secure video SIDs.
@@ -666,6 +824,14 @@ bool unrouteWrittenSmrsLocked(VideoState *s) {
 int setupVideoSmmu(VideoState *s, bool fullPool) {
 	if (s->smmuActive) {
 		return 0;
+	}
+	if (loadQuarantineReason(s) != 0 || s->ptDesc || s->ucDesc) {
+		if (s->ptDesc || s->ucDesc) {
+			setQuarantineReason(s, kErrSmmu);
+		}
+		WUJI_LOG("BALDUR VPU: refusing SMMU setup while quarantined or retaining descriptors (q=%d pt=%u uc=%u)\n",
+		         loadQuarantineReason(s), s->ptDesc ? 1u : 0u, s->ucDesc ? 1u : 0u);
+		return EBUSY;
 	}
 	if (!s->smmuPool) {
 		s->smmuPool = static_cast<vsmmu::Pool *>(IOMallocZeroData(sizeof(vsmmu::Pool)));
@@ -702,13 +868,19 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 
 	const uint32_t iasCode = id2 & 0xfu;
 	const uint32_t oasCode = (id2 >> 4) & 0xfu;
-	const uint32_t psCode = iasCode < oasCode ? iasCode : oasCode;
-	const uint32_t paBits = smmuOasBits(psCode);
-	if (!paBits) {
+	const uint32_t iasBits = smmuOasBits(iasCode);
+	const uint32_t oasBits = smmuOasBits(oasCode);
+	if (!oasBits) {
+		WUJI_LOG("BALDUR VPU: smmu unsupported OAS id2=%#x ias=%u(%u) oas=%u(%u)\n",
+		         id2, iasCode, iasBits, oasCode, oasBits);
 		return ENOTSUP;
 	}
-	const uint64_t paLimit = 1ULL << paBits;
+	/* Physical address limit and Stage-1 TCR2.PASize are governed by IDR2.OAS, NOT IAS. */
+	const uint32_t psCode = oasCode;
+	const uint64_t paLimit = 1ULL << oasBits;
 	s->smmuPaLimit = paLimit;
+	WUJI_LOG("BALDUR VPU: SMMU id2=%#x ias=%u(%u-bit) oas=%u(%u-bit) paLimit=%#llx\n",
+	         id2, iasCode, iasBits, oasCode, oasBits, static_cast<unsigned long long>(paLimit));
 
 	/* Record UFS slot 0 sentinel before touching anything. */
 	const uint32_t ufsSmr0 = rd32(s->smmu, 0x800u);
@@ -788,18 +960,16 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	/* Allocate dynamic non-contiguous 4 KiB page-table pages (avoids physical fragmentation). */
 	const unsigned poolPages = fullPool ? vsmmu::kMaxPoolTablePages : vsmmu::kMinUcTablePages;
 	const uint64_t ptBytes = static_cast<uint64_t>(poolPages) * 4096ull;
-	const uint64_t physMask = (paLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
-	s->ptDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), ptBytes, physMask);
-	if (!s->ptDesc || s->ptDesc->prepare() != kIOReturnSuccess) {
-		if (s->ptDesc) { s->ptDesc->release(); s->ptDesc = nullptr; }
+	bool ptUsedMask = false;
+	uint64_t ptBadPa = 0ull;
+	const char *ptStep = nullptr;
+	if (!allocDmaBuffer(ptBytes, paLimit, &s->ptDesc, &ptUsedMask, &ptBadPa, &ptStep)) {
+		WUJI_LOG("BALDUR VPU: ptDesc alloc failed step=%s bytes=%llu badPa=%#llx paLimit=%#llx\n",
+		         ptStep ? ptStep : "?", static_cast<unsigned long long>(ptBytes),
+		         static_cast<unsigned long long>(ptBadPa), static_cast<unsigned long long>(paLimit));
 		return ENOMEM;
 	}
 	uint8_t *ptBaseVa = static_cast<uint8_t *>(s->ptDesc->getBytesNoCopy());
-	if (!ptBaseVa) {
-		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
-		return EFAULT;
-	}
 	memset(ptBaseVa, 0, ptBytes);
 
 	uint64_t **ptVas = static_cast<uint64_t **>(IOMallocZeroData(poolPages * sizeof(uint64_t *)));
@@ -814,7 +984,7 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	for (unsigned p = 0u; p < poolPages; ++p) {
 		IOByteCount segLen = 0;
 		const addr64_t pa = s->ptDesc->getPhysicalSegment(static_cast<IOByteCount>(p) * 4096u, &segLen, kIOMemoryMapperNone);
-		if (!pa || (pa & 4095u) || segLen < 4096u || pa + 4096u > paLimit) {
+		if (segLen < 4096u || !vsmmu::Pool::validPa(pa, paLimit)) {
 			ptOk = false;
 			break;
 		}
@@ -826,38 +996,39 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	IOFreeData(ptPas, poolPages * sizeof(uint64_t));
 	if (!poolInitOk) {
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return EFAULT;
 	}
 	s->ptRootPa = s->smmuPool->rootPa();
 
 	/* Allocate UC region + 1 trailing zeroed 4 KiB scratch page for [0x302000, 0x400000). */
 	const uint64_t ucAllocBytes = static_cast<uint64_t>(BALDUR_HFI_UC_BACKED_BYTES) + 4096ull;
-	s->ucDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), ucAllocBytes, physMask);
-	if (!s->ucDesc || s->ucDesc->prepare() != kIOReturnSuccess) {
-		if (s->ucDesc) { s->ucDesc->release(); s->ucDesc = nullptr; }
+	bool ucUsedMask = false;
+	uint64_t ucBadPa = 0ull;
+	const char *ucStep = nullptr;
+	if (!allocDmaBuffer(ucAllocBytes, paLimit, &s->ucDesc, &ucUsedMask, &ucBadPa, &ucStep)) {
+		WUJI_LOG("BALDUR VPU: ucDesc alloc failed step=%s bytes=%llu badPa=%#llx paLimit=%#llx\n",
+		         ucStep ? ucStep : "?", static_cast<unsigned long long>(ucAllocBytes),
+		         static_cast<unsigned long long>(ucBadPa), static_cast<unsigned long long>(paLimit));
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return ENOMEM;
 	}
 	void *ucVa = s->ucDesc->getBytesNoCopy();
-	if (!ucVa) {
-		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
-		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
-		return EFAULT;
-	}
 	memset(ucVa, 0, ucAllocBytes);
 
 	uint64_t *ucPas = static_cast<uint64_t *>(IOMallocZeroData(vsmmu::kUcPages * sizeof(uint64_t)));
 	if (!ucPas) {
 		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return ENOMEM;
 	}
 	bool ucOk = true;
 	for (unsigned p = 0u; p < vsmmu::kUcPages; ++p) {
 		IOByteCount segLen = 0;
 		const addr64_t pa = s->ucDesc->getPhysicalSegment(static_cast<IOByteCount>(p) * 4096u, &segLen, kIOMemoryMapperNone);
-		if (!pa || (pa & 4095u) || segLen < 4096u || pa + 4096u > paLimit) {
+		if (segLen < 4096u || !vsmmu::Pool::validPa(pa, paLimit)) {
 			ucOk = false;
 			break;
 		}
@@ -865,7 +1036,7 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	}
 	IOByteCount scrLen = 0;
 	const addr64_t scratchPa = s->ucDesc->getPhysicalSegment(BALDUR_HFI_UC_BACKED_BYTES, &scrLen, kIOMemoryMapperNone);
-	if (!scratchPa || (scratchPa & 4095u) || scrLen < 4096u || scratchPa + 4096u > paLimit) {
+	if (scrLen < 4096u || !vsmmu::Pool::validPa(scratchPa, paLimit)) {
 		ucOk = false;
 	}
 	const bool mapUcOk = ucOk && s->smmuPool->mapUcRegion(ucPas, vsmmu::kUcPages, scratchPa,
@@ -874,6 +1045,7 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	if (!mapUcOk) {
 		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return EFAULT;
 	}
 	cleanToPoc(s->smmuPool->rootVa(), 4096u);
@@ -885,6 +1057,7 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	if ((rd32(s->smmu, cb) & 1u) != 0u) {
 		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return EIO;
 	}
 	const uint32_t tcr2Old = rd32(s->smmu, cb + 0x10u);
@@ -904,6 +1077,7 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	if (!smmuTlbSyncAll(s->smmu, cb)) {
 		s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 		s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+		s->ptRootPa = 0ull;
 		return ETIMEDOUT;
 	}
 	wr32(s->smmu, cb, kSmmuSctlrS1);
@@ -946,6 +1120,17 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 		if (cbOff && cbSynced) {
 			s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 			s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+			s->ptRootPa = 0ull;
+		} else {
+			s->smmuBank = bank;
+			s->smmuAsid = asid;
+			s->smmuPages = pages;
+			s->smmuShift = shift;
+			s->smmuExids = exids;
+			s->smmuWrittenCount = 0u;
+			setQuarantineReason(s, kErrSmmu);
+			WUJI_LOG("BALDUR VPU: SMMU CB %u rollback unconfirmed (cbOff=%u cbSynced=%u); quarantining and retaining PT/UC\n",
+			         bank, cbOff ? 1u : 0u, cbSynced ? 1u : 0u);
 		}
 		return EIO;
 	}
@@ -994,6 +1179,11 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 		if (unrouted && cbOff && cbSynced && rollGlobalOk) {
 			s->ucDesc->complete(); s->ucDesc->release(); s->ucDesc = nullptr;
 			s->ptDesc->complete(); s->ptDesc->release(); s->ptDesc = nullptr;
+			s->ptRootPa = 0ull;
+		} else {
+			setQuarantineReason(s, kErrSmmu);
+			WUJI_LOG("BALDUR VPU: SMMU route rollback unconfirmed (unrouted=%u cbOff=%u cbSynced=%u globSync=%u); quarantining and retaining PT/UC\n",
+			         unrouted ? 1u : 0u, cbOff ? 1u : 0u, cbSynced ? 1u : 0u, rollGlobalOk ? 1u : 0u);
 		}
 		return EIO;
 	}
@@ -1002,14 +1192,15 @@ int setupVideoSmmu(VideoState *s, bool fullPool) {
 	s->bridge->mem.uc = static_cast<volatile uint32_t *>(ucVa);
 	s->bridge->mem.iova = BALDUR_VIDEO_IOVA_BASE;
 
-	WUJI_LOG("BALDUR VPU: SMMU S1 bank=%u asid=%#x slots=[%u,%u,%u,%u] pool=%u pages uc_iova=%#x\n",
-	         bank, asid, slots[0], slots[1], slots[2], slots[3], poolPages, BALDUR_VIDEO_IOVA_BASE);
+	WUJI_LOG("BALDUR VPU: SMMU S1 bank=%u asid=%#x slots=[%u,%u,%u,%u] pool=%u pages tcr=%#x tcr2=%#x mask=%u/%u uc_iova=%#x\n",
+	         bank, asid, slots[0], slots[1], slots[2], slots[3], poolPages,
+	         kSmmuTcrS1, rbTcr2, ptUsedMask ? 1u : 0u, ucUsedMask ? 1u : 0u, BALDUR_VIDEO_IOVA_BASE);
 	return 0;
 }
 
 bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 	if (!s->smmuActive) {
-		return true;
+		return !s->ptDesc && !s->ucDesc;
 	}
 	bool isolated = false;
 	if (hwStopped && s->smmu.va) {
@@ -1025,6 +1216,7 @@ bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 		}
 	}
 	if (!isolated) {
+		setQuarantineReason(s, kErrSmmu);
 		WUJI_LOG("BALDUR VPU: SMMU isolation not proven (hwStopped=%u); retaining DMA pages safely\n",
 		         hwStopped ? 1u : 0u);
 		return false;
@@ -1040,6 +1232,7 @@ bool teardownVideoSmmu(VideoState *s, bool hwStopped) {
 		s->ptDesc->release();
 		s->ptDesc = nullptr;
 	}
+	s->ptRootPa = 0ull;
 	if (s->bridge) {
 		s->bridge->mem.uc = nullptr;
 	}
@@ -1148,7 +1341,7 @@ bool checkFirmwarePresent() {
 /* Bring up VPU 4.0 core through HFI SYS_INIT + IMAGE_VERSION + INTRA_FRAME_PC (used by Stage 2 on-demand).
  * Caller holds s->coreLock. */
 int ensureCoreUpLocked(VideoState *s) {
-	if (s->quarantineReason) return s->quarantineReason;
+	if (const int32_t q = loadQuarantineReason(s)) return q;
 	if (s->coreUp) return kOk;
 
 	if (!mapWin(s->gcc, BALDUR_GCC_VIDEO_BASE, BALDUR_GCC_VIDEO_SIZE) ||
@@ -1186,27 +1379,30 @@ int ensureCoreUpLocked(VideoState *s) {
 	if (rc) {
 		s->stage = -2;
 		s->err = rc;
-		if (!teardownVideoSmmu(s, true)) s->quarantineReason = kErrSmmu;
+		if (!teardownVideoSmmu(s, true)) setQuarantineReason(s, kErrSmmu);
 		publishSnap(s);
-		return s->quarantineReason ? s->quarantineReason : kErrRpmh;
+		const int32_t q = loadQuarantineReason(s);
+		return q ? q : kErrRpmh;
 	}
 	if (!baldur_video_cc_configure(&s->ccIo, &s->cc) ||
 	    !baldur_video_cc_controller_on(&s->ccIo, &s->cc)) {
 		s->stage = -2;
 		s->err = EIO;
 		const bool hwOff = powerDownAll(s);
-		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		if (!teardownVideoSmmu(s, hwOff)) setQuarantineReason(s, kErrSmmu);
 		publishSnap(s);
-		return s->quarantineReason ? s->quarantineReason : kErrGdsc;
+		const int32_t q = loadQuarantineReason(s);
+		return q ? q : kErrGdsc;
 	}
 	s->efuse = rd32(s->vpu, BALDUR_VPU_EFUSE_OFF);
 	if (!baldur_video_cc_hardware_on(&s->ccIo, &s->cc, s->efuse)) {
 		s->stage = -2;
 		s->err = EIO;
 		const bool hwOff = powerDownAll(s);
-		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		if (!teardownVideoSmmu(s, hwOff)) setQuarantineReason(s, kErrSmmu);
 		publishSnap(s);
-		return s->quarantineReason ? s->quarantineReason : kErrGdsc;
+		const int32_t q = loadQuarantineReason(s);
+		return q ? q : kErrGdsc;
 	}
 	baldur_iris_vpu_preset(&s->vpuIo);
 
@@ -1216,9 +1412,10 @@ int ensureCoreUpLocked(VideoState *s) {
 		s->stage = -3;
 		s->err = rc;
 		const bool hwOff = powerDownAll(s);
-		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		if (!teardownVideoSmmu(s, hwOff)) setQuarantineReason(s, kErrSmmu);
 		publishSnap(s);
-		return s->quarantineReason ? s->quarantineReason : kErrFwImage;
+		const int32_t q = loadQuarantineReason(s);
+		return q ? q : kErrFwImage;
 	}
 	s->pasLoaded = true;
 	if (videoScm(s, BALDUR_SCM_SVC_PIL, BALDUR_SCM_PAS_AUTH_AND_RESET, 1u, BALDUR_VIDEO_PAS_ID, 0, 0, 0) != 0 ||
@@ -1229,9 +1426,10 @@ int ensureCoreUpLocked(VideoState *s) {
 		s->stage = -3;
 		s->err = EIO;
 		const bool hwOff = powerDownAll(s);
-		if (!teardownVideoSmmu(s, hwOff)) s->quarantineReason = kErrSmmu;
+		if (!teardownVideoSmmu(s, hwOff)) setQuarantineReason(s, kErrSmmu);
 		publishSnap(s);
-		return s->quarantineReason ? s->quarantineReason : kErrScm;
+		const int32_t q = loadQuarantineReason(s);
+		return q ? q : kErrScm;
 	}
 
 	/* Clear closing bit on IRQ gate before attaching/unmasking SPI 174. */
@@ -1267,7 +1465,7 @@ int ensureCoreUpLocked(VideoState *s) {
 		readSfr(s);
 		s->stage = -4;
 		s->err = EIO;
-		s->quarantineReason = kErrBoot;
+		setQuarantineReason(s, kErrBoot);
 		WUJI_LOG("BALDUR VPU: vpu_boot failed rc=%d ctrl=%#x fsr=%#x sfr=%s\n",
 		         bootRc, s->ctrlStatus, smmuBankFsr(s), s->sfr[0] ? s->sfr : kNone);
 		const bool hwOff = powerDownAll(s);
@@ -1322,13 +1520,14 @@ int ensureCoreUpLocked(VideoState *s) {
 		readSfr(s);
 		s->stage = -5;
 		s->err = (protoErr || fsr) ? EIO : ETIMEDOUT;
-		s->quarantineReason = fsr ? kErrFault : (protoErr ? kErrHfi : kErrHfiTimeout);
+		const int32_t reason = fsr ? kErrFault : (protoErr ? kErrHfi : kErrHfiTimeout);
+		setQuarantineReason(s, reason);
 		WUJI_LOG("BALDUR VPU: native HFI init FAIL init=%u ver=%u fsr=%#x sfr=%s\n",
 		         s->initOk, s->verOk, fsr, s->sfr[0] ? s->sfr : kNone);
 		const bool hwOff = powerDownAll(s);
 		(void)teardownVideoSmmu(s, hwOff);
 		publishSnap(s);
-		return s->quarantineReason;
+		return loadQuarantineReason(s);
 	}
 
 	s->coreUp = true;
@@ -1342,87 +1541,213 @@ int ensureCoreUpLocked(VideoState *s) {
 
 /* ---- Session arena & zero-copy helpers (caller holds coreLock) ---- */
 void freeArenaBacking(ArenaBacking &a) {
-	if (a.mem) {
-		if (a.prepared) a.mem->complete();
-		a.mem->release();
+	for (unsigned i = 0u; i < a.chunkCount && i < kMaxArenaChunks; ++i) {
+		if (a.chunks[i].mem) {
+			if (a.chunks[i].prepared) a.chunks[i].mem->complete();
+			a.chunks[i].mem->release();
+		}
 	}
-	if (a.pages) IOFreeData(a.pages, a.pagesBytes);
 	a = ArenaBacking{};
 }
 
-bool allocAndMapArenaLocked(VideoState *s, SessionLease &lease) {
+bool allocAndMapArenaLocked(VideoState *s, SessionLease &lease, uint32_t codecFourcc,
+                            uint32_t width, uint32_t height) {
 	const uint32_t span = lease.layout.arenaBytes();
-	if (!span || lease.arena.cpu || !s->arenaIova || !s->smmuPool) return false;
-	const uint32_t iova = s->arenaIova->take(span);
-	if (!iova) return false;
-
-	const unsigned arenaPages = span / 4096u;
-	const uint64_t pagesBytes = static_cast<uint64_t>(arenaPages) * sizeof(uint64_t);
-	const uint64_t physMask = (s->smmuPaLimit - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
-	lease.arena.pages = static_cast<uint64_t *>(IOMallocZeroData(pagesBytes));
-	lease.arena.pagesBytes = lease.arena.pages ? pagesBytes : 0u;
-	lease.arena.mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), span, physMask);
-	if (!lease.arena.pages || !lease.arena.mem || lease.arena.mem->prepare() != kIOReturnSuccess) {
-		freeArenaBacking(lease.arena);
-		s->arenaIova->give(iova, span);
-		return false;
-	}
-	lease.arena.prepared = true;
-	uint8_t *cpu = static_cast<uint8_t *>(lease.arena.mem->getBytesNoCopy());
-	if (!cpu) {
-		freeArenaBacking(lease.arena);
-		s->arenaIova->give(iova, span);
-		return false;
-	}
-	memset(cpu, 0, span);
-	bool ok = true;
-	for (unsigned i = 0u; ok && i < arenaPages;) {
-		IOByteCount seg = 0;
-		const uint64_t pa = lease.arena.mem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
-		if (seg < 4096u || (pa & 4095ull)) { ok = false; break; }
-		const uint64_t run64 = seg / 4096u;
-		const unsigned run = run64 > (arenaPages - i) ? (arenaPages - i) : static_cast<unsigned>(run64);
-		for (unsigned k = 0u; k < run; ++k) {
-			const uint64_t p = pa + 4096ull * k;
-			if (!s->smmuPool->validPa(p)) { ok = false; break; }
-			lease.arena.pages[i + k] = p;
+	if (!span || lease.arena.mapped || !s->arenaIova || !s->smmuPool) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: arena fail step=precheck codec=%#x %ux%u span=%u mapped=%u\n",
+			         codecFourcc, width, height, span, lease.arena.mapped ? 1u : 0u);
 		}
-		i += run;
-	}
-	if (!ok) {
-		freeArenaBacking(lease.arena);
-		s->arenaIova->give(iova, span);
 		return false;
 	}
-	lease.arena.cpu = cpu;
-	lease.arena.bytes = span;
-	lease.layout.place(iova, cpu);
-	if (!s->smmuPool->buildArena(lease.layout, lease.arena.pages, span,
-	                             [](const void *p, size_t n) { cleanToPoc(p, n); })) {
+	const uint32_t iova = s->arenaIova->take(span);
+	if (!iova) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: arena fail step=iova_take codec=%#x %ux%u span=%u\n",
+			         codecFourcc, width, height, span);
+		}
+		return false;
+	}
+
+	const uint64_t batchBytes = static_cast<uint64_t>(kArenaBatchPages) * sizeof(uint64_t);
+	uint64_t *batchPas = static_cast<uint64_t *>(IOMallocZeroData(batchBytes));
+	if (!batchPas) {
+		s->arenaIova->give(iova, span);
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: arena fail step=batch_alloc codec=%#x %ux%u span=%u\n",
+			         codecFourcc, width, height, span);
+		}
+		return false;
+	}
+
+	auto cleanFn = [](const void *p, size_t n) { cleanToPoc(p, n); };
+	lease.layout.place(iova, nullptr);
+	s->smmuPool->unmap(iova, span / 4096u, cleanFn);
+
+	bool ok = true;
+	bool anyPteWritten = false;
+	uint32_t backedTotal = 0u;
+	uint32_t maxChunkBytes = 0u;
+	unsigned maskFallbacks = 0u;
+
+	for (unsigned bi = 0u; ok && bi < lease.layout.used; ++bi) {
+		auto &b = lease.layout.buf[bi];
+		const uint32_t alignedCap = baldurvideo::session::Layout::bufferMappedBytes(b);
+		const bool needsCpu = baldurvideo::session::Layout::bufferNeedsCpu(b.type);
+		const uint32_t maxStep = needsCpu ? alignedCap : kMaxDmaChunkBytes;
+
+		for (uint32_t done = 0u; ok && done < alignedCap;) {
+			uint32_t chunkBytes = alignedCap - done;
+			if (chunkBytes > maxStep) chunkBytes = maxStep;
+			const unsigned chunkIdx = lease.arena.chunkCount;
+			if (chunkIdx >= kMaxArenaChunks) {
+				if (allowDiagLogLocked(s)) {
+					WUJI_LOG("BALDUR VPU: arena fail step=chunk_cap codec=%#x %ux%u span=%u buf=%u type=%u chunk=%u\n",
+					         codecFourcc, width, height, span, bi, b.type, chunkIdx);
+				}
+				ok = false;
+				break;
+			}
+
+			IOBufferMemoryDescriptor *mem = nullptr;
+			bool usedMask = false;
+			uint64_t badPa = 0ull;
+			const char *failStep = nullptr;
+			if (!allocDmaBuffer(chunkBytes, s->smmuPaLimit, &mem, &usedMask, &badPa, &failStep)) {
+				if (allowDiagLogLocked(s)) {
+					WUJI_LOG("BALDUR VPU: arena fail step=%s codec=%#x %ux%u span=%u buf=%u type=%u chunk=%u chunkBytes=%u pa=%#llx paLimit=%#llx\n",
+					         failStep ? failStep : "alloc", codecFourcc, width, height, span,
+					         bi, b.type, chunkIdx, chunkBytes,
+					         static_cast<unsigned long long>(badPa),
+					         static_cast<unsigned long long>(s->smmuPaLimit));
+				}
+				ok = false;
+				break;
+			}
+
+			lease.arena.chunks[chunkIdx] = { mem, chunkBytes, true };
+			lease.arena.chunkCount = chunkIdx + 1u;
+			if (usedMask) ++maskFallbacks;
+			if (chunkBytes > maxChunkBytes) maxChunkBytes = chunkBytes;
+			backedTotal += chunkBytes;
+
+			uint8_t *va = static_cast<uint8_t *>(mem->getBytesNoCopy());
+			memset(va, 0, chunkBytes);
+			if (needsCpu) {
+				lease.arena.bufMem[bi] = mem;
+				b.va = va;
+			}
+
+			const unsigned chunkPages = chunkBytes / 4096u;
+			for (unsigned pOff = 0u; ok && pOff < chunkPages;) {
+				const unsigned batchPages = (chunkPages - pOff > kArenaBatchPages)
+					? kArenaBatchPages : (chunkPages - pOff);
+				for (unsigned i = 0u; ok && i < batchPages;) {
+					IOByteCount seg = 0;
+					const uint64_t pa = mem->getPhysicalSegment(4096ull * (pOff + i), &seg, kIOMemoryMapperNone);
+					if (seg < 4096u || (pa & 4095ull)) {
+						if (allowDiagLogLocked(s)) {
+							WUJI_LOG("BALDUR VPU: arena fail step=phys_seg codec=%#x %ux%u span=%u buf=%u chunk=%u pa=%#llx seg=%llu\n",
+							         codecFourcc, width, height, span, bi, chunkIdx,
+							         static_cast<unsigned long long>(pa),
+							         static_cast<unsigned long long>(seg));
+						}
+						ok = false;
+						break;
+					}
+					const uint64_t run64 = seg / 4096u;
+					const unsigned run = run64 > (batchPages - i) ? (batchPages - i) : static_cast<unsigned>(run64);
+					for (unsigned k = 0u; k < run; ++k) {
+						const uint64_t offPa = 4096ull * k;
+						if (offPa > UINT64_MAX - pa || !s->smmuPool->validPa(pa + offPa)) {
+							if (allowDiagLogLocked(s)) {
+								WUJI_LOG("BALDUR VPU: arena fail step=valid_pa codec=%#x %ux%u span=%u buf=%u chunk=%u pa=%#llx paLimit=%#llx\n",
+								         codecFourcc, width, height, span, bi, chunkIdx,
+								         static_cast<unsigned long long>(pa),
+								         static_cast<unsigned long long>(s->smmuPaLimit));
+							}
+							ok = false;
+							break;
+						}
+						batchPas[i + k] = pa + offPa;
+					}
+					i += run;
+				}
+				if (!ok) break;
+				const uint32_t sliceIova = iova + b.off + done + 4096u * pOff;
+				anyPteWritten = true;
+				if (!s->smmuPool->mapArenaSlice(sliceIova, batchPas, batchPages, cleanFn)) {
+					if (allowDiagLogLocked(s)) {
+						WUJI_LOG("BALDUR VPU: arena fail step=map_slice codec=%#x %ux%u span=%u buf=%u chunk=%u iova=%#x pages=%u\n",
+						         codecFourcc, width, height, span, bi, chunkIdx, sliceIova, batchPages);
+					}
+					ok = false;
+					break;
+				}
+				pOff += batchPages;
+			}
+			done += chunkBytes;
+		}
+	}
+
+	IOFreeData(batchPas, batchBytes);
+
+	if (ok && !s->smmuPool->verifyArenaGuards(lease.layout, span)) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: arena fail step=verify_guards codec=%#x %ux%u span=%u chunks=%u\n",
+			         codecFourcc, width, height, span, lease.arena.chunkCount);
+		}
+		ok = false;
+	}
+
+	if (!ok) {
+		if (anyPteWritten) {
+			s->smmuPool->clearArena(lease.layout, span, cleanFn);
+			dsbSy();
+			if (!smmuBankSync(s)) {
+				if (allowDiagLogLocked(s)) {
+					WUJI_LOG("BALDUR VPU: arena fail step=rollback_tlb_sync codec=%#x %ux%u span=%u (quarantined)\n",
+					         codecFourcc, width, height, span);
+				}
+				setQuarantineReason(s, kErrSmmu);
+				return false;
+			}
+		}
 		freeArenaBacking(lease.arena);
 		s->arenaIova->give(iova, span);
 		lease.layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
 		return false;
 	}
+
 	dsbSy();
 	if (!smmuBankSync(s)) {
-		s->quarantineReason = kErrSmmu;
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: arena fail step=tlb_sync codec=%#x %ux%u span=%u (quarantined)\n",
+			         codecFourcc, width, height, span);
+		}
+		setQuarantineReason(s, kErrSmmu);
 		return false;
 	}
+
+	lease.arena.iovaBytes = span;
+	lease.arena.backedBytes = backedTotal;
+	lease.arena.mapped = true;
+	WUJI_LOG("BALDUR VPU: arena mapped codec=%#x %ux%u iova=%#x span=%u backed=%u chunks=%u maxChunk=%u maskFallback=%u\n",
+	         codecFourcc, width, height, iova, span, backedTotal,
+	         lease.arena.chunkCount, maxChunkBytes, maskFallbacks);
 	return true;
 }
 
 int unmapAndFreeArenaLocked(VideoState *s, SessionLease &lease) {
-	if (!lease.arena.cpu) return kOk;
-	s->smmuPool->clearArena(lease.layout, lease.arena.bytes,
+	if (!lease.arena.mapped) return kOk;
+	s->smmuPool->clearArena(lease.layout, lease.arena.iovaBytes,
 	                        [](const void *p, size_t n) { cleanToPoc(p, n); });
 	dsbSy();
 	if (!smmuBankSync(s)) {
-		s->quarantineReason = kErrSmmu;
+		setQuarantineReason(s, kErrSmmu);
 		return kErrSmmu;
 	}
-	s->arenaIova->give(lease.layout.iovaBase, lease.arena.bytes);
+	s->arenaIova->give(lease.layout.iovaBase, lease.arena.iovaBytes);
 	freeArenaBacking(lease.arena);
 	lease.layout.place(BALDUR_VIDEO_ARENA_BASE, nullptr);
 	return kOk;
@@ -1444,9 +1769,10 @@ int unbindAllExternalBuffersLocked(VideoState *s, SessionLease &lease, bool fwQu
 	auto &slots = lease.extSlots;
 	const unsigned active = slots.activeCount();
 	if (!active) return kOk;
-	if (s->quarantineReason && s->coreUp) {
+	const int32_t q = loadQuarantineReason(s);
+	if (q && s->coreUp) {
 		slots.leaked += active;
-		return s->quarantineReason;
+		return q;
 	}
 	if (!fwQuiesced && slots.anyInFlight()) return kErrArgument;
 	if (fwQuiesced) slots.markAllIdle();
@@ -1460,7 +1786,7 @@ int unbindAllExternalBuffersLocked(VideoState *s, SessionLease &lease, bool fwQu
 	if (s->coreUp && !smmuBankSync(s)) {
 		++slots.tlbFailures;
 		slots.leaked += active;
-		s->quarantineReason = kErrSmmu;
+		setQuarantineReason(s, kErrSmmu);
 		return kErrSmmu;
 	}
 	for (unsigned i = 0u; i < slots.window.count && i < zerocopy::kMaxSlots; ++i) {
@@ -1480,7 +1806,7 @@ NativeOwner *findDecoderLocked(VideoState *s, uint32_t sid) {
 }
 
 int coreFatalErrorLocked(VideoState *s) {
-	if (s->quarantineReason) return s->quarantineReason;
+	if (const int32_t q = loadQuarantineReason(s)) return q;
 	if (__atomic_load_n(&s->wdFault, __ATOMIC_ACQUIRE) || (s->bridge && s->bridge->watchdogSeen))
 		return kErrWatchdog;
 	if (s->bridge && s->bridge->rep.fsr) return kErrFault;
@@ -1488,10 +1814,10 @@ int coreFatalErrorLocked(VideoState *s) {
 }
 
 void quarantineCoreLocked(VideoState *s, int rc) {
-	if (!s->quarantineReason) s->quarantineReason = rc;
+	setQuarantineReason(s, rc);
 	(void)closeIrqGateAndDrain(s);
 	publishSnap(s);
-	WUJI_LOG("BALDUR VPU: core quarantined rc=%d (DMA retained safely)\n", s->quarantineReason);
+	WUJI_LOG("BALDUR VPU: core quarantined rc=%d (DMA retained safely)\n", loadQuarantineReason(s));
 }
 
 /* ---- Stage 1 one-shot bring-up thread (baldur-video=1..4) ---- */
@@ -1922,14 +2248,14 @@ extern "C" bool baldur_video_native_ready(void) {
 	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
 	return s && s->nativeMode && s->coreLock &&
 	       __atomic_load_n(&s->nativeReady, __ATOMIC_ACQUIRE) != 0u &&
-	       s->quarantineReason == 0;
+	       loadQuarantineReason(s) == 0;
 }
 
 extern "C" int baldur_video_native_open(uint32_t *sessionId) {
 	VideoState *s = __atomic_load_n(&gVid, __ATOMIC_ACQUIRE);
 	if (!baldur_video_native_ready() || !s || !sessionId) return -45;
 	IOLockLock(s->coreLock);
-	const int rc = s->quarantineReason ? -45 : s->sessions.acquire(sessionId);
+	const int rc = loadQuarantineReason(s) ? -45 : s->sessions.acquire(sessionId);
 	IOLockUnlock(s->coreLock);
 	return rc;
 }
@@ -1939,18 +2265,29 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
 	if (!baldur_video_native_ready() || !s || !format || !codec::nativeAdmitted(*format)) return -22;
 
 	IOLockLock(s->coreLock);
-	if (s->quarantineReason) {
+	if (const int32_t q = loadQuarantineReason(s)) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: prepare fail step=quarantined sid=%#x codec=%#x %ux%u q=%d\n",
+			         sid, format->format(), format->s.width, format->s.height, q);
+		}
 		IOLockUnlock(s->coreLock);
 		return -45;
 	}
 	const int index = s->sessions.index(sid);
 	if (index < 0 || s->decoders[index]) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: prepare fail step=bad_sid sid=%#x idx=%d\n", sid, index);
+		}
 		IOLockUnlock(s->coreLock);
 		return -22;
 	}
 
 	auto *owner = static_cast<NativeOwner *>(IOMallocZeroData(sizeof(NativeOwner)));
 	if (!owner) {
+		if (allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: prepare fail step=owner_alloc sid=%#x codec=%#x %ux%u\n",
+			         sid, format->format(), format->s.width, format->s.height);
+		}
 		IOLockUnlock(s->coreLock);
 		return kErrNoMemory;
 	}
@@ -1978,11 +2315,22 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
 	int rc = owner->lease.layout.initCodec(format->codec(), codedWidth, codedHeight,
 	                                       format->depth, format->dpbFrames())
 	             ? kOk : kErrNoMemory;
+	if (rc != kOk && allowDiagLogLocked(s)) {
+		WUJI_LOG("BALDUR VPU: prepare fail step=init_codec sid=%#x codec=%#x %ux%u(coded %ux%u) depth=%u dpb=%u\n",
+		         sid, format->format(), format->s.width, format->s.height,
+		         codedWidth, codedHeight, format->depth, format->dpbFrames());
+	}
 	if (rc == kOk) {
 		owner->tx.activeWidth = format->s.width;
 		owner->tx.activeHeight = format->s.height;
 		d.stage = owner->tx.hfiStageValue();
-		if (s->budget.admit(d) != vload::Admit::Ok || !s->budget.add(&d)) {
+		const vload::Admit admitRes = s->budget.admit(d);
+		if (admitRes != vload::Admit::Ok || !s->budget.add(&d)) {
+			if (allowDiagLogLocked(s)) {
+				WUJI_LOG("BALDUR VPU: prepare fail step=budget_admit sid=%#x codec=%#x %ux%u admit=%u active=%u mbpf=%u\n",
+				         sid, format->format(), format->s.width, format->s.height,
+				         static_cast<unsigned>(admitRes), s->budget.count, d.mbpf);
+			}
 			rc = kErrBusy;
 		} else {
 			owner->lease.admitted = true;
@@ -1990,12 +2338,17 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
 	}
 	if (rc == kOk) {
 		rc = ensureCoreUpLocked(s);
+		if (rc != kOk && allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: prepare fail step=core_up sid=%#x codec=%#x %ux%u rc=%d\n",
+			         sid, format->format(), format->s.width, format->s.height, rc);
+		}
 	}
-	if (rc == kOk && !allocAndMapArenaLocked(s, owner->lease)) {
-		rc = s->quarantineReason ? s->quarantineReason : kErrBusy;
+	if (rc == kOk && !allocAndMapArenaLocked(s, owner->lease, format->format(), format->s.width, format->s.height)) {
+		const int32_t q = loadQuarantineReason(s);
+		rc = q ? q : kErrBusy;
 	}
 
-	owner->cleanReject = (!s->coreUp || rc == kErrBusy || rc == kErrNoMemory) && !s->quarantineReason;
+	owner->cleanReject = (!s->coreUp || rc == kErrBusy || rc == kErrNoMemory) && !loadQuarantineReason(s);
 	owner->prepared = (rc == kOk);
 	if (rc == kOk) {
 		owner->tx.psc = baldurvideo::session::Psc{};
@@ -2019,6 +2372,10 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
 		owner->tx.initialPsc = owner->tx.psc;
 		owner->attempted = true;
 		rc = owner->tx.prepareInput();
+		if (rc != kOk && allowDiagLogLocked(s)) {
+			WUJI_LOG("BALDUR VPU: prepare fail step=prepare_input sid=%#x codec=%#x %ux%u rc=%d stage=%u\n",
+			         sid, format->format(), format->s.width, format->s.height, rc, owner->tx.r.stage);
+		}
 	}
 	if (rc != kOk && !owner->cleanReject) {
 		owner->error = rc;
@@ -2038,8 +2395,9 @@ extern "C" int baldur_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
 
 	const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
 	IOLockLock(s->coreLock);
-	if (s->quarantineReason || !s->coreUp) {
-		const int qrc = s->quarantineReason ? s->quarantineReason : -45;
+	const int32_t q = loadQuarantineReason(s);
+	if (q || !s->coreUp) {
+		const int qrc = q ? q : -45;
 		IOLockUnlock(s->coreLock);
 		return qrc;
 	}
@@ -2071,8 +2429,7 @@ extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
 	if (!frame || !s || !s->coreLock) return -22;
 
 	IOLockLock(s->coreLock);
-	if (s->quarantineReason) {
-		const int qrc = s->quarantineReason;
+	if (const int32_t qrc = loadQuarantineReason(s)) {
 		IOLockUnlock(s->coreLock);
 		return qrc;
 	}
@@ -2137,7 +2494,12 @@ extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
 	}
 	IOMemoryDescriptor *loan = nullptr;
 	if (f.zeroCopySlot < 0) {
-		loan = IOSubMemoryDescriptor::withSubRange(owner->lease.arena.mem, b->off, b->size, kIODirectionInOut);
+		IOBufferMemoryDescriptor *rawMem = owner->lease.arena.bufferMem(b - owner->lease.layout.buf);
+		if (!rawMem || !b->va) {
+			IOLockUnlock(s->coreLock);
+			return kErrNoMemory;
+		}
+		loan = IOSubMemoryDescriptor::withSubRange(rawMem, 0u, b->size, kIODirectionInOut);
 		if (!loan) {
 			IOLockUnlock(s->coreLock);
 			return kErrNoMemory;
@@ -2146,7 +2508,7 @@ extern "C" int baldur_video_native_poll(uint32_t sid, native::Frame *frame) {
 	owner->loans[f.index] = loan;
 	owner->loanActive[f.index] = true;
 	frame->memory = loan;
-	frame->cpu = loan ? (owner->lease.layout.cpu + b->off) : nullptr;
+	frame->cpu = loan ? b->va : nullptr;
 	frame->length = b->size;
 	frame->iova = b->iova();
 	frame->token = f.token;
@@ -2212,7 +2574,7 @@ extern "C" bool baldur_video_native_zerocopy_init(uint32_t sid) {
 	if (!s || !s->coreLock || !s->zcIova) return false;
 	IOLockLock(s->coreLock);
 	NativeOwner *o = findDecoderLocked(s, sid);
-	if (!o || !o->tx.rawStarted || !s->coreUp || s->quarantineReason) {
+	if (!o || !o->tx.rawStarted || !s->coreUp || loadQuarantineReason(s)) {
 		IOLockUnlock(s->coreLock);
 		return false;
 	}
@@ -2262,8 +2624,9 @@ extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 			IOLockUnlock(s->coreLock);
 			return -22;
 		}
-		if (s->quarantineReason || !s->coreUp) {
-			const int rc = s->quarantineReason ? s->quarantineReason : kErrNoMemory;
+		const int32_t q = loadQuarantineReason(s);
+		if (q || !s->coreUp) {
+			const int rc = q ? q : kErrNoMemory;
 			IOLockUnlock(s->coreLock);
 			return rc;
 		}
@@ -2294,7 +2657,9 @@ extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 		unsigned run = static_cast<unsigned>(seg / 4096u);
 		if (run > pageCount - i) run = pageCount - i;
 		for (unsigned k = 0u; k < run; ++k) {
-			const uint64_t p = pa + 4096ull * k;
+			const uint64_t offPa = 4096ull * k;
+			if (offPa > UINT64_MAX - pa) { ok = false; break; }
+			const uint64_t p = pa + offPa;
 			if (!pmap_valid_address(p) || !s->smmuPool->validPa(p)) { ok = false; break; }
 			pages[i + k] = p;
 		}
@@ -2315,10 +2680,11 @@ extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 	int rc = kErrNoMemory;
 	IOLockLock(s->coreLock);
 	NativeOwner *o = findDecoderLocked(s, sid);
+	const int32_t q = loadQuarantineReason(s);
 	if (!o) {
 		rc = -22;
-	} else if (s->quarantineReason || !s->coreUp) {
-		rc = s->quarantineReason ? s->quarantineReason : kErrNoMemory;
+	} else if (q || !s->coreUp) {
+		rc = q ? q : kErrNoMemory;
 	} else {
 		auto &extSlots = o->lease.extSlots;
 		const auto res = extSlots.planBind(md, bytes);
@@ -2336,7 +2702,7 @@ extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 				dsbSy();
 				if (!smmuBankSync(s)) {
 					++extSlots.tlbFailures;
-					s->quarantineReason = kErrSmmu;
+					setQuarantineReason(s, kErrSmmu);
 					rc = kErrSmmu;
 					evictOk = false;
 				} else {
@@ -2368,7 +2734,7 @@ extern "C" int baldur_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescripto
 						if (mappedOk && walkOk) ++extSlots.tlbFailures;
 						extSlots.commit(static_cast<unsigned>(res.slot), md, offset, bytes, mappedCount, pin);
 						handleOwned = true;
-						s->quarantineReason = kErrSmmu;
+						setQuarantineReason(s, kErrSmmu);
 						rc = kErrSmmu;
 					} else {
 						extSlots.commit(static_cast<unsigned>(res.slot), md, offset, bytes, pageCount, pin);
@@ -2570,7 +2936,7 @@ extern "C" int baldur_video_native_close(uint32_t sid) {
 			quarantineCoreLocked(s, rc);
 		}
 		const bool fwQuiesced = !s->coreUp || !owner->tx.rawStarted || owner->tx.r.stopRaw || owner->tx.r.closed;
-		if (!s->quarantineReason || !s->coreUp) {
+		if (!loadQuarantineReason(s) || !s->coreUp) {
 			const int zcRc = unbindAllExternalBuffersLocked(s, owner->lease, fwQuiesced, pinsToFree, &pinCount);
 			if (zcRc && !rc) {
 				rc = zcRc;

@@ -3,6 +3,7 @@
 // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
 #include "BaldurBuildConfig.h"
 #include "BaldurDataWindow.h"
+#include "BaldurEspWindow.h"
 #include "BaldurSlotAb.h"
 #include <IOKit/IOService.h>
 #include "BaldurUfsIdentity.h"
@@ -2240,6 +2241,117 @@ extern "C" int baldur_ufs_bootb_read (uint64_t relLba, uint32_t sectors, void *d
 {
   if (!gBootBOpen || !dst || !sectors || relLba >= gBootBBlocks || sectors > gBootBBlocks - relLba) return -1;
   return native_ufs_part_read (4U, gBootBFirst + relLba, sectors, dst) ? 0 : -2;
+}
+
+// ---- Strictly bounded LUN 0 baldur_esp (rw) access for ESP self-update ----
+static uint64_t gEspRoFirst = 0, gEspRoBlocks = 0;
+static bool gEspRoOpen = false;
+
+static bool verifyLun0EspPartition (BaldurEspWindow *out, const char **why)
+{
+  if (out) *out = { false, 0, 0 };
+  if (!gHost.ready || gLuns[kBaldurEspLun].blockBytes != 4096U ||
+      gLuns[kBaldurEspLun].last < kBaldurEspMinFirstLba + kBaldurEspTailGuardLbas + 1ULL ||
+      gLuns[kBaldurEspLun].last >= 0xffffffffULL) {
+    if (why) *why = "LUN 0 capacity/blockBytes";
+    return false;
+  }
+  uint8_t *scratch = static_cast<uint8_t *> (IOMallocData (kBaldurVerifyScratchBytes));
+  if (!scratch) {
+    if (why) *why = "scratch alloc";
+    return false;
+  }
+  const bool hasLun0Root = gStoreGeometry.valid && gRootLun == kBaldurEspLun;
+  const BaldurEspVerifySpec spec = {
+    gLuns[kBaldurEspLun].last,
+    hasLun0Root,
+    hasLun0Root ? gStoreGeometry.first : 0ULL,
+    hasLun0Root ? gStoreGeometry.last : 0ULL,
+    ufsRootPartition (),
+  };
+  auto readBlocks = [] (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) -> bool {
+    return hostRead4k (lun, lba, blocks, dst) == kIOReturnSuccess;
+  };
+  const char *detail = "";
+  const bool ok = baldurVerifyEspPartition (spec, readBlocks, scratch, kBaldurVerifyScratchBytes, out, &detail);
+  IOFreeData (scratch, kBaldurVerifyScratchBytes);
+  if (why) *why = detail;
+  return ok;
+}
+
+extern "C" int baldur_ufs_esp_probe (uint64_t *outFirst, uint64_t *outBlocks)
+{
+  if (!gHost.ready) return -1;
+  BaldurEspWindow window = { false, 0, 0 };
+  const char *why = "unknown";
+  if (!verifyLun0EspPartition (&window, &why) || !window.verified || !window.blocks) {
+    return -3;
+  }
+  if (outFirst) *outFirst = window.first;
+  if (outBlocks) *outBlocks = window.blocks;
+  return 0;
+}
+
+extern "C" int baldur_ufs_esp_init (int allowWrite, uint64_t *outFirst, uint64_t *outBlocks)
+{
+  if (!gHost.ready) return -1;
+  if (gEspRoOpen) return -4;
+  BaldurEspWindow window = { false, 0, 0 };
+  const char *why = "unknown";
+  if (!verifyLun0EspPartition (&window, &why) || !window.verified || !window.blocks) {
+    printf ("BALDUR-UFS: baldur_esp GPT verification rejected (rw=%d): %s\n", allowWrite, why);
+    return -3;
+  }
+  if (allowWrite) {
+    if (!hostEspOpen (window.first, window.blocks)) return -4;
+    printf ("BALDUR-UFS: verified LUN0 baldur_esp (RW, dual-GPT CRC + ESP GUID OK) lba=%llu..%llu (%llu blocks)\n",
+            static_cast<unsigned long long> (window.first),
+            static_cast<unsigned long long> (window.first + window.blocks - 1ULL),
+            static_cast<unsigned long long> (window.blocks));
+  }
+  gEspRoFirst = window.first;
+  gEspRoBlocks = window.blocks;
+  gEspRoOpen = true;
+  if (outFirst) *outFirst = window.first;
+  if (outBlocks) *outBlocks = window.blocks;
+  return 0;
+}
+
+extern "C" void baldur_ufs_esp_close (void)
+{
+  hostEspClose ();
+  gEspRoOpen = false;
+  gEspRoFirst = 0;
+  gEspRoBlocks = 0;
+}
+
+extern "C" int baldur_ufs_esp_read (uint64_t relLba, uint32_t sectors, void *dst)
+{
+  if (!dst || !baldurEspValidateBlockRange (gEspRoOpen, gEspRoBlocks, relLba, sectors)) return -1;
+  return native_ufs_part_read (kBaldurEspLun, gEspRoFirst + relLba, sectors, dst) ? 0 : -2;
+}
+
+extern "C" int baldur_ufs_esp_write (uint64_t relLba, uint32_t sectors, const void *src, int fua)
+{
+  if (!src || !fua ||
+      !baldurEspValidateBlockRange (__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE), gEspBlocks, relLba, sectors)) {
+    return -1;
+  }
+  const uint8_t *p = static_cast<const uint8_t *> (src);
+  while (sectors) {
+    const uint32_t chunk = sectors > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : sectors;
+    if (hostWrite4kLun0Esp (gEspFirst + relLba, chunk, p, true) != kIOReturnSuccess) return -2;
+    p += static_cast<uint64_t> (chunk) * 4096ULL;
+    relLba += chunk;
+    sectors -= chunk;
+  }
+  return 0;
+}
+
+extern "C" int baldur_ufs_esp_sync (void)
+{
+  if (!__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE)) return -1;
+  return hostSyncCacheLun0Esp () == kIOReturnSuccess ? 0 : -2;
 }
 
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.

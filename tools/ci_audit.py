@@ -1186,7 +1186,77 @@ def check_m12b_sdam_and_esp(root: Path, errors: list[str]) -> None:
         if re.search(r"#define\s+BALDUR_SDAM_(?:OFFSET|STAGE_OFFSET)\s+0x0*50u?\b", htext, re.IGNORECASE):
             errors.append("firmware/Stage0/handoff.h must NEVER set SDAM offset to forbidden 0x50")
 
-    print("m12b: PMIC SDAM2 switch, BaldurControl, LUN 0 ESP partitioner/packer & data-seed checks ran")
+    # Root-only /dev/baldur_esp LUN 0 self-flash device safety invariants.
+    esp_hdr = root / "package/BaldurUfs/BaldurEspWindow.h"
+    if not esp_hdr.is_file():
+        errors.append("Missing package/BaldurUfs/BaldurEspWindow.h")
+    else:
+        ehtext = read_text(esp_hdr)
+        for tok in (
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "0x28u, 0x73u, 0x2au, 0xc1u",
+            "kBaldurEspMinFirstLba = 34ULL",
+            "kBaldurEspMinBlocks = 256ULL * 256ULL",
+            "kBaldurEspMaxBlocks = 1024ULL * 256ULL",
+            "baldurVerifyEspPartition",
+            "baldurEspWriteCommand",
+            "cdb[1] == 0x08u",
+            "cdb[0] == 0x35u",
+        ):
+            if tok not in ehtext:
+                errors.append(f"BaldurEspWindow.h missing safety invariant {tok!r}")
+
+    ufs_cmds = root / "package/BaldurUfs/RootCommands.h"
+    if not ufs_cmds.is_file():
+        errors.append("Missing package/BaldurUfs/RootCommands.h")
+    else:
+        ctext = read_text(ufs_cmds)
+        for tok in ("baldurEspWriteCommand", "hostEspOpen", "hostEspClose", "hostWrite4kLun0Esp", "hostSyncCacheLun0Esp"):
+            if tok not in ctext:
+                errors.append(f"package/BaldurUfs/RootCommands.h missing baldur_esp gate {tok!r}")
+
+    ufs_cpp = root / "package/BaldurUfs/NativeUfs.cpp"
+    if not ufs_cpp.is_file():
+        errors.append("Missing package/BaldurUfs/NativeUfs.cpp")
+    else:
+        utext = read_text(ufs_cpp)
+        for tok in (
+            '#include "BaldurEspWindow.h"',
+            "gRootLun == kBaldurEspLun",
+            "baldur_ufs_esp_probe",
+            "baldur_ufs_esp_init",
+            "baldur_ufs_esp_close",
+            "baldur_ufs_esp_read",
+            "baldur_ufs_esp_write",
+            "baldur_ufs_esp_sync",
+        ):
+            if tok not in utext:
+                errors.append(f"package/BaldurUfs/NativeUfs.cpp missing baldur_esp export {tok!r}")
+
+    boot_sw = root / "package/BaldurMacos27Services/power/BaldurBootSwitch.c"
+    if not boot_sw.is_file():
+        errors.append("Missing package/BaldurMacos27Services/power/BaldurBootSwitch.c")
+    else:
+        btext = read_text(boot_sw)
+        for tok in (
+            'ESP_DEV_NAME        "baldur_esp"',
+            "baldur_ufs_esp_probe",
+            "baldur_ufs_esp_init",
+            "baldur_ufs_esp_read",
+            "baldur_ufs_esp_write(rel_lba, secs, g_boot_buf, 1)",
+            "baldur_ufs_esp_sync",
+            "boot_maybe_make_esp_node",
+            "if (g_esp_open_cnt > 0)",
+            "UID_ROOT, GID_WHEEL, 0600,",
+            "kauth_cred_getuid(kauth_cred_get()) != 0",
+        ):
+            if tok not in btext:
+                errors.append(f"BaldurBootSwitch.c missing /dev/baldur_esp invariant {tok!r}")
+
+    if not (root / "package/BaldurUfs/tests/test_baldur_esp.cpp").is_file():
+        errors.append("Missing host unit test package/BaldurUfs/tests/test_baldur_esp.cpp")
+
+    print("m12b: PMIC SDAM2 switch, BaldurControl, LUN 0 ESP partitioner/packer, /dev/baldur_esp & data-seed checks ran")
 
 
 def check_m13_video_vt(root: Path, errors: list[str]) -> None:
@@ -1434,7 +1504,7 @@ def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
     gop_py = root / "scripts/build-baldur-gop-display.py"
     if gop_py.is_file():
         gtext = read_text(gop_py)
-        for tok in ("baldur-fb-scale", "RGBLayer_MinScaleFraction", "RGBLayer_MaxScale"):
+        for tok in ("baldur-fb-scale", "unsigned scaleLimit=4;", "RGBLayer_MinScaleFraction", "RGBLayer_MaxScale"):
             if tok not in gtext:
                 errors.append(f"scripts/build-baldur-gop-display.py missing M13.6 scaling token {tok!r}")
 

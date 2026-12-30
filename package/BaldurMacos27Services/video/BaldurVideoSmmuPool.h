@@ -76,8 +76,12 @@ struct Pool {
     }
   }
 
+  static constexpr bool validPa(uint64_t pa, uint64_t limit) {
+    return pa != 0ull && (pa & 0xfffull) == 0ull && pa < limit && 4096ull <= (limit - pa);
+  }
+
   bool validPa(uint64_t pa) const {
-    return pa != 0ull && (pa & 0xfffull) == 0ull && pa + 4096ull <= paLimit;
+    return validPa(pa, paLimit);
   }
 
   uint64_t rootPa() const { return usedPages ? pagePa[0] : 0ull; }
@@ -107,7 +111,9 @@ struct Pool {
     paLimit = limit;
     if (!baseVa || count < kMinUcTablePages || count > kMaxPoolTablePages) return false;
     for (unsigned i = 0; i < count; ++i) {
-      const uint64_t pa = basePa + uint64_t(i) * 4096ull;
+      const uint64_t off = uint64_t(i) * 4096ull;
+      if (basePa > UINT64_MAX - off) return false;
+      const uint64_t pa = basePa + off;
       if (!validPa(pa)) return false;
       pageVa[i] = baseVa + uint64_t(i) * 512ull;
       pagePa[i] = pa;
@@ -239,6 +245,70 @@ struct Pool {
     return true;
   }
 
+  // Map a single page-aligned slice of a chunked session arena buffer and verify every PTE walk.
+  template <class CleanFn>
+  bool mapArenaSlice(uint32_t iova, const uint64_t *pages, unsigned pageCount, CleanFn &&clean) {
+    if (!usedPages || !pages || !pageCount || (iova & 4095u) ||
+        iova < kArenaBase || uint64_t(iova) + uint64_t(pageCount) * 4096ull > kIovaLimit)
+      return false;
+    for (unsigned i = 0u; i < pageCount; ++i)
+      if (!validPa(pages[i])) return false;
+    for (unsigned i = 0u; i < pageCount; ++i) {
+      if (!map(iova + 4096u * i, pages[i], clean)) {
+        unmap(iova, i, clean);
+        return false;
+      }
+    }
+    for (unsigned i = 0u; i < pageCount; ++i) {
+      if (walk(iova + 4096u * i) != pages[i]) {
+        unmap(iova, pageCount, clean);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool mapArenaSlice(uint32_t iova, const uint64_t *pages, unsigned pageCount) {
+    return mapArenaSlice(iova, pages, pageCount, [](const void *, size_t) {});
+  }
+
+  // Verify every mapped buffer page walks to a valid non-zero PA and every 16 KiB guard gap
+  // and trailing rounding page in [iovaBase, iovaBase + backingBytes) walks to 0 (unmapped).
+  bool verifyArenaGuards(const session::Layout &layout, uint32_t backingBytes = 0u) const {
+    const uint32_t arenaBytes = layout.arenaBytes();
+    if (!backingBytes) backingBytes = arenaBytes;
+    if (!usedPages || !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes ||
+        (backingBytes & 4095u) || layout.iovaBase < kArenaBase || (layout.iovaBase & 4095u) ||
+        uint64_t(layout.iovaBase) + backingBytes > kIovaLimit)
+      return false;
+
+    bool sorted = true;
+    for (unsigned b = 1u; b < layout.used; ++b) {
+      const uint64_t prevEnd = uint64_t(layout.buf[b - 1u].off) + session::Layout::bufferMappedBytes(layout.buf[b - 1u]);
+      if (layout.buf[b].off < prevEnd) { sorted = false; break; }
+    }
+    const unsigned activePages = backingBytes / 4096u;
+    const uint32_t base = layout.iovaBase;
+    unsigned cursor = 0u;
+    for (unsigned i = 0u; i < activePages; ++i) {
+      bool isMapped = false;
+      if (sorted) {
+        const uint32_t off = i * 4096u;
+        while (cursor < layout.used) {
+          const uint32_t end = layout.buf[cursor].off + session::Layout::bufferMappedBytes(layout.buf[cursor]);
+          if (off < end) break;
+          ++cursor;
+        }
+        isMapped = (cursor < layout.used) && (off >= layout.buf[cursor].off);
+      } else {
+        isMapped = layout.mapped(i);
+      }
+      const uint64_t got = walk(base + 4096u * i);
+      if (isMapped ? (got == 0ull) : (got != 0ull)) return false;
+    }
+    return true;
+  }
+
   // Map a session arena with unmapped 16 KiB guard gaps preserved between every buffer.
   template <class CleanFn>
   bool buildArena(const session::Layout &layout, const uint64_t *pages, uint32_t backingBytes, CleanFn &&clean) {
@@ -248,20 +318,38 @@ struct Pool {
         (backingBytes & 4095u) || layout.iovaBase < kArenaBase || (layout.iovaBase & 4095u) ||
         uint64_t(layout.iovaBase) + backingBytes > kIovaLimit)
       return false;
+    bool sorted = true;
+    for (unsigned b = 1u; b < layout.used; ++b) {
+      const uint64_t prevEnd = uint64_t(layout.buf[b - 1u].off) + session::Layout::bufferMappedBytes(layout.buf[b - 1u]);
+      if (layout.buf[b].off < prevEnd) { sorted = false; break; }
+    }
     const unsigned activePages = backingBytes / 4096u;
     const uint32_t base = layout.iovaBase;
-    for (unsigned i = 0; i < activePages; ++i)
-      if (layout.mapped(i) && !validPa(pages[i])) return false;
+    auto pageMapped = [&](unsigned i, unsigned &cursor) -> bool {
+      if (!sorted) return layout.mapped(i);
+      const uint32_t off = i * 4096u;
+      while (cursor < layout.used) {
+        const uint32_t end = layout.buf[cursor].off + session::Layout::bufferMappedBytes(layout.buf[cursor]);
+        if (off < end) break;
+        ++cursor;
+      }
+      return (cursor < layout.used) && (off >= layout.buf[cursor].off);
+    };
+    unsigned c0 = 0u;
+    for (unsigned i = 0u; i < activePages; ++i)
+      if (pageMapped(i, c0) && !validPa(pages[i])) return false;
     unmap(base, activePages, clean);
-    for (unsigned i = 0; i < activePages; ++i) {
-      if (layout.mapped(i) && !map(base + 4096u * i, pages[i], clean)) {
+    unsigned c1 = 0u;
+    for (unsigned i = 0u; i < activePages; ++i) {
+      if (pageMapped(i, c1) && !map(base + 4096u * i, pages[i], clean)) {
         unmap(base, activePages, clean);
         return false;
       }
     }
-    for (unsigned i = 0; i < activePages; ++i) {
+    unsigned c2 = 0u;
+    for (unsigned i = 0u; i < activePages; ++i) {
       const uint64_t got = walk(base + 4096u * i);
-      const uint64_t want = layout.mapped(i) ? pages[i] : 0ull;
+      const uint64_t want = pageMapped(i, c2) ? pages[i] : 0ull;
       if (got != want) {
         unmap(base, activePages, clean);
         return false;

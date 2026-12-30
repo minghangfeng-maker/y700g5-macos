@@ -909,7 +909,9 @@ class Session {
     }
     deadline = op->hw.nowUs() + 5000000ull;
     Buffer &input = *lp->find(Bitstream, 0u);
-    memcpy(const_cast<uint8_t *>(lp->cpu) + input.off, accessUnit, accessUnitBytes);
+    uint8_t *inputDst = const_cast<uint8_t *>(lp->bufferCpu(input));
+    if (!inputDst) return fail(kErrHfi);
+    memcpy(inputDst, accessUnit, accessUnitBytes);
     op->hw.barrier();
     if (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) ||
         !ledger.submit(token, 0u))
@@ -989,7 +991,9 @@ class Session {
       return fail(kErrHfi);
     Buffer &b = *lp->find(Bitstream, unsigned(index));
     if (b.queued || b.readonly || b.pendingRelease) return fail(kErrHfi);
-    memcpy(const_cast<uint8_t *>(lp->cpu) + b.off, bytes, size);
+    uint8_t *dst = const_cast<uint8_t *>(lp->bufferCpu(b));
+    if (!dst) return fail(kErrHfi);
+    memcpy(dst, bytes, size);
     op->hw.barrier();
     token = t;
     ++r.etb;

@@ -35,6 +35,7 @@ struct Buffer {
   uint32_t extIova = 0;
   int extSlot = -1;
   uint32_t base = kArenaBase;
+  volatile uint8_t *va = nullptr;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
   uint32_t iova() const { return extIova ? extIova : base + off; }
 };
@@ -55,7 +56,28 @@ struct Layout {
   void place(uint32_t iova, volatile uint8_t *arena) {
     iovaBase = iova;
     cpu = arena;
-    for (unsigned i = 0; i < used; ++i) buf[i].base = iova;
+    for (unsigned i = 0; i < used; ++i) {
+      buf[i].base = iova;
+      buf[i].va = arena ? (arena + buf[i].off) : nullptr;
+    }
+  }
+
+  static constexpr bool bufferNeedsCpu(uint32_t type) {
+    return type == Bitstream || type == Raw;
+  }
+
+  static constexpr uint32_t bufferMappedBytes(const Buffer &b) {
+    return uint32_t((uint64_t(b.capacity) + 4095ull) & ~4095ull);
+  }
+
+  volatile uint8_t *bufferCpu(const Buffer &b) const {
+    return b.va ? b.va : (cpu ? (cpu + b.off) : nullptr);
+  }
+
+  uint32_t mappedBytes() const {
+    uint64_t total = 0;
+    for (unsigned i = 0u; i < used; ++i) total += bufferMappedBytes(buf[i]);
+    return total <= UINT32_MAX ? uint32_t(total) : 0u;
   }
 
   uint32_t arenaLimit() const { return kArenaBytes; }

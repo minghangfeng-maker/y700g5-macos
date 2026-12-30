@@ -588,6 +588,8 @@ static bool gStoreOpen = false, gLogOpen = false;
 static uint64_t gStoreFirst = 0, gStoreBlocks = 0, gLogFirst = 0, gLogBlocks = 0;
 static uint64_t gBootAFirst = 0, gBootABlocks = 0;
 static bool gBootAOpen = false;
+static uint64_t gEspFirst = 0, gEspBlocks = 0;
+static bool gEspOpen = false;
 
 #if defined(BALDUR_UFS_DATA_TAIL) && BALDUR_UFS_DATA_TAIL
 static BaldurDataWindow gBaldurDataWindow = { false, 0, 0 };
@@ -626,6 +628,11 @@ static bool hostBaldurDataCommand (uint8_t lun, const uint8_t *cdb, unsigned len
       }
     }
   }
+  /* Strictly bounded LUN 0 baldur_esp write (FUA=1 mandatory) & cache sync for ESP self-update. */
+  if (baldurEspWriteCommand (__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE),
+                             gEspFirst, gEspBlocks, lun, cdb, length, direction, bytes)) {
+    return true;
+  }
   return false;
 }
 #endif
@@ -637,6 +644,8 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
 #endif
   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+  if (__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE) &&
+      first < gEspFirst + gEspBlocks && gEspFirst < first + blocks) return false;
   gLogFirst = first;
   gLogBlocks = blocks;
   gLogOpen = true;
@@ -660,6 +669,8 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
 #endif
   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+  if (__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE) &&
+      first < gEspFirst + gEspBlocks && gEspFirst < first + blocks) return false;
   gStoreFirst = first;
   gStoreBlocks = blocks;
   gStoreOpen = true;
@@ -768,6 +779,71 @@ static IOReturn hostSyncCacheLun4 (void)
   IOReturn status;
   for (unsigned attempt = 0;; ++attempt) {
     status = hostScsiDir (slot, 4, cdb, 10, 0, 0, 10000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+// ---- Strictly bounded LUN 0 baldur_esp write & cache sync (for ESP self-update) ----
+
+static bool hostEspOpen (uint64_t first, uint64_t blocks)
+{
+  if (__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE) ||
+      first < kBaldurEspMinFirstLba ||
+      blocks < kBaldurEspMinBlocks || blocks > kBaldurEspMaxBlocks ||
+      first > 0xffffffffULL || blocks > 0xffffffffULL - first) {
+    return false;
+  }
+  if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+  if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+  gEspFirst = first;
+  gEspBlocks = blocks;
+  __atomic_store_n (&gEspOpen, true, __ATOMIC_RELEASE);
+  return true;
+}
+
+static void hostEspClose (void)
+{
+  __atomic_store_n (&gEspOpen, false, __ATOMIC_RELEASE);
+  gEspFirst = 0;
+  gEspBlocks = 0;
+}
+
+static IOReturn hostWrite4kLun0Esp (uint64_t lba, uint32_t blocks, const void *src, bool fua)
+{
+  if (!gHost.ready || !__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE) || !src || !blocks ||
+      blocks > kDataMax / 4096 || !fua) {
+    return kIOReturnBadArgument;
+  }
+  if (lba < gEspFirst || blocks > gEspBlocks || lba - gEspFirst > gEspBlocks - blocks) {
+    return kIOReturnNotPermitted;
+  }
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  memcpy (slot.data, src, blocks * 4096U);
+  uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, kBaldurEspLun, cdb, 10, 1, blocks * 4096U, 30000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+static IOReturn hostSyncCacheLun0Esp (void)
+{
+  if (!gHost.ready || !__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  uint8_t cdb[10] = { 0x35 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, kBaldurEspLun, cdb, 10, 0, 0, 10000000, &scsi);
     if (!hostRetryable (status, scsi, attempt)) break;
   }
   hostSlotGive (slot, pooled);
