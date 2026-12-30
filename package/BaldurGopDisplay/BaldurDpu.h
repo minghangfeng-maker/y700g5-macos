@@ -60,7 +60,11 @@ struct baldur_dpu_frame_meta {
 
 void baldur_dpu_start(void);
 void baldur_dpu_note_prepare(void);
-void baldur_dpu_note_skip_notfull(void);
+void baldur_dpu_note_skip_notfull(const uint32_t srcRect[4], const uint32_t dstRect[4],
+                                  uint64_t surfW, uint64_t surfH,
+                                  uint32_t width, uint32_t height,
+                                  uint32_t format, uint32_t planes,
+                                  bool gpuBypass);
 void baldur_dpu_power(bool on);
 bool baldur_dpu_scanout_on(void);
 

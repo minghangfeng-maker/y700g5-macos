@@ -627,7 +627,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
          'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
          'extern "C" bool native_legacy_gpu_offer_meta(void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);\n'
-         'extern "C" void baldur_dpu_note_skip_notfull(void);\n'),
+         'extern "C" void baldur_dpu_note_skip_notfull(const uint32_t *,const uint32_t *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,bool);\n'),
         ('    void stopVsync() {\n'
          '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n',
          '    void stopVsync() {\n'
@@ -639,7 +639,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            OSSafeReleaseNULL(vblankWakeSource);\n'
          '        }\n'),
         ('        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n',
-         '        if(!nativeFull || gpuBypass) { baldur_dpu_note_skip_notfull(); }\n'
+         '        if(!nativeFull || gpuBypass) { baldur_dpu_note_skip_notfull(srcRect,dstRect,surfW,surfH,width,height,format,planes,gpuBypass); }\n'
          '        if(nativeFull && !gpuBypass && native_legacy_gpu_offer_meta(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888,format,planes,sourceBaseOffset,memory->getLength())) {\n'),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',

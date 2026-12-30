@@ -18,9 +18,12 @@
  * Transport selection:
  *   - If SE5 reports GENI_IF_DISABLE_RO=0: native GENI I2C FIFO path.
  *   - If SE5 reports GENI_IF_DISABLE_RO=1 (GSI-only on TB323FU):
- *       * Default: native QUP1 shared-SE5 GPI DMA I2C (LOCK 0x30 / CONFIG0 / GO /
- *         DMA_IMMEDIATE 0x11 / UNLOCK 0x31 with error-path UNLOCK).
- *       * Opt-in diagnostic fallback (baldur-fsa-bb=1): TLMM GPIO 52/53 open-drain bit-bang.
+ *       * baldur-fsa-bb=2 (default auto): try native QUP1 shared-SE5 GPI DMA I2C
+ *         (LOCK 0x30 / CONFIG0 / GO / DMA_IMMEDIATE 0x11 / UNLOCK 0x31) first; on
+ *         early refusal before SE5/GPI HW mutation (e.g., foreign SMMU CB on SID 0xb6),
+ *         fall back to TLMM GPIO 52/53 open-drain bit-bang.
+ *       * baldur-fsa-bb=1: force TLMM GPIO 52/53 open-drain bit-bang directly.
+ *       * baldur-fsa-bb=0: native GPI DMA only (fail closed, no bit-bang fallback).
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -607,9 +610,26 @@ fsa_gpi_alloc_dma(void)
 	return true;
 }
 
-static bool
-fsa_gpi_setup(int xo_level)
+static void
+fsa_gpi_release_early(void)
 {
+	if (g_fsa.gpi) {
+		ml_io_unmap(g_fsa.gpi, FSA_GPI_LEN);
+		g_fsa.gpi = 0;
+	}
+	g_fsa.gpi_id = 0u;
+	g_fsa.gpi_owned = false;
+}
+
+static bool
+fsa_gpi_setup(int xo_level, bool *out_hw_touched)
+{
+	if (out_hw_touched) {
+		*out_hw_touched = false;
+	}
+	if (g_fsa.gpi_dead) {
+		return false;
+	}
 	if (xo_level < 0) {
 		printf("BALDUR FSA4480: SE5 XO clock level unavailable (lvl=%d)\n", xo_level);
 		return false;
@@ -618,12 +638,19 @@ fsa_gpi_setup(int xo_level)
 		return false;
 	}
 	if (!fsa_gpi_smmu_setup()) {
+		fsa_gpi_release_early();
 		return false;
 	}
 	if (!fsa_gpi_alloc_dma()) {
+		fsa_gpi_release_early();
 		return false;
 	}
 
+	/* From here on SE5/GPII hardware registers are mutated; any failure must
+	 * isolate the instance rather than silently falling back to GPIO bit-bang. */
+	if (out_hw_touched) {
+		*out_hw_touched = true;
+	}
 	/* Configure SE5 for GENI_GPI_DMA mode (matches Linux geni_se_select_gpi_mode). */
 	const vm_offset_t se = g_fsa.se;
 	fsa_wr(se, FSA_GSI_EVENT_EN, 0u);
@@ -641,6 +668,9 @@ fsa_gpi_setup(int xo_level)
 	g_fsa.gpi_dfs_level = (uint32_t)xo_level & 7u;
 	g_fsa.gpi_dead = false;
 	if (!fsa_gpi_init_rings()) {
+		g_fsa.gpi_dead = true;
+		printf("BALDUR FSA4480: GPII %u ring init failed after SE5 config; isolating\n",
+		       g_fsa.gpi_id);
 		return false;
 	}
 	printf("BALDUR FSA4480: native QUP1 SE5 shared GPI DMA active (GPII=%u dma=%#llx dfs=%u)\n",
@@ -848,7 +878,7 @@ fsa_gpi_xfer(uint8_t addr, const uint8_t *w, unsigned nw, uint8_t *r, unsigned n
 	return 0;
 }
 
-/* ---- Opt-in TLMM GPIO 52/53 open-drain diagnostic fallback (baldur-fsa-bb=1) ---- */
+/* ---- TLMM GPIO 52/53 open-drain bit-bang fallback (baldur-fsa-bb=1 forced, 2 auto) ---- */
 
 static inline volatile uint32_t *bb_ctl(uint32_t p) { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_CTL_OFF); }
 static inline volatile uint32_t *bb_io(uint32_t p)  { return (volatile uint32_t *)(g_fsa.tlmm + FSA_PIN_OFF(p) + FSA_IO_OFF); }
@@ -1004,9 +1034,31 @@ fsa_open_bus(void)
 	} else if (status & 1u) {
 		err = EBUSY;
 	} else if (ifdis & 1u) {
-		uint32_t allow_bb = 0u;
-		PE_parse_boot_argn("baldur-fsa-bb", &allow_bb, sizeof(allow_bb));
-		if (allow_bb == 1u) {
+		/* baldur-fsa-bb: 0=GPI only (fail closed), 1=force TLMM bit-bang, 2=auto (default: GPI then bit-bang on early refusal). */
+		uint32_t bb_mode = 2u;
+		PE_parse_boot_argn("baldur-fsa-bb", &bb_mode, sizeof(bb_mode));
+		if (bb_mode > 2u) {
+			printf("BALDUR FSA4480: invalid baldur-fsa-bb=%u; clamping to 2 (auto)\n", bb_mode);
+			bb_mode = 2u;
+		}
+		bool want_bb = (bb_mode == 1u);
+		if (!want_bb) {
+			if (level < 0 && !(dfsr & 1u) && fsa_se5_rcg_to_xo()) {
+				level = 0;
+			}
+			bool gpi_hw_touched = false;
+			if (level >= 0 && fsa_gpi_setup(level, &gpi_hw_touched)) {
+				g_fsa.xport = FSA_XPORT_GPI;
+				g_fsa.open = true;
+				return 0;
+			}
+			if (bb_mode == 2u && !gpi_hw_touched && !g_fsa.gpi_dead) {
+				want_bb = true;
+			} else {
+				err = EIO;
+			}
+		}
+		if (want_bb) {
 			if (!g_fsa.tlmm) {
 				g_fsa.tlmm = FSA_MAP(FSA_TLMM_PA, FSA_TLMM_LEN);
 			}
@@ -1014,23 +1066,11 @@ fsa_open_bus(void)
 				fsa_release_se5_vote();
 				g_fsa.xport = FSA_XPORT_BB;
 				g_fsa.open = true;
-				printf("BALDUR FSA4480: SE5 is GSI-only (if_dis=1); using opt-in baldur-fsa-bb=1 fallback\n");
+				printf("BALDUR FSA4480: SE5 is GSI-only (if_dis=1); using %s TLMM GPIO 52/53 bit-bang fallback\n",
+				       bb_mode == 1u ? "forced" : "auto");
 				return 0;
 			}
 			err = ENOMEM;
-		} else {
-			if (level < 0 && !(dfsr & 1u) && fsa_se5_rcg_to_xo()) {
-				level = 0;
-			}
-			if (level < 0) {
-				err = EIO;
-			} else if (fsa_gpi_setup(level)) {
-				g_fsa.xport = FSA_XPORT_GPI;
-				g_fsa.open = true;
-				return 0;
-			} else {
-				err = EIO;
-			}
 		}
 	} else {
 		const uint32_t clk = fsa_rd(se, GENI_CLK_CFG);

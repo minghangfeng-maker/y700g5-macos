@@ -603,6 +603,7 @@ def main() -> None:
     ap.add_argument("--turnipmetal-dir", type=Path, default=None)
     ap.add_argument("--video-fw", type=Path, default=None)
     ap.add_argument("--video-service-dir", type=Path, default=None)
+    ap.add_argument("--allow-video-service-without-fw", action="store_true")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true")
     ap.add_argument("--ensure-adt-appleid", action="store_true")
     ap.add_argument("--ensure-adt-16gb", action=argparse.BooleanOptionalAction, default=True)
@@ -620,6 +621,12 @@ def main() -> None:
 
     if args.stage_dir is None:
         ap.error("--stage-dir is required (or pass --self-test)")
+    if args.video_service_dir is not None and args.video_fw is None and not args.allow_video_service_without_fw:
+        raise SystemExit(
+            "ERROR: --video-service-dir requires --video-fw (staging BaldurVideoService.bundle "
+            "without vpu40_2v.mbn breaks Safari/Bilibili software HEVC/AV1 fallback when baldur-video=0; "
+            "pass --allow-video-service-without-fw only for VPU diagnostics)"
+        )
 
     stage_and_pack_esp(args)
 

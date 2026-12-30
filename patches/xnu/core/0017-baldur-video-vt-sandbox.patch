@@ -16,7 +16,11 @@ Subject: [PATCH] baldur: permit VideoToolbox paravirtualization user client and 
      native_gpu_addon_failed == 0 so TurnipMetal stage 5 is never blocked).
    - In native_gpu_addon_install() / native_gpu_bundle_protect(), protect addon
      files staged under Library/Video/Plug-Ins/ with com.apple.rootless and
-     SF_RESTRICTED, matching GPUBundles/.
+     SF_RESTRICTED, matching GPUBundles/. When NGPUADD2 does not include
+     Library/Video/Plug-Ins/, remove any stale SF_RESTRICTED
+     BaldurVideoService.bundle files (Contents/MacOS/BaldurVideoService and
+     Contents/Info.plist) so VideoToolbox falls back cleanly to Apple's
+     software decoders when hardware VPU firmware is absent.
 3. In native_macos_gpu_bundle_path_allowed() and
    native_macos_gpu_bundle_vnode_allowed() (security/mac_vfs.c), permit
    read-only VFS open/access/readdir and non-shared-writable mmap
@@ -67,15 +71,79 @@ index 5696b97..e051791 100644
  		if (part[i] != '/') {
  			continue;
  		}
-@@ -8897,6 +8911,7 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+@@ -8820,6 +8834,51 @@ native_gpu_bundle_remove_stale_dylib(void)
+ 	int protect_error = native_gpu_bundle_protect_one(parent);
+ 	return error ? error : protect_error;
+ }
++/* Remove a leftover SF_RESTRICTED BaldurVideoService.bundle file from persistent Data when booting without the video plugin. */
++static int
++native_video_plugin_remove_stale_one(const char *parent, const char *stale)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	int error = native_gpu_bundle_clear_restricted(stale, ctx);
++	if (error == ENOENT) {
++		return 0;
++	}
++	if (error) {
++		printf("owner Data: video plugin clear %s failed (%d)\n", stale, error);
++		return error;
++	}
++	int parent_err = native_gpu_bundle_clear_restricted(parent, ctx);
++	if (parent_err) {
++		int restore_err = native_gpu_bundle_protect_one(stale);
++		printf("owner Data: video plugin clear parent %s failed (%d, restore=%d)\n",
++		    parent, parent_err, restore_err);
++		return parent_err;
++	}
++	error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(stale), UIO_SYSSPACE, 0);
++	if (error) {
++		int restore_file_err = native_gpu_bundle_protect_one(stale);
++		int restore_dir_err = native_gpu_bundle_protect_one(parent);
++		printf("owner Data: video plugin unlink %s failed (%d, restore_file=%d, restore_dir=%d)\n",
++		    stale, error, restore_file_err, restore_dir_err);
++		return error;
++	}
++	int protect_error = native_gpu_bundle_protect_one(parent);
++	if (protect_error) {
++		printf("owner Data: video plugin re-protect %s failed (%d)\n", parent, protect_error);
++	}
++	return protect_error;
++}
++static int
++native_video_plugin_remove_stale(void)
++{
++	int err1 = native_video_plugin_remove_stale_one(
++	    "/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS",
++	    "/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService");
++	int err2 = native_video_plugin_remove_stale_one(
++	    "/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents",
++	    "/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/Info.plist");
++	return err1 ? err1 : err2;
++}
+ #endif /* XNU_TARGET_OS_OSX */
+ static void
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+@@ -8878,7 +8937,7 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 	vfs_context_t ctx = vfs_context_current();
+ 	char path[192];
+ #if XNU_TARGET_OS_OSX
+-	bool saw_native_metal_bin = false, saw_vulkan_dylib = false;
++	bool saw_native_metal_bin = false, saw_vulkan_dylib = false, manifest_has_video_plugin = false;
+ #endif
+ 	at = 24;
+ 	for (uint32_t i = 0; i < count; ++i) {
+@@ -8897,6 +8956,10 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
  		 * server's driver directory Audio/Plug-Ins/HAL). Both are written with the kernel's context, so a protected file can be
  		 * replaced on a later boot. */
  		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
 +		const bool video_plugin_file = !strncmp(name, "Library/Video/Plug-Ins/", sizeof("Library/Video/Plug-Ins/") - 1);
++		if (!strncmp(name, "Library/Video/Plug-Ins/BaldurVideoService.bundle/", sizeof("Library/Video/Plug-Ins/BaldurVideoService.bundle/") - 1)) {
++			manifest_has_video_plugin = true;
++		}
  		const bool library_file = bundle_file || !strncmp(name, "Library/", sizeof("Library/") - 1) ||
  		    !strncmp(name, "Applications/", sizeof("Applications/") - 1);
  		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : library_file ? "/%s" : "/private/var/ngpu/%s", name);
-@@ -8925,6 +8940,12 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+@@ -8925,6 +8988,12 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
  				saw_vulkan_dylib = true;
  			}
  		}
@@ -88,6 +156,18 @@ index 5696b97..e051791 100644
  #endif
  		if (data) {
  			kfree_data(data, size ? size : 1);
+@@ -8946,5 +9015,11 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 			native_gpu_bundle_protect_error = stale_error;
+ 		}
+ 	}
++	if (!manifest_has_video_plugin) {
++		int stale_video_error = native_video_plugin_remove_stale();
++		if (stale_video_error) {
++			printf("owner Data: stale video plugin cleanup failed (%d)\n", stale_video_error);
++		}
++	}
+ #endif
+ }
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 70cbf56..0ce3ab2 100644
 --- a/iokit/Kernel/IOUserClient.cpp

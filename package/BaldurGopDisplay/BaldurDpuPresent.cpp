@@ -43,7 +43,7 @@ __attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uin
 namespace {
 constexpr uint32_t kBgrx8888 = 1;            // NativeGOPWire.h NGP_BGRX8888
 constexpr uint32_t kFourccLinearBgra = 0x42475241u; // 'BGRA' (linear 32-bpp BGRA8)
-constexpr uint32_t kFourccUbwcBga = 0x26424741u;    // '&BGA' (compressed IOSurface — rejected until verified)
+constexpr uint32_t kFourccUbwcBga = 0x26424741u;    // '&BGA' (planar linear 32-bpp BGRA8 when IOMFBMaxCompressedSizeInBytes=0)
 constexpr unsigned kSlots = 6;               // <= BaldurDpu.c SC_DESKTOP_SLOTS (7)
 constexpr unsigned kMaxPages = 8192;         // one 32 MiB slot of 4 KiB pages
 constexpr unsigned kCursorMaxPages = 256;    // 512x512x4 = 1 MiB cursor buffer
@@ -86,6 +86,10 @@ struct State {
     uint64_t stats[10];
     uint64_t rej[6];      // [0] !on, [1] !powered, [2] !meta, [3] !ctx, [4] fmt/geom, [5] pending
     uint64_t skipNotFull; // kickOnce skipped offer due to !nativeFull or gpuBypass
+    uint32_t skipSampleReady; // 0=empty, 1=writing, 2=published
+    uint32_t skipSrc[4];
+    uint32_t skipDst[4];
+    uint32_t skipSurfW, skipSurfH, skipDispW, skipDispH, skipFourcc, skipPlanes, skipBypass;
 };
 
 State g;
@@ -167,8 +171,8 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     uint32_t vbHwInit = 0, vbHwPost = 0, vbIntf = 0;
     baldur_dpu_vblank_stats(&vbIrqs, &vbArmed, &vbStray, &vbStorm);
     baldur_dpu_vblank_diag(&vbRc, &vbHwInit, &vbHwPost, &vbIntf);
-    char buf[896];
-    const int n = snprintf(buf, sizeof(buf),
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf),
              "mode=%u on=%d pwr=%u ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
              "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
              "rej=%llu/%llu/%llu/%llu/%llu/%llu nf=%llu "
@@ -195,7 +199,18 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              (unsigned long long)curSets, (unsigned long long)curHides,
              (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm,
              vbRc, vbHwInit, vbHwPost, vbIntf);
-    const size_t outLen = (n < 0) ? 0u : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1u : (size_t)n);
+    size_t outLen = (n < 0) ? 0u : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1u : (size_t)n);
+    if (__atomic_load_n(&g.skipSampleReady, __ATOMIC_ACQUIRE) == 2u && outLen + 1u < sizeof(buf)) {
+        const int extra = snprintf(buf + outLen, sizeof(buf) - outLen,
+            " nf0=(s=%u,%u+%ux%u d=%u,%u+%ux%u sf=%ux%u p=%ux%u f=%08x/%u bp=%u)",
+            g.skipSrc[0], g.skipSrc[1], g.skipSrc[2], g.skipSrc[3],
+            g.skipDst[0], g.skipDst[1], g.skipDst[2], g.skipDst[3],
+            g.skipSurfW, g.skipSurfH, g.skipDispW, g.skipDispH,
+            g.skipFourcc, g.skipPlanes, g.skipBypass);
+        if (extra > 0) {
+            outLen += ((size_t)extra >= sizeof(buf) - outLen) ? (sizeof(buf) - 1u - outLen) : (size_t)extra;
+        }
+    }
     return SYSCTL_OUT(req, buf, outLen + 1u);
 }
 
@@ -305,11 +320,13 @@ void fallback(const Frame &f) {
 bool linearFrameFits(uint32_t format, uint32_t width, uint32_t height, uint64_t stride,
                      uint64_t memLen, const struct baldur_dpu_frame_meta &meta) {
     const uint64_t rowBytes = (uint64_t)width * 4u;
+    const bool supportedFourcc =
+        (meta.fourcc == kFourccLinearBgra && meta.planes == 0u) ||
+        (meta.fourcc == kFourccUbwcBga && meta.planes <= 1u);
     return meta.valid &&
            meta.base_offset != UINT64_MAX &&
            meta.alloc_bytes == memLen &&
-           meta.fourcc == kFourccLinearBgra &&
-           meta.planes == 0u &&
+           supportedFourcc &&
            format == kBgrx8888 &&
            width == g.panelW && height == g.panelH &&
            stride >= rowBytes && stride < 0x10000u && (stride & 3u) == 0u &&
@@ -507,8 +524,34 @@ extern "C" void baldur_dpu_power(bool on) {
     }
 }
 
-extern "C" void baldur_dpu_note_skip_notfull(void) {
+extern "C" void baldur_dpu_note_skip_notfull(const uint32_t srcRect[4], const uint32_t dstRect[4],
+                                             uint64_t surfW, uint64_t surfH,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t format, uint32_t planes,
+                                             bool gpuBypass) {
     __atomic_fetch_add(&g.skipNotFull, 1u, __ATOMIC_RELAXED);
+    uint32_t expected = 0u;
+    if (srcRect && dstRect &&
+        __atomic_compare_exchange_n(&g.skipSampleReady, &expected, 1u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        for (unsigned i = 0; i < 4u; ++i) {
+            g.skipSrc[i] = srcRect[i];
+            g.skipDst[i] = dstRect[i];
+        }
+        g.skipSurfW = static_cast<uint32_t>(surfW > UINT32_MAX ? UINT32_MAX : surfW);
+        g.skipSurfH = static_cast<uint32_t>(surfH > UINT32_MAX ? UINT32_MAX : surfH);
+        g.skipDispW = width;
+        g.skipDispH = height;
+        g.skipFourcc = format;
+        g.skipPlanes = planes;
+        g.skipBypass = gpuBypass ? 1u : 0u;
+        __atomic_store_n(&g.skipSampleReady, 2u, __ATOMIC_RELEASE);
+        printf("BALDUR DPU: skip notfull src=%u,%u+%ux%u dst=%u,%u+%ux%u surf=%llux%llu panel=%ux%u fmt=%08x pl=%u bypass=%u\n",
+               srcRect[0], srcRect[1], srcRect[2], srcRect[3],
+               dstRect[0], dstRect[1], dstRect[2], dstRect[3],
+               (unsigned long long)surfW, (unsigned long long)surfH,
+               width, height, format, planes, gpuBypass ? 1u : 0u);
+    }
 }
 
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
@@ -522,8 +565,7 @@ extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint
         __atomic_fetch_add(&g.rej[1], 1u, __ATOMIC_RELAXED);
         return false;
     }
-    if (!display || !memory || !meta || !meta->valid ||
-        meta->base_offset == UINT64_MAX || meta->fourcc == kFourccUbwcBga) {
+    if (!display || !memory || !meta || !meta->valid || meta->base_offset == UINT64_MAX) {
         __atomic_fetch_add(&g.rej[2], 1u, __ATOMIC_RELAXED);
         return false;
     }

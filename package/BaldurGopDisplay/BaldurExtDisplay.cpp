@@ -31,6 +31,7 @@
 #include "OriginalExtFramebufferABI.h"
 #include "NativeLegacyRequest.h"
 #include "NativeHalfCodes.h"
+#include "GopDisplayLayout.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
@@ -393,7 +394,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         memcpy(&surface, q + kRequestSurfaces, sizeof surface);
         IOMemoryMap *map = nullptr;
         if (surface) {
-            /* Explicitly refuse compressed '&BGA' or unsupported layouts before linear CPU read. */
+            /* Accept linear 'BGRA' (planes==0), planar linear '&BGA' (planes<=1), and 'RGhA'. */
             if (!isBgra(surface) && !isHalf(surface)) return false;
             uint32_t from[4], to[4];
             memcpy(from, q + kRequestRect0, sizeof from);
@@ -405,27 +406,31 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             const uint64_t baseOffset = native_legacy_surface_base_offset(surface);
             if (baseOffset == UINT64_MAX) return false;
             map = memory ? memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache) : nullptr;
-            if (!map || !map->getVirtualAddress() || map->getLength() < native_legacy_surface_allocation(surface) ||
-                baseOffset >= map->getLength()) {
-                OSSafeReleaseNULL(map);
-                return false;
-            }
+            const uint64_t mapLen = map ? static_cast<uint64_t>(map->getLength()) : 0ull;
             const uint64_t bpp = f.half ? 8ull : 4ull;
-            const uint64_t needBytes = (uint64_t)f.sy * f.stride + ((uint64_t)f.h ? ((uint64_t)(f.h - 1u) * f.stride + (uint64_t)(f.sx + f.w) * bpp) : 0ull);
-            if (needBytes > map->getLength() - baseOffset) {
+            const uint64_t right = static_cast<uint64_t>(f.sx) + f.w;
+            const uint64_t bottom = static_cast<uint64_t>(f.sy) + f.h;
+            if (!map || !map->getVirtualAddress() || mapLen < native_legacy_surface_allocation(surface) ||
+                mapLen > UINT32_MAX || baseOffset >= mapLen ||
+                right > UINT32_MAX || bottom > UINT32_MAX || f.stride < right * bpp ||
+                (f.h && !baldur_gop_plane_span(baseOffset, f.stride, static_cast<uint32_t>(bottom), mapLen, nullptr, nullptr))) {
                 OSSafeReleaseNULL(map);
                 return false;
             }
             f.src = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + baseOffset;
             // Lines of the frame before, in a surface the GPU wrote (NativeLegacyDisplay's copy does the same).
             flush_dcache64(static_cast<addr64_t>(map->getVirtualAddress() + baseOffset),
-                           static_cast<unsigned>(map->getLength() - baseOffset), false);
+                           static_cast<unsigned>(mapLen - baseOffset), false);
         }
         uint64_t digest = 0;                     // not of a monitor's: nobody compares it, and every frame would pay for it
         if (ext_compose(&f, reinterpret_cast<uint32_t *>(buffers[!front]), shown ? reinterpret_cast<uint32_t *>(buffers[front]) : nullptr, mode == EXT_REAL ? nullptr : &digest)) {
             front = !front;
             shown = true;
-            if (f.w && !met) WUJI_LOG("wuji dp: the first picture: %u x %u at %u,%u of %u x %u\n", f.w, f.h, f.dx, f.dy, f.width, f.height);
+            if (f.w && !met) WUJI_LOG("wuji dp: the first picture: %u x %u at %u,%u of %u x %u (fmt %x pl %u stride %llu)\n",
+                                      f.w, f.h, f.dx, f.dy, f.width, f.height,
+                                      surface ? native_legacy_surface_format(surface) : 0u,
+                                      surface ? native_legacy_surface_planes(surface) : 0u,
+                                      (unsigned long long)f.stride);
             met = met || f.w;
             if (mode == EXT_REAL) show();
             stat([&](Stat &s) { s.digest = digest; ++s.copied; });
@@ -437,9 +442,11 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     }
     static bool isHalf(OSObject *surface) { return native_legacy_surface_format(surface) == 0x52476841 && !native_legacy_surface_planes(surface); }
     static bool isBgra(OSObject *surface) {
-        /* Strictly accept linear 'BGRA' only; reject compressed '&BGA' (0x26424741) from linear CPU reads. */
+        /* Accept linear 'BGRA' (planes==0) and Apple's planar linear '&BGA' (0x26424741, planes<=1):
+         * TurnipMetal/NativeMetal write plain linear BGRA8 rows (IOMFBMaxCompressedSizeInBytes=0),
+         * with plane 0 baseOffset/stride resolved via native_legacy_surface_{base_offset,stride}(). */
         const uint32_t format = native_legacy_surface_format(surface), planes = native_legacy_surface_planes(surface);
-        return format == 0x42475241u && planes == 0u;
+        return (format == 0x42475241u && planes == 0u) || (format == 0x26424741u && planes <= 1u);
     }
     const uint8_t *halfTable() {
         if (half || !(half = static_cast<uint8_t *>(IOMallocData(32768)))) return half;
@@ -838,10 +845,16 @@ public:
             const uint64_t right = static_cast<uint64_t>(from[0]) + from[2], bottom = static_cast<uint64_t>(from[1]) + from[3];
             IOMemoryDescriptor *memory = ok ? native_legacy_surface_descriptor(surface) : nullptr;
             const uint64_t stride = ok ? native_legacy_surface_stride(surface) : 0;
-            ok = ok && memory && memory->metaCast("IOMemoryDescriptor") && right <= native_legacy_surface_width(surface) && bottom <= native_legacy_surface_height(surface) &&
-                 stride >= right * (isHalf(surface) ? 8 : 4) &&
-                 native_legacy_surface_bounds(static_cast<uint32_t>(right), static_cast<uint32_t>(bottom), stride, native_legacy_surface_allocation(surface), memory->getLength()) &&
-                 memory->getLength() <= UINT32_MAX;
+            const uint64_t baseOffset = ok ? native_legacy_surface_base_offset(surface) : UINT64_MAX;
+            const uint64_t memLen = (ok && memory && memory->metaCast("IOMemoryDescriptor")) ? static_cast<uint64_t>(memory->getLength()) : 0ull;
+            const uint64_t bpp = ok ? (isHalf(surface) ? 8ull : 4ull) : 4ull;
+            ok = ok && memLen > 0ull && memLen <= UINT32_MAX &&
+                 baseOffset != UINT64_MAX && baseOffset < memLen &&
+                 right <= UINT32_MAX && bottom <= UINT32_MAX &&
+                 right <= native_legacy_surface_width(surface) && bottom <= native_legacy_surface_height(surface) &&
+                 stride >= right * bpp &&
+                 native_legacy_surface_bounds(static_cast<uint32_t>(right), static_cast<uint32_t>(bottom), stride, native_legacy_surface_allocation(surface), memLen) &&
+                 baldur_gop_plane_span(baseOffset, stride, static_cast<uint32_t>(bottom), memLen, nullptr, nullptr);
         }
         if (ok) return true;
         bool say = false;                        // another display may have been plugged in meanwhile, or this one's mode be another: no fault of its
@@ -851,8 +864,10 @@ public:
             ++s.inRow;
         });
         if (say)
-            WUJI_LOG("wuji dp: swap refused: %u,%u %u x %u to %u,%u %u x %u of %u x %u, masks %x %x %x, format %x\n", from[0], from[1], from[2], from[3], to[0], to[1],
-                     to[2], to[3], width, height, masks[0], masks[1], masks[2], surface && surface->metaCast("IOSurface") ? native_legacy_surface_format(surface) : 0);
+            WUJI_LOG("wuji dp: swap refused: %u,%u %u x %u to %u,%u %u x %u of %u x %u, masks %x %x %x, format %x pl %u\n", from[0], from[1], from[2], from[3], to[0], to[1],
+                     to[2], to[3], width, height, masks[0], masks[1], masks[2],
+                     surface && surface->metaCast("IOSurface") ? native_legacy_surface_format(surface) : 0,
+                     surface && surface->metaCast("IOSurface") ? native_legacy_surface_planes(surface) : 0);
         return false;
     }
     // macOS only asks here whether a timing generator runs, and it asks at more than one place (the log of its 5 s limit, a display without

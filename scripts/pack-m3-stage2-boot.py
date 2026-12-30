@@ -1681,7 +1681,9 @@ def main() -> None:
     ap.add_argument("--video-fw", type=Path, default=None,
                     help="Optional device-signed vpu40_2v.mbn to inject into NGPUADD2 at firmware/video/vpu40_2v.mbn")
     ap.add_argument("--video-service-dir", type=Path, default=None,
-                    help="Directory containing signed Library/Video/Plug-Ins/BaldurVideoService.bundle (+ report.json)")
+                    help="Directory containing signed Library/Video/Plug-Ins/BaldurVideoService.bundle (+ report.json); requires --video-fw unless --allow-video-service-without-fw is set")
+    ap.add_argument("--allow-video-service-without-fw", action="store_true",
+                    help="Explicitly allow staging BaldurVideoService.bundle without --video-fw (for diagnostic VPU bringup only; breaks software HEVC/AV1 fallback when baldur-video=0)")
     ap.add_argument("--ensure-adt-bluetooth", action="store_true",
                     help="Ensure /arm-io/bluetooth exists in baldur.adt (implied by --bt-userland-dir)")
     ap.add_argument("--ensure-adt-appleid", action="store_true",
@@ -1693,6 +1695,12 @@ def main() -> None:
     ap.add_argument("--stock-boot", type=Path, default=DEFAULT_STOCK_BOOT)
     ap.add_argument("--out", type=Path, default=ROOT / "out" / "uefi" / "tb323fu-macos27-m3-boot_a.img")
     args = ap.parse_args()
+    if args.video_service_dir is not None and args.video_fw is None and not args.allow_video_service_without_fw:
+        raise SystemExit(
+            "ERROR: --video-service-dir requires --video-fw (staging BaldurVideoService.bundle "
+            "without vpu40_2v.mbn breaks Safari/Bilibili software HEVC/AV1 fallback when baldur-video=0; "
+            "pass --allow-video-service-without-fw only for VPU diagnostics)"
+        )
 
     sdir = args.stage_dir.resolve()
     required = {
