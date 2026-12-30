@@ -15,6 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<BaldurPopoverDelegate> delegate;
 
 - (void)updateWithSnapshot:(BaldurTelemetrySnapshot)snapshot;
+- (void)refreshDisplayModeUI;
+- (void)showDisplayModeNotice:(NSString *)message isError:(BOOL)isError;
 
 @end
 

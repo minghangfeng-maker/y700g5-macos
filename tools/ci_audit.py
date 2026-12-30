@@ -1520,9 +1520,11 @@ def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
         mtext = read_text(pop_m)
         if "box.contentView = content;" in mtext:
             errors.append("BaldurPopoverController.m must NOT replace box.contentView directly (causes card collapse)")
-        for tok in ("box.titlePosition = NSNoTitle;", "[container addSubview:content];", "updatePreferredContentSize", "720.0"):
+        for tok in ("box.titlePosition = NSNoTitle;", "[container addSubview:content];", "updatePreferredContentSize"):
             if tok not in mtext:
                 errors.append(f"BaldurPopoverController.m missing M13.6 layout fix token {tok!r}")
+        if "760.0" not in mtext and "720.0" not in mtext:
+            errors.append("BaldurPopoverController.m missing updatePreferredContentSize height ceiling (760.0)")
 
     main_m = root / "userland/BaldurControl/main.m"
     if main_m.is_file():
@@ -1531,6 +1533,83 @@ def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
             errors.append("userland/BaldurControl/main.m missing _popover.contentSize synchronization")
 
     print("m13.6: 16K VA align, AW88461 speaker protection + BOP_EN, 1:1 display scaling & BaldurControl checks ran")
+
+
+def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
+    """Userland Route C2 external-display-only mode safety & packaging invariants."""
+    bc_dir = root / "userland/BaldurControl"
+    dm_h = bc_dir / "BaldurDisplayMode.h"
+    dm_m = bc_dir / "BaldurDisplayMode.m"
+    if not dm_h.is_file():
+        errors.append("Missing userland/BaldurControl/BaldurDisplayMode.h")
+    if not dm_m.is_file():
+        errors.append("Missing userland/BaldurControl/BaldurDisplayMode.m")
+    else:
+        mtext = read_text(dm_m)
+        for tok in (
+            "kCGConfigureForSession",
+            "CGConfigureDisplayMirrorOfDisplay",
+            "CGDisplayRegisterReconfigurationCallback",
+            "kCGDisplayBeginConfigurationFlag",
+            "DisplayServicesGetBrightness",
+            "DisplayServicesSetBrightness",
+            "kern.wuji_dp",
+            "/tmp/org.baldur.control.extonly.json",
+        ):
+            if tok not in mtext:
+                errors.append(f"BaldurDisplayMode.m missing required Route C2 safety token {tok!r}")
+
+    # Hard anti-lockout & M13.7 kernel-compatibility guardrails across all BaldurControl sources.
+    for src in sorted(bc_dir.glob("*.[hm]")):
+        stext = read_text(src)
+        for forbidden in (
+            "kCGConfigurePermanently",
+            "SLSConfigureDisplayEnabled",
+            "CGSConfigureDisplayEnabled",
+        ):
+            if forbidden in stext:
+                errors.append(f"{src.relative_to(root)} must NOT reference forbidden API {forbidden!r}")
+
+    build_sh = bc_dir / "build.sh"
+    if build_sh.is_file():
+        btext = read_text(build_sh)
+        for tok in ("-framework CoreGraphics", "BaldurDisplayMode.m"):
+            if tok not in btext:
+                errors.append(f"userland/BaldurControl/build.sh missing {tok!r}")
+
+    plist_path = bc_dir / "org.baldur.control.plist"
+    if plist_path.is_file():
+        ptext = read_text(plist_path)
+        if not re.search(
+            r"<key>KeepAlive</key>\s*<dict>\s*<key>Crashed</key>\s*<true/>\s*</dict>",
+            ptext,
+            re.DOTALL,
+        ):
+            errors.append("userland/BaldurControl/org.baldur.control.plist must set KeepAlive={Crashed:true}")
+
+    main_m = bc_dir / "main.m"
+    if main_m.is_file():
+        main_text = read_text(main_m)
+        for tok in (
+            "startMonitoringAndRecoverIfNeeded",
+            "NSWorkspaceWillSleepNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+            "applicationWillTerminate:",
+            "SIGTERM",
+            "SIGINT",
+            "恢复平板内屏",
+        ):
+            if tok not in main_text:
+                errors.append(f"userland/BaldurControl/main.m missing display-mode safeguard {tok!r}")
+
+    pop_m = bc_dir / "BaldurPopoverController.m"
+    if pop_m.is_file():
+        pop_text = read_text(pop_m)
+        for tok in ("BaldurDisplayMode", "onExtOnlyToggled:", "WLED 硬件熄屏"):
+            if tok not in pop_text:
+                errors.append(f"userland/BaldurControl/BaldurPopoverController.m missing external-display UI token {tok!r}")
+
+    print("baldur-control: Route C2 external-display-only mode & anti-lockout invariants checked")
 
 
 def main() -> None:
@@ -1560,6 +1639,7 @@ def main() -> None:
     check_m12b_sdam_and_esp(root, errors)
     check_m13_video_vt(root, errors)
     check_m13_6_ux_fixes(root, errors)
+    check_baldur_control_display_mode(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

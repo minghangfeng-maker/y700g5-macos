@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // BaldurControl: Native macOS 27.3 Menubar Control Center for Lenovo Legion Tab Y700 Gen 5 (TB323FU).
 #import <AppKit/AppKit.h>
+#import "BaldurDisplayMode.h"
 #import "BaldurPopoverController.h"
 #import "BaldurTelemetry.h"
+#include <signal.h>
 
 @interface BaldurControlApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, BaldurPopoverDelegate>
 @end
@@ -14,8 +16,11 @@ static BaldurControlApp *gAppDelegate = nil;
     NSPopover *_popover;
     BaldurPopoverController *_popoverController;
     NSMenu *_contextMenu;
+    NSMenuItem *_restoreDisplayMenuItem;
     NSTimer *_pollTimer;
     dispatch_queue_t _telemetryQueue;
+    dispatch_source_t _sigTermSource;
+    dispatch_source_t _sigIntSource;
     BOOL _refreshInFlight;
     BOOL _refreshPending;
     BOOL _popoverOpen;
@@ -49,20 +54,78 @@ static BaldurControlApp *gAppDelegate = nil;
     [self syncPopoverContentSize];
 
     _contextMenu = [[NSMenu alloc] initWithTitle:@"Baldur Control"];
+    _contextMenu.autoenablesItems = NO;
     [_contextMenu addItemWithTitle:@"打开控制中心" action:@selector(onMenuOpen:) keyEquivalent:@""];
     [_contextMenu addItemWithTitle:@"立即刷新" action:@selector(onMenuRefresh:) keyEquivalent:@""];
+    [_contextMenu addItem:[NSMenuItem separatorItem]];
+    _restoreDisplayMenuItem = [[NSMenuItem alloc] initWithTitle:@"恢复平板内屏"
+                                                         action:@selector(onMenuRestoreInternalDisplay:)
+                                                  keyEquivalent:@""];
+    _restoreDisplayMenuItem.enabled = NO;
+    [_contextMenu addItem:_restoreDisplayMenuItem];
     [_contextMenu addItem:[NSMenuItem separatorItem]];
     [_contextMenu addItemWithTitle:@"退出 Baldur Control" action:@selector(onMenuQuit:) keyEquivalent:@"q"];
     for (NSMenuItem *item in _contextMenu.itemArray) {
         item.target = self;
     }
 
+    __weak typeof(self) weakSelf = self;
+    [BaldurDisplayMode sharedManager].onStateChange = ^(BaldurDisplayModeSnapshot snap,
+                                                        NSString * _Nullable notice,
+                                                        BOOL isError) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_restoreDisplayMenuItem.enabled = (snap.state != BaldurDisplayModeStateNormal);
+        [strongSelf->_popoverController refreshDisplayModeUI];
+        if (notice.length > 0) {
+            [strongSelf->_popoverController showDisplayModeNotice:notice isError:isError];
+        }
+        [strongSelf syncPopoverContentSize];
+    };
+    [[BaldurDisplayMode sharedManager] startMonitoringAndRecoverIfNeeded];
+    _restoreDisplayMenuItem.enabled = [[BaldurDisplayMode sharedManager] isExternalOnlyActive];
+    [self installTerminationSignalHandlers];
+
     NSNotificationCenter *ws = [NSWorkspace sharedWorkspace].notificationCenter;
     [ws addObserver:self selector:@selector(onScreenSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [ws addObserver:self selector:@selector(onScreenWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(onSystemWillSleep:) name:NSWorkspaceWillSleepNotification object:nil];
+    [ws addObserver:self selector:@selector(onSessionDidResignActive:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
 
     [self refreshTelemetry];
     [self rescheduleTimer];
+}
+
+- (void)installTerminationSignalHandlers {
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+
+    __weak typeof(self) weakSelf = self;
+    _sigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_sigTermSource, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [[BaldurDisplayMode sharedManager]
+            restoreSynchronouslyForTerminationWithReason:@"收到 SIGTERM，已自动恢复平板内屏"];
+        [NSApp terminate:nil];
+    });
+    dispatch_resume(_sigTermSource);
+
+    _sigIntSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_sigIntSource, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [[BaldurDisplayMode sharedManager]
+            restoreSynchronouslyForTerminationWithReason:@"收到 SIGINT，已自动恢复平板内屏"];
+        [NSApp terminate:nil];
+    });
+    dispatch_resume(_sigIntSource);
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [[BaldurDisplayMode sharedManager]
+        restoreSynchronouslyForTerminationWithReason:@"BaldurControl 退出，已自动恢复平板内屏"];
 }
 
 - (void)rescheduleTimer {
@@ -155,6 +218,7 @@ static BaldurControlApp *gAppDelegate = nil;
     NSEvent *ev = NSApp.currentEvent;
     if (ev && (ev.type == NSEventTypeRightMouseUp || (ev.modifierFlags & NSEventModifierFlagControl))) {
         if (_popover.isShown) [_popover performClose:nil];
+        _restoreDisplayMenuItem.enabled = [[BaldurDisplayMode sharedManager] isExternalOnlyActive];
         NSStatusBarButton *btn = _statusItem.button;
         if (btn) {
             [_contextMenu popUpMenuPositioningItem:nil
@@ -185,6 +249,16 @@ static BaldurControlApp *gAppDelegate = nil;
     [self rescheduleTimer];
 }
 
+- (void)onSystemWillSleep:(NSNotification *)notification {
+    (void)notification;
+    [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"系统即将休眠，已自动恢复平板内屏"];
+}
+
+- (void)onSessionDidResignActive:(NSNotification *)notification {
+    (void)notification;
+    [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"用户会话切出，已自动恢复平板内屏"];
+}
+
 - (void)popoverDidRequestRefresh {
     [self refreshTelemetry];
 }
@@ -207,6 +281,11 @@ static BaldurControlApp *gAppDelegate = nil;
 - (void)onMenuRefresh:(id)sender {
     (void)sender;
     [self refreshTelemetry];
+}
+
+- (void)onMenuRestoreInternalDisplay:(id)sender {
+    (void)sender;
+    [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"已通过托盘菜单恢复平板内屏"];
 }
 
 - (void)onMenuQuit:(id)sender {

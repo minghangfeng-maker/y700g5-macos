@@ -11,7 +11,10 @@
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <false/>
+    <dict>
+        <key>Crashed</key>
+        <true/>
+    </dict>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
 </dict>

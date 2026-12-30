@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "BaldurPopoverController.h"
+#import "BaldurDisplayMode.h"
 #import "BaldurPrivileged.h"
 #include <math.h>
 #include <string.h>
@@ -23,6 +24,10 @@ static const int kLimitPresets[4] = { 0, 60, 80, 90 };
     NSSegmentedControl *_limitControl;
     NSTextField *_perfTitleLabel;
     NSSegmentedControl *_profileControl;
+
+    NSTextField *_extDisplayStatusLabel;
+    NSSwitch *_extOnlySwitch;
+    NSTextField *_extOnlySubLabel;
 
     NSButton *_keyboardButton;
     NSButton *_switchAndroidButton;
@@ -199,7 +204,51 @@ static NSStackView *makeHStack(CGFloat spacing) {
     [mainStack addArrangedSubview:perfCard];
     [perfCard.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
 
-    // ---- 4. System Actions Card (Safe PMIC SDAM one-shot switch, zero boot_a writes) ----
+    // ---- 4. External Display (Mac mini Mode, Route C2) Card ----
+    NSStackView *extStack = makeVStack(6.0);
+    NSTextField *extCardTitle = makeLabel(@"外接显示（小主机模式）", 12.0, NSFontWeightMedium, [NSColor labelColor]);
+    _extDisplayStatusLabel = makeLabel(@"检测外接显示器...", 11.0, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+
+    NSStackView *extSwitchRow = makeHStack(8.0);
+    NSStackView *extTextStack = makeVStack(1.0);
+    [extTextStack setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSTextField *extToggleTitle = makeLabel(@"仅在显示器 2 显示（关闭平板内屏）", 12.0, NSFontWeightMedium, [NSColor labelColor]);
+    _extOnlySubLabel = makeLabel(@"接入外接显示器后可开启，拔线自动亮回", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    _extOnlySubLabel.usesSingleLineMode = NO;
+    _extOnlySubLabel.maximumNumberOfLines = 0;
+    _extOnlySubLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _extOnlySubLabel.preferredMaxLayoutWidth = 236.0;
+    [extTextStack addArrangedSubview:extToggleTitle];
+    [extTextStack addArrangedSubview:_extOnlySubLabel];
+
+    _extOnlySwitch = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    _extOnlySwitch.controlSize = NSControlSizeSmall;
+    _extOnlySwitch.target = self;
+    _extOnlySwitch.action = @selector(onExtOnlyToggled:);
+    _extOnlySwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [_extOnlySwitch setContentHuggingPriority:NSLayoutPriorityRequired
+                               forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_extOnlySwitch setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView *spacerExt = [[NSView alloc] initWithFrame:NSZeroRect];
+    spacerExt.translatesAutoresizingMaskIntoConstraints = NO;
+    [spacerExt setContentHuggingPriority:NSLayoutPriorityDefaultLow
+                          forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [extSwitchRow addArrangedSubview:extTextStack];
+    [extSwitchRow addArrangedSubview:spacerExt];
+    [extSwitchRow addArrangedSubview:_extOnlySwitch];
+
+    [extStack addArrangedSubview:extCardTitle];
+    [extStack addArrangedSubview:_extDisplayStatusLabel];
+    [extStack addArrangedSubview:extSwitchRow];
+    [extSwitchRow.widthAnchor constraintEqualToAnchor:extStack.widthAnchor].active = YES;
+
+    NSView *extCard = makeCardView(extStack);
+    [mainStack addArrangedSubview:extCard];
+    [extCard.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
+
+    // ---- 5. System Actions Card (Safe PMIC SDAM one-shot switch, zero boot_a writes) ----
     NSStackView *actionsStack = makeVStack(6.0);
     _keyboardButton = [NSButton buttonWithTitle:@"切换触控键盘" target:self action:@selector(onToggleKeyboard:)];
     _keyboardButton.bezelStyle = NSBezelStylePush;
@@ -255,11 +304,13 @@ static NSStackView *makeHStack(CGFloat spacing) {
     [footerRow.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
 
     self.view = root;
+    [self refreshDisplayModeUI];
     [self updatePreferredContentSize];
 }
 
 - (void)viewWillAppear {
     [super viewWillAppear];
+    [self refreshDisplayModeUI];
     [self updatePreferredContentSize];
 }
 
@@ -267,13 +318,63 @@ static NSStackView *makeHStack(CGFloat spacing) {
     if (!self.isViewLoaded) return;
     [self.view layoutSubtreeIfNeeded];
     NSSize fit = self.view.fittingSize;
-    CGFloat height = fmin(fmax(ceil(fit.height), 420.0), 720.0);
+    CGFloat height = fmin(fmax(ceil(fit.height), 420.0), 760.0);
     NSSize next = NSMakeSize(336.0, height);
     if (fabs(self.preferredContentSize.width - next.width) > 0.5 ||
         fabs(self.preferredContentSize.height - next.height) > 0.5) {
         self.preferredContentSize = next;
         [self.delegate popoverContentSizeDidChange:next];
     }
+}
+
+- (void)showDisplayModeNotice:(NSString *)message isError:(BOOL)isError {
+    if (!self.isViewLoaded) return;
+    [self showMessage:message isError:isError];
+}
+
+- (void)refreshDisplayModeUI {
+    if (!self.isViewLoaded) return;
+    BaldurDisplayModeSnapshot ds = [[BaldurDisplayMode sharedManager] currentSnapshot];
+    BOOL prevUpdating = _updatingControls;
+    _updatingControls = YES;
+
+    if (ds.hasExternalDisplay) {
+        if (ds.externalWidth > 0 && ds.externalHeight > 0) {
+            _extDisplayStatusLabel.stringValue = [NSString stringWithFormat:@"外接显示器在线（%zu×%zu）",
+                                                  ds.externalWidth, ds.externalHeight];
+        } else {
+            _extDisplayStatusLabel.stringValue = @"外接显示器在线";
+        }
+        _extDisplayStatusLabel.textColor = [NSColor systemGreenColor];
+    } else {
+        _extDisplayStatusLabel.stringValue = @"未检测到外接显示器";
+        _extDisplayStatusLabel.textColor = [NSColor secondaryLabelColor];
+    }
+
+    if (ds.state == BaldurDisplayModeStatePendingConfirm) {
+        _extOnlySwitch.state = NSControlStateValueOn;
+        _extOnlySwitch.enabled = !_busy;
+        _extOnlySubLabel.stringValue = [NSString stringWithFormat:@"WLED 硬件熄屏 · 等待确认（%d 秒后自动恢复）",
+                                        ds.confirmSecondsRemaining];
+    } else if (ds.state == BaldurDisplayModeStateExternalOnly) {
+        _extOnlySwitch.state = NSControlStateValueOn;
+        _extOnlySwitch.enabled = !_busy;
+        _extOnlySubLabel.stringValue = @"WLED 硬件熄屏 · 镜像至外屏 · 拔线自动亮回";
+    } else {
+        _extOnlySwitch.state = NSControlStateValueOff;
+        BOOL canEnable = (ds.hasBuiltinDisplay && ds.hasExternalDisplay && ds.displayServicesAvailable);
+        _extOnlySwitch.enabled = !_busy && canEnable;
+        if (!ds.displayServicesAvailable) {
+            _extOnlySubLabel.stringValue = @"DisplayServices 背光接口不可用";
+        } else if (!ds.hasExternalDisplay) {
+            _extOnlySubLabel.stringValue = @"接入外接显示器后可开启，拔线自动亮回";
+        } else {
+            _extOnlySubLabel.stringValue = @"关闭平板背光并镜像至外屏，拔线或重启自动恢复";
+        }
+    }
+
+    _updatingControls = prevUpdating;
+    [self updatePreferredContentSize];
 }
 
 - (void)showMessage:(NSString *)msg isError:(BOOL)isError {
@@ -295,6 +396,10 @@ static NSStackView *makeHStack(CGFloat spacing) {
     _limitControl.enabled = !busy && _snap.kernelBattSupported;
     _profileControl.enabled = !busy && _snap.powerProfileValid && _snap.cpuReady;
     _switchAndroidButton.enabled = !busy && _snap.sdamSupported;
+    BaldurDisplayModeSnapshot ds = [[BaldurDisplayMode sharedManager] currentSnapshot];
+    BOOL canExtToggle = (ds.state != BaldurDisplayModeStateNormal) ||
+                        (ds.hasBuiltinDisplay && ds.hasExternalDisplay && ds.displayServicesAvailable);
+    _extOnlySwitch.enabled = !busy && canExtToggle;
     if (msg.length > 0) {
         [self showMessage:msg isError:NO];
     }
@@ -457,7 +562,27 @@ static NSStackView *makeHStack(CGFloat spacing) {
     }
 
     _updatingControls = NO;
+    [self refreshDisplayModeUI];
     [self updatePreferredContentSize];
+}
+
+- (void)onExtOnlyToggled:(NSSwitch *)sender {
+    if (_updatingControls || _busy) return;
+    BOOL wantOn = (sender.state == NSControlStateValueOn);
+    if (wantOn) {
+        NSString *err = nil;
+        if (![[BaldurDisplayMode sharedManager] enableExternalOnlyModeWithError:&err]) {
+            _updatingControls = YES;
+            sender.state = NSControlStateValueOff;
+            _updatingControls = NO;
+            [self showMessage:err ?: @"无法开启仅外屏模式" isError:YES];
+        } else {
+            [self showMessage:@"" isError:NO];
+        }
+    } else {
+        [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"已手动恢复平板内屏"];
+    }
+    [self refreshDisplayModeUI];
 }
 
 - (void)onBypassToggled:(NSSwitch *)sender {

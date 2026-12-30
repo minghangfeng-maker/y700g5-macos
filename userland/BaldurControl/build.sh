@@ -23,8 +23,10 @@ clang \
   -framework AppKit \
   -framework Foundation \
   -framework CoreFoundation \
+  -framework CoreGraphics \
   -framework IOKit \
   "${SCRIPT_DIR}/BaldurTelemetry.m" \
+  "${SCRIPT_DIR}/BaldurDisplayMode.m" \
   "${SCRIPT_DIR}/BaldurPrivileged.m" \
   "${SCRIPT_DIR}/BaldurPopoverController.m" \
   "${SCRIPT_DIR}/main.m" \
