@@ -1,0 +1,353 @@
+Subject: [PATCH] baldur: align 64-bit user VA placements and image slides to 16 KiB
+
+Enforce 16 KiB alignment only; keep kernel and user map page size at 4 KiB
+(PAGE_SIZE and vm_map_page_shift remain 4 KiB / shift 12).
+
+macOS arm64/arm64e binaries (including V8 ThreadIsolation::Initialize in
+Chromium/CEF/Electron apps such as NeteaseMusic and VS Code, PartitionAlloc,
+and dyld image reservations) are compiled for 16 KiB pages and assert 16 KiB
+alignment on image load bases, static globals, and non-fixed VM allocations.
+
+Adapted from onepluspad-2pro-macos (xnu-12377.121.6) with a boot-arg escape
+hatch `baldur-align16k` (default 1; pass `baldur-align16k=0` to fall back
+immediately to 4 KiB alignment):
+
+- vm_map_locate_space_anywhere(): OR SIXTEENK_PAGE_MASK into the alignment
+  mask for non-fixed placements in unsealed, non-nested 64-bit user task maps.
+  Kernel maps, submaps, shared regions, 32-bit maps, and fixed mappings are
+  unaffected.
+- vm_map_store_find_space_random(): preserve the upstream page-mask random path
+  when mask <= VM_MAP_PAGE_MASK(map); for stricter contiguous masks sample
+  uniformly over all legal aligned slots (including single-slot ranges and the
+  final slot); for non-contiguous (sparse) masks sample page-aligned candidates
+  within [range.min_address, range.max_address - size] without underflowing
+  range.min_address; validate bounds before vm_map_store_lookup().
+- load_machfile(), parse_machfile(), and load_rosetta(): compute 64-bit
+  executable and loader ASLR slides in 16 KiB steps (scaling random slot
+  counts to preserve the 16 MiB / 4 MiB slide windows), round dyld's load
+  address and rosetta_size up to 16 KiB boundaries, and guard all slide/size
+  additions, round-ups, and subtractions against overflow/underflow.
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 8da63eaa..f5b724f3 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -128,6 +128,10 @@ TUNABLE_DT(uint32_t, force_arm64_32, "/defaults", "force-arm64-32", "force-arm64
+ #endif
+ #endif /* ALLOW_FORCING_ARM64_32 */
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++static TUNABLE(uint32_t, baldur_align16k_loader, "baldur-align16k", 1);
++#endif
++
+ #if ALLOW_FORCING_ARM64_32 || DEVELOPMENT || DEBUG
+ /*
+  * The binary grading priority for the highest priority override.  Each progressive override
+@@ -845,17 +849,33 @@ load_machfile(
+ 	 * Compute a random offset for ASLR, and an independent random offset for dyld.
+ 	 */
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (baldur_align16k_loader && result->is_64bit_addr &&
++		    aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_aslr_slots = vm_map_get_max_aslr_slide_pages(map) >> shift_delta;
++		uint64_t max_dyld_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++		if (max_aslr_slots < 2) {
++			max_aslr_slots = 2;
++		}
++		if (max_dyld_slots < 2) {
++			max_dyld_slots = 2;
++		}
++
+ 		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
+ 		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
+ 
+ 		aslr_page_offset = random();
+-		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
+-		aslr_page_offset <<= vm_map_page_shift(map);
++		aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
++		aslr_page_offset <<= aslr_shift;
+ 
+ 		dyld_aslr_page_offset = random();
+-		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+-		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
++		dyld_aslr_page_offset <<= aslr_shift;
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+@@ -1484,7 +1504,21 @@ parse_machfile(
+ 				 * directly to the given slide.
+ 				 */
+ 				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
+-				slide = vm_map_round_page(slide + max_vm_addr, effective_page_mask);
++				vm_map_offset_t dyld_mask = effective_page_mask;
++				mach_vm_address_t dyld_base = 0;
++#if defined(__arm64__) && !__ARM_16K_PG__
++				if (baldur_align16k_loader && result->is_64bit_addr) {
++					dyld_mask |= SIXTEENK_PAGE_MASK;
++				}
++#endif
++				if (slide < 0 ||
++				    os_add_overflow((mach_vm_address_t)slide, max_vm_addr, &dyld_base) ||
++				    os_add_overflow(dyld_base, dyld_mask, &dyld_base) ||
++				    (dyld_base & ~dyld_mask) > (mach_vm_address_t)INT64_MAX) {
++					ret = LOAD_FAILURE;
++					break;
++				}
++				slide = (int64_t)(dyld_base & ~dyld_mask);
+ 			}
+ 		}
+ 
+@@ -3663,17 +3697,50 @@ load_rosetta(
+ 	}
+ 
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (baldur_align16k_loader && aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_loader_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++		if (max_loader_slots < 2) {
++			max_loader_slots = 2;
++		}
++
+ 		slide = random();
+-		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		slide <<= vm_map_page_shift(map);
++		slide = (slide % (max_loader_slots - 1)) + 1;
++		slide <<= aslr_shift;
+ 	}
+ 
+ 	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
+ 		shared_cache_base = SHARED_REGION_BASE_X86_64;
+ 	}
+ 
+-	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
+-	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
++	if (myresult->max_vm_addr < myresult->min_vm_addr || slide < 0) {
++		ret = LOAD_FAILURE;
++		goto out;
++	}
++	mach_vm_size_t raw_rosetta_size = myresult->max_vm_addr - myresult->min_vm_addr;
++	vm_map_offset_t rosetta_mask = PAGE_MASK;
++#if defined(__arm64__) && !__ARM_16K_PG__
++	if (baldur_align16k_loader) {
++		rosetta_mask |= SIXTEENK_PAGE_MASK;
++	}
++#endif
++	if (os_add_overflow(raw_rosetta_size, rosetta_mask, &rosetta_size)) {
++		ret = LOAD_FAILURE;
++		goto out;
++	}
++	rosetta_size &= ~rosetta_mask;
++	mach_vm_size_t rosetta_total = 0;
++	if (os_add_overflow(rosetta_size, (mach_vm_size_t)slide, &rosetta_total) ||
++	    shared_cache_base < rosetta_total) {
++		ret = LOAD_FAILURE;
++		goto out;
++	}
++	rosetta_load_addr = shared_cache_base - rosetta_total;
+ 
+ 	*myresult = load_result_null;
+ 	myresult->is_64bit_addr = TRUE;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index c4c0cc59..8c4edbc5 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -212,6 +212,10 @@ static TUNABLE(bool, vm_map_executable_immutable,
+ TUNABLE_WRITEABLE(int, vm_lock_contention_debug,
+     "vm_lock_contention_debug", 1);
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++static TUNABLE(uint32_t, baldur_align16k_vm, "baldur-align16k", 1);
++#endif
++
+ void
+ vm_map_set_lock_contention_debug(vm_map_t map, bool enable)
+ {
+@@ -2697,6 +2701,25 @@ vm_map_locate_space_anywhere(
+ 		return KERN_NO_SPACE;
+ 	}
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++	/*
++	 * 64-bit arm64e user binaries and allocators assume 16 KiB base and
++	 * allocation alignment even when the kernel runs with 4 KiB pages.
++	 * Enforce 16 KiB alignment only (without changing page size) on
++	 * non-fixed placements in 64-bit user task maps; leave kernel maps,
++	 * submaps, and shared regions unaffected.
++	 */
++	if (baldur_align16k_vm &&
++	    map->pmap != NULL &&
++	    !vm_kernel_map_is_kernel(map) &&
++	    !map->is_nested_map &&
++	    map->vmmap_sealed == VM_MAP_NOT_SEALED &&
++	    !pmap_is_nested(map->pmap) &&
++	    vm_map_is_64bit(map)) {
++		mask |= SIXTEENK_PAGE_MASK;
++	}
++#endif
++
+ 	/*
+ 	 * Validate range_id from flags and get associated range
+ 	 */
+diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+index a55d833b..b10815aa 100644
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -1650,23 +1650,129 @@ vm_map_store_find_space_random(
+ 	vm_map_t                map,
+ 	struct mach_vm_range    range,
+ 	vm_map_size_t           size,
++	vm_map_offset_t         mask,
+ 	vm_map_store_rsv_t     *rsv)
+ {
+-	vm_map_size_t total_size = range.max_address - range.min_address;
++	const vm_map_offset_t page_mask = VM_MAP_PAGE_MASK(map);
++
++	if (range.max_address < range.min_address ||
++	    range.max_address < size) {
++		return KERN_NO_SPACE;
++	}
++
++	assert(VM_MAP_PAGE_ALIGNED(size, page_mask));
++
++	/*
++	 * Preserve the upstream random placement path whenever no alignment
++	 * stricter than the map's page mask is requested (including when
++	 * baldur-align16k=0 or for maps excluded from 16 KiB alignment).
++	 */
++	if (mask <= page_mask) {
++		vm_map_size_t total_size = range.max_address - range.min_address;
++
++		if (size >= total_size) {
++			return KERN_NO_SPACE;
++		}
++
++		for (uint32_t tries = 0; tries < 1000; tries++) {
++			vm_map_offset_t address = 0;
++			vms_slot_t      slot;
++
++			address = vm_map_trunc_page(range.min_address +
++			    (early_random() % (total_size - size)),
++			    page_mask);
++
++			if (address < range.min_address ||
++			    address > range.max_address - size) {
++				continue;
++			}
++
++			slot = vm_map_store_lookup(map, address);
++			if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
++				*rsv = vmsr_make(address, vms_slot_next_entry(map, slot));
++				return KERN_SUCCESS;
++			}
++		}
++
++		return KERN_NO_SPACE;
++	}
++
++	const vm_map_offset_t max_start = range.max_address - size;
++
++	if (mask != ~(vm_map_offset_t)0 && (mask & (mask + 1)) == 0) {
++		/*
++		 * Contiguous low-bit mask (power-of-two alignment such as 16 KiB):
++		 * sample uniformly over all legal aligned slots in [aligned_min,
++		 * aligned_max], including exact 1-slot ranges and the final slot.
++		 */
++		const vm_map_offset_t step = mask + 1;
++		vm_map_offset_t aligned_min = 0;
++
++		if (os_add_overflow(range.min_address, mask, &aligned_min)) {
++			return KERN_NO_SPACE;
++		}
++		aligned_min &= ~mask;
++		if (aligned_min > max_start) {
++			return KERN_NO_SPACE;
++		}
++
++		const vm_map_offset_t aligned_max = max_start & ~mask;
++		if (aligned_max < aligned_min) {
++			return KERN_NO_SPACE;
++		}
++
++		const uint64_t slots = ((aligned_max - aligned_min) / step) + 1;
++
++		for (uint32_t tries = 0; tries < 1000; tries++) {
++			vm_map_offset_t address = aligned_min +
++			    ((vm_map_offset_t)(early_random() % slots) * step);
++			vms_slot_t      slot;
++
++			if (address < range.min_address ||
++			    address > max_start ||
++			    (address & mask) != 0) {
++				continue;
++			}
++
++			slot = vm_map_store_lookup(map, address);
++			if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
++				*rsv = vmsr_make(address, vms_slot_next_entry(map, slot));
++				return KERN_SUCCESS;
++			}
++		}
++
++		return KERN_NO_SPACE;
++	}
+ 
+-	if (size >= total_size) {
++	/*
++	 * Non-contiguous (sparse) caller mask: sample page-aligned candidates
++	 * inside [range.min_address, max_start] without blindly clearing mask
++	 * bits (which could underflow below range.min_address) and skip any
++	 * candidate that does not satisfy (address & mask) == 0.
++	 */
++	vm_map_offset_t min_page = 0;
++	if (os_add_overflow(range.min_address, page_mask, &min_page)) {
++		return KERN_NO_SPACE;
++	}
++	min_page &= ~page_mask;
++	const vm_map_offset_t max_page = max_start & ~page_mask;
++	if (max_page < min_page) {
+ 		return KERN_NO_SPACE;
+ 	}
+ 
+-	assert(VM_MAP_PAGE_ALIGNED(size, VM_MAP_PAGE_MASK(map)));
++	const vm_map_offset_t page_step = page_mask + 1;
++	const uint64_t page_slots = ((max_page - min_page) / page_step) + 1;
+ 
+ 	for (uint32_t tries = 0; tries < 1000; tries++) {
+-		vm_map_offset_t address = 0;
++		vm_map_offset_t address = min_page +
++		    ((vm_map_offset_t)(early_random() % page_slots) * page_step);
+ 		vms_slot_t      slot;
+ 
+-		address = vm_map_trunc_page(range.min_address +
+-		    (early_random() % (total_size - size)),
+-		    VM_MAP_PAGE_MASK(map));
++		if ((address & mask) != 0 ||
++		    address < range.min_address ||
++		    address > max_start) {
++			continue;
++		}
+ 
+ 		slot = vm_map_store_lookup(map, address);
+ 		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
+@@ -1693,7 +1799,7 @@ vm_map_store_find_space(
+ 	mask |= VM_MAP_PAGE_MASK(map);
+ 
+ 	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {
+-		return vm_map_store_find_space_random(map, range, size, rsv);
++		return vm_map_store_find_space_random(map, range, size, mask, rsv);
+ 	}
+ 
+ 	if (vmk_flags.vmkf_last_free) {

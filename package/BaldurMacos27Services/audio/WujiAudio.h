@@ -28,6 +28,7 @@
  */
 #ifndef WUJI_AUDIO_H
 #define WUJI_AUDIO_H
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #ifdef __cplusplus
@@ -107,6 +108,17 @@ unsigned wuji_audio_amp_power(int phase);
  * caller mutes (WUJI_AMP_DOWN) on any bit; it runs this at least every 100 ms while an amplifier is on. */
 unsigned wuji_audio_amp_check(void);
 unsigned wuji_audio_amps_up(void);      /* a bit for each not known to be powered down, read back (the machine's sleep) */
+/* Speaker protection policy (boot-arg baldur-audio-prot, default 1):
+ *   1: integer fixed-point protection chain in submitRing() (no >>1) + AW88461 VOL 0x020 (3.01 dB).
+ *   0: conservative fallback >>1 (-6.02 dB) + AW88461 VOL 0x08b (unprotected loud mode is forbidden). */
+bool wuji_audio_prot_enabled(void);
+unsigned wuji_audio_amp_present_mask(void);
+uint16_t wuji_audio_amp_target_vol(unsigned amp);
+unsigned wuji_audio_amp_bop_target_mask(void);
+unsigned wuji_audio_amp_bop_mask(void);
+unsigned wuji_audio_amp_hw_valid_mask(void);
+uint16_t wuji_audio_amp_hw_vol(unsigned amp);
+void wuji_audio_amp_invalidate_hw(void);
 
 /* ---- shared state for the boot log (BootLog.c prints these weak symbols; layout in WujiAudio.cpp) ---- */
 extern volatile int32_t native_adsp_stats[16];

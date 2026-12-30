@@ -57,13 +57,16 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
+SYSCTL_DECL(_kern);
 extern "C" {
 #include "QcomGlink.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "WujiAudio.h"
+#include "BaldurSpeakerProtect.h"
 #include "WujiAudioReach.h"
 #include "WujiSensors.h"
 #include "WujiSns.h"
@@ -236,12 +239,27 @@ struct State {
     int64_t baseLead;
     uint32_t stalls, why, runLost;
     int32_t runSent, runDone;
-    // The amplifiers' reset pins (GPIO 114, 69), mapped once for wuji_audio_quiesce (no mapping, lock or I2C there).
+    // The amplifiers' reset pins (GPIO 114, 71), mapped once for wuji_audio_quiesce (no mapping, lock or I2C there).
     Window rst[2];
     volatile uint32_t quiesced, quiescing;
+    // M13.6 speaker protection chain (final mix point in submitRing(), gated by baldur-audio-prot=1).
+    bool protEnabled;
+    uint64_t protStoppedAt;
+    BaldurSpkProt prot;
 };
 State *g;
 volatile uint32_t gPending;
+struct sysctl_oid gAudioSysctlOid;
+volatile uint32_t gAudioSysctlReg;
+WA_STR(kAudioSysctlName, "baldur_audio");
+WA_STR(kAudioSysctlFmt, "A");
+WA_STR(kAudioSysctlDescr, "AW88461 dual-speaker telemetry and protection state");
+WA_STR(kAudioSysctlTextFmt,
+       "amps_present=0x%x amps_loaded=0x%x amps_on=0x%x "
+       "bop_tgt=0x%x bop_hw=0x%x hw_valid=0x%x "
+       "vol_tgt=0x%03x/0x%03x vol_hw=0x%03x/0x%03x "
+       "prot=%u shift=%u lim_hits=%llu rms_hits=%llu comp_hits=%llu "
+       "peak_in=%u peak_out=%u stage=%d adsp=%d");
 // The machine goes to sleep: requests are kept, none is served. AsStop asked; AsStill the audio thread has seen all of it stopped; AsWake asked
 // to go on; AsLost it does not: the DSP has gone.
 enum : uint32_t {AsOn, AsStop, AsStill, AsWake, AsLost};
@@ -256,10 +274,10 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
 }
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
-void fail(int step, int error) {native_adsp_stats[1] = error; native_adsp_stats[0] = -step; WUJI_LOG("audio: adsp step %d failed: %d\n", step, error);}
-void stage(int value) {native_adsp_stats[0] = value;}
-void afail(int step, int error) {native_audio_stats[1] = error; native_audio_stats[0] = -step; WUJI_LOG("audio: step %d failed: %d\n", step, error);}
-void astage(int value) {native_audio_stats[0] = value;}
+void fail(int step, int error) {native_adsp_stats[1] = error; __atomic_store_n(&native_adsp_stats[0], -step, __ATOMIC_RELEASE); WUJI_LOG("audio: adsp step %d failed: %d\n", step, error);}
+void stage(int value) {__atomic_store_n(&native_adsp_stats[0], value, __ATOMIC_RELEASE);}
+void afail(int step, int error) {native_audio_stats[1] = error; __atomic_store_n(&native_audio_stats[0], -step, __ATOMIC_RELEASE); WUJI_LOG("audio: step %d failed: %d\n", step, error);}
+void astage(int value) {__atomic_store_n(&native_audio_stats[0], value, __ATOMIC_RELEASE);}
 // review: hides a WA_STR constant from the optimizer, which otherwise folds the short prefixes into __TEXT,__literal8 (16 bytes).
 const char *opaque(const char *p) {__asm__ volatile("" : "+r"(p)); return p;}
 uint32_t hide(uint32_t v) {__asm__ volatile("" : "+r"(v)); return v;}
@@ -730,6 +748,9 @@ int32_t sine(uint32_t k) {
 }
 // Fills slot n % kSlots with the next period, using aligned 32-bit stores (Device memory), then sends it: a tone period while
 // toneLeft counts down (the first ramped up, the last down), zeros otherwise.
+// Note (WUJI_F_AUDIO_TONE 0x400, default off): this diagnostic boot tone is strictly a fixed 1 s, 1 kHz sine capped at <= 2048
+// (-24.08 dBFS, ~10 dB below the -14 dBFS thermal RMS cap and ~23 dB below the -1 dBFS peak ceiling), halved again when
+// baldur-audio-prot=0; it never carries arbitrary user audio.
 bool submit() {
     uint8_t b[WGPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(g->next % kSlots), bytes = periodBytes();
@@ -740,6 +761,9 @@ bool submit() {
         if (left) {
             const uint32_t gain = left == kTonePeriods ? i : left == 1 ? kPeriodFrames - 1 - i : kPeriodFrames;
             v = sine(i % 48) * (int32_t)gain / (int32_t)kPeriodFrames;
+            if (v > 2048) v = 2048;
+            else if (v < -2048) v = -2048;
+            if (!g->protEnabled) v >>= 1;
         }
         const uint32_t s16 = (uint16_t)(int16_t)v;
         dst[i] = s16 | s16 << 16;
@@ -837,6 +861,8 @@ WarFormat devFormat() {
 }
 
 void pathDown() {
+    g->protStoppedAt = nowMs();
+    baldur_spk_prot_stream_reset(&g->prot, 0);
     graphs(WAR_OP_GRAPH_CLOSE);
     prm(false, 0);
     pins(false);
@@ -884,9 +910,10 @@ bool speakersAsked() {return (g->flags & (WUJI_F_AUDIO_TONE | WUJI_F_AUDIO_SPEAK
 unsigned loadAmps() {
     const unsigned scripts = wuji_audio_amp_load();
     g->loadTried = true;
-    g->ampsLoaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0;
-    WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", g->ampsLoaded, scripts);
-    return g->ampsLoaded;
+    const unsigned loaded = scripts ? wuji_audio_amp_power(WUJI_AMP_LOAD) : 0u;
+    __atomic_store_n(&g->ampsLoaded, loaded, __ATOMIC_RELAXED);
+    WUJI_LOG("audio: amplifiers loaded %#x (scripts %#x)\n", loaded, scripts);
+    return loaded;
 }
 
 // The boot tone (wuji-f 0x400, b6), before the service: once a boot, the battery at kBatteryMin % or more (BOP and the boost run from
@@ -903,12 +930,13 @@ void speaker() {
     if (graphs(WAR_OP_GRAPH_PREPARE) && graphs(WAR_OP_GRAPH_START)) {
         native_audio_stats[14] = native_audio_stats[14] + 1;
         g->next = g->done = 0;
-        g->inFlight = g->toneLeft = g->ampsOn = 0;
+        g->inFlight = g->toneLeft = 0;
+        __atomic_store_n(&g->ampsOn, 0u, __ATOMIC_RELAXED);
         // Zeros first: the bit clock runs before the PLLs lock, and HMUTE goes off only while zeros stream. "Stream" is proven, not
         // assumed: the DSP has returned zero periods before the power-up, and one of the periods sent in the last zeros window before
         // the unmute (returns come in order, so done > first means a buffer sent in that window came back).
         bool ok = play(100) && g->done > 0;
-        if (ok) g->ampsOn = wuji_audio_amp_power(WUJI_AMP_ON);
+        if (ok) __atomic_store_n(&g->ampsOn, wuji_audio_amp_power(WUJI_AMP_ON), __ATOMIC_RELAXED);
         const uint64_t first = g->next;
         ok = ok && g->ampsOn && play(60) && g->done > first;
         // Every slot queued with zeros (80 ms; play() reuses a slot only after its return) so the unmute (~16 ms an amplifier) runs
@@ -924,7 +952,7 @@ void speaker() {
             ok = play(kTonePeriods * 10 + kTailMs);  // the tone, then zeros through the queue
         }
         (void)wuji_audio_amp_power(WUJI_AMP_DOWN);   // muted and down before the graph stops, on every path
-        g->ampsOn = 0;
+        __atomic_store_n(&g->ampsOn, 0u, __ATOMIC_RELAXED);
         graphs(WAR_OP_GRAPH_STOP);
         WUJI_LOG("audio: tone %s: sent %d returned %d status %d\n", ok ? kDone : kStopped, native_audio_stats[4],
                  native_audio_stats[5], native_audio_stats[1]);
@@ -1007,9 +1035,10 @@ void notePeak(uint32_t peak) {
 
 // sheng submit(n): timeline period n (frames n * kPeriodFrames on) from the ring through DSP slot n % kSlots; every frame taken is
 // cleared, so a frame the plug-in did not write in time plays as silence, never as what the ring held one turn earlier (no buzz on an
-// underrun); late / hole / peak bookkeeping as sheng. wuji: one aligned 32-bit store per frame into the Device slot (L | R << 16), each
-// sample halved (-6 dB, the first speaker boots' clamp, section 4 rule 5), zeros while warm (the ladder, the stop's tail), every loud
-// period dropped then counted (lost). A write is waited for kWriteMs at most (the status reads may not wait longer).
+// underrun); late / hole / peak bookkeeping as sheng. wuji: one aligned 32-bit store per frame into the Device slot (L | R << 16);
+// zeros while warm (the ladder, the stop's tail); when baldur-audio-prot=1 (default) routed through BaldurSpeakerProtect (HPF +
+// compressor + per-channel thermal RMS cap + look-ahead limiter), or halved (>> 1, -6 dB fallback) when baldur-audio-prot=0; every
+// loud period dropped while warm is counted (lost). A write is waited for kWriteMs at most (the status reads may not wait longer).
 bool submitRing(uint64_t n) {
     uint8_t b[WGPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots), bytes = periodBytes();
@@ -1027,7 +1056,15 @@ bool submitRing(uint64_t n) {
         run = v ? 0 : run + 1;
         if (run > longest) longest = run;
         if (v) loud++;
-        dst[i] = g->warm ? 0u : (uint32_t)(uint16_t)(int16_t)(l >> 1) | (uint32_t)(uint16_t)(int16_t)(r >> 1) << 16;
+        if (g->warm) {
+            dst[i] = 0u;
+        } else if (g->protEnabled) {
+            int32_t pl = l, pr = r;
+            baldur_spk_prot_process_frame(&g->prot, &pl, &pr);
+            dst[i] = (uint32_t)(uint16_t)(int16_t)pl | (uint32_t)(uint16_t)(int16_t)pr << 16;
+        } else {
+            dst[i] = (uint32_t)(uint16_t)(int16_t)(l >> 1) | (uint32_t)(uint16_t)(int16_t)(r >> 1) << 16;
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
     ShengAudioControl *c = g->ctl;
@@ -1113,7 +1150,9 @@ void abortOutput() {
         wuji_audio_quiesce();
         WUJI_LOG("audio: amplifiers held in reset\n");
     }
-    g->ampsOn = 0;
+    __atomic_store_n(&g->ampsOn, 0u, __ATOMIC_RELAXED);
+    g->protStoppedAt = nowMs();
+    baldur_spk_prot_stream_reset(&g->prot, 0);
     graphs(WAR_OP_GRAPH_STOP);
     g->running = g->warm = false;
     g->inFlight = 0;   // STOP does not return what was queued
@@ -1131,7 +1170,9 @@ void stopOutput() {
     g->why = WhyNone;
     if (!pump(80, kInFlight)) {abortOutput(); return;}
     if (!g->dry) (void)wuji_audio_amp_power(WUJI_AMP_DOWN);
-    g->ampsOn = 0;
+    __atomic_store_n(&g->ampsOn, 0u, __ATOMIC_RELAXED);
+    g->protStoppedAt = nowMs();
+    baldur_spk_prot_stream_reset(&g->prot, 0);
     graphs(WAR_OP_GRAPH_STOP);
     g->running = g->warm = false;
     g->inFlight = 0;
@@ -1173,7 +1214,8 @@ bool startOutput() {
     g->next = g->done = g->first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
     g->syncFirst = ~0ULL >> 1;
     g->ctl->out_frames = 0;
-    g->inFlight = g->ampsOn = 0;
+    g->inFlight = 0;
+    __atomic_store_n(&g->ampsOn, 0u, __ATOMIC_RELAXED);
     g->warm = g->running = true;
     g->doneAt = g->checkedAt = nowMs();
     __atomic_or_fetch(&g->ctl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
@@ -1184,8 +1226,9 @@ bool startOutput() {
         if (g->dry) {
             IOSleep(kDryOnMs);
         } else {
-            g->ampsOn = wuji_audio_amp_power(WUJI_AMP_ON);
-            ok = g->ampsOn && g->ampsOn == g->ampsLoaded;
+            const unsigned onMask = wuji_audio_amp_power(WUJI_AMP_ON);
+            __atomic_store_n(&g->ampsOn, onMask, __ATOMIC_RELAXED);
+            ok = onMask && onMask == g->ampsLoaded;
         }
         ok = ok && statusCheck();   // what the power-up latched, at once
     }
@@ -1208,6 +1251,11 @@ bool startOutput() {
             const unsigned on = g->ampsOn, unmuted = wuji_audio_amp_power(WUJI_AMP_UNMUTE);
             ok = unmuted == on && statusCheck();
         }
+    }
+    {
+        const uint64_t now = nowMs();
+        const uint64_t elapsed = (g->protStoppedAt && now >= g->protStoppedAt) ? (now - g->protStoppedAt) : 5000ULL;
+        baldur_spk_prot_stream_reset(&g->prot, elapsed);
     }
     g->warm = false;
     g->syncFirst = g->next;
@@ -1331,7 +1379,7 @@ void loadForService() {
     else WUJI_LOG("audio: amplifiers not loaded yet: battery %d%% (state %d)\n", percent, state);
 }
 
-// For wuji_audio_quiesce: the amplifiers' reset pins (WujiAudioAmp.c wa_reset, DT reset-gpio <&tlmm 0x72 0> / <&tlmm 0x45 0>), mapped
+// For wuji_audio_quiesce: the amplifiers' reset pins (WujiAudioAmp.c wa_reset, DT reset-gpio <&tlmm 0x72 0> / <&tlmm 0x47 0>), mapped
 // now so that the reboot and panic paths need no mapping.
 void mapResets() {
     static const uint16_t pins[2] WA_CONST = {114, 71};
@@ -1442,10 +1490,61 @@ State *makeState(uint32_t flags) {
     s->bits = (flags & WUJI_F_AUDIO_32) ? 32 : 16;
     s->failedGen = ~0u;
     s->masterEntry = -1;
+    s->protEnabled = wuji_audio_prot_enabled();
+    baldur_spk_prot_init(&s->prot);
     s->mic = wuji_mic_init() != 0;
     wuji_dpaudio_init();
-    g = s;
+    __atomic_store_n(&g, s, __ATOMIC_RELEASE);
     return s;
+}
+
+int baldurAudioSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    const State *s = __atomic_load_n(&g, __ATOMIC_ACQUIRE);
+    const unsigned present = wuji_audio_amp_present_mask();
+    const unsigned loaded = s ? __atomic_load_n(&s->ampsLoaded, __ATOMIC_RELAXED) : 0u;
+    const unsigned on = s ? __atomic_load_n(&s->ampsOn, __ATOMIC_RELAXED) : 0u;
+    const unsigned bopTgt = wuji_audio_amp_bop_target_mask();
+    unsigned hwValid = wuji_audio_amp_hw_valid_mask();
+    const unsigned bopHw = wuji_audio_amp_bop_mask();
+    const unsigned volTgt0 = wuji_audio_amp_target_vol(0);
+    const unsigned volTgt1 = wuji_audio_amp_target_vol(1);
+    unsigned volHw0 = wuji_audio_amp_hw_vol(0);
+    unsigned volHw1 = wuji_audio_amp_hw_vol(1);
+    if (wuji_audio_amp_hw_valid_mask() != hwValid) {
+        hwValid = 0u;
+        volHw0 = 0x3ffu;
+        volHw1 = 0x3ffu;
+    }
+    const unsigned prot = wuji_audio_prot_enabled() ? 1u : 0u;
+    const unsigned long long limHits = s ? (unsigned long long)__atomic_load_n(&s->prot.lim_hits, __ATOMIC_RELAXED) : 0ull;
+    const unsigned long long rmsHits = s ? (unsigned long long)__atomic_load_n(&s->prot.rms_hits, __ATOMIC_RELAXED) : 0ull;
+    const unsigned long long compHits = s ? (unsigned long long)__atomic_load_n(&s->prot.comp_hits, __ATOMIC_RELAXED) : 0ull;
+    const unsigned peakIn = s ? (unsigned)__atomic_load_n(&s->prot.peak_in, __ATOMIC_RELAXED) : 0u;
+    const unsigned peakOut = s ? (unsigned)__atomic_load_n(&s->prot.peak_out, __ATOMIC_RELAXED) : 0u;
+    const int audioStage = (int)__atomic_load_n(&native_audio_stats[0], __ATOMIC_ACQUIRE);
+    const int adspStage = (int)__atomic_load_n(&native_adsp_stats[0], __ATOMIC_ACQUIRE);
+    char buf[384];
+    const int n = snprintf(buf, sizeof buf, opaque(kAudioSysctlTextFmt),
+                           present, loaded, on, bopTgt, bopHw, hwValid,
+                           volTgt0, volTgt1, volHw0, volHw1, prot, prot ? 0u : 1u,
+                           limHits, rmsHits, compHits, peakIn, peakOut,
+                           audioStage, adspStage);
+    const size_t len = (n < 0) ? 0u : ((size_t)n >= sizeof buf ? sizeof buf - 1u : (size_t)n);
+    return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+void registerAudioSysctl() {
+    if (__atomic_exchange_n(&gAudioSysctlReg, 1u, __ATOMIC_ACQ_REL)) return;
+    gAudioSysctlOid.oid_parent = &sysctl__kern_children;
+    gAudioSysctlOid.oid_number = OID_AUTO;
+    gAudioSysctlOid.oid_kind = (int)(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gAudioSysctlOid.oid_name = opaque(kAudioSysctlName);
+    gAudioSysctlOid.oid_handler = baldurAudioSysctl;
+    gAudioSysctlOid.oid_fmt = opaque(kAudioSysctlFmt);
+    gAudioSysctlOid.oid_descr = opaque(kAudioSysctlDescr);
+    gAudioSysctlOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gAudioSysctlOid);
 }
 }  // namespace
 
@@ -1479,6 +1578,7 @@ extern "C" void wuji_audio_publish(void) {
     (void)PE_parse_boot_argn(kBootArg, &flags, sizeof flags);
     if (!(flags & WUJI_F_AUDIO) || (flags & WUJI_F_AUDIO_LOOK) || g) return;
     if (!makeState(flags)) return;
+    registerAudioSysctl();
     if (publishEarly()) WUJI_LOG("audio: service published early (%d), lead %u\n", native_audio_service[0], g->ctl->lead_frames);
 }
 
@@ -1488,6 +1588,7 @@ extern "C" void wuji_audio_start(void) {
     (void)PE_parse_boot_argn(kBootArg, &flags, sizeof flags);
     if (!(flags & WUJI_F_AUDIO)) return;
     if (!g && !makeState(flags)) return;
+    registerAudioSysctl();
     if (g->threadStarted) return;
     g->threadStarted = true;
     thread_t thread = nullptr;
@@ -1572,9 +1673,12 @@ extern "C" int sheng_audio_request(uint32_t selector) {
 // (WujiAudioAmp.c releases only those). Afterwards starts run dry. A watchdog bite after a hang runs no software at all; after a panic
 // the ADSP keeps running and its shared-memory endpoint plays zeros (the amplifiers are in reset) until the watchdog resets the board.
 extern "C" void wuji_audio_quiesce(void) {
-    State *s = g;
-    if (!s) return;
-    s->quiesced = 1;
+    State *s = __atomic_load_n(&g, __ATOMIC_ACQUIRE);
+    if (!s) {
+        wuji_audio_amp_invalidate_hw();
+        return;
+    }
+    __atomic_store_n(&s->quiesced, 1u, __ATOMIC_RELEASE);
     // One caller at a time: a nested panic raised inside this (or a second CPU's reboot) does not enter again; the pins are low or
     // about to be.
     if (__atomic_exchange_n(&s->quiescing, 1u, __ATOMIC_ACQUIRE)) return;
@@ -1587,6 +1691,7 @@ extern "C" void wuji_audio_quiesce(void) {
             __asm__ volatile("dsb sy" ::: "memory");
         }
     }
+    wuji_audio_amp_invalidate_hw();
     __atomic_store_n(&s->quiescing, 0u, __ATOMIC_RELEASE);
 }
 

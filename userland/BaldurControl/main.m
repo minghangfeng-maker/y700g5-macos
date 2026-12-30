@@ -46,6 +46,7 @@ static BaldurControlApp *gAppDelegate = nil;
     _popover.behavior = NSPopoverBehaviorTransient;
     _popover.animates = YES;
     _popover.delegate = self;
+    [self syncPopoverContentSize];
 
     _contextMenu = [[NSMenu alloc] initWithTitle:@"Baldur Control"];
     [_contextMenu addItemWithTitle:@"打开控制中心" action:@selector(onMenuOpen:) keyEquivalent:@""];
@@ -102,6 +103,14 @@ static BaldurControlApp *gAppDelegate = nil;
         btn.title = @"Baldur";
     }
     [_popoverController updateWithSnapshot:snap];
+    [self syncPopoverContentSize];
+}
+
+- (void)syncPopoverContentSize {
+    NSSize pref = _popoverController.preferredContentSize;
+    if (pref.width > 0.0 && pref.height > 0.0) {
+        _popover.contentSize = pref;
+    }
 }
 
 - (void)refreshTelemetry {
@@ -135,6 +144,7 @@ static BaldurControlApp *gAppDelegate = nil;
     if (!btn) return;
     _popoverOpen = YES;
     [self refreshTelemetry];
+    [self syncPopoverContentSize];
     [_popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     [NSApp activate];
     [self rescheduleTimer];
@@ -181,6 +191,12 @@ static BaldurControlApp *gAppDelegate = nil;
 
 - (void)popoverDidRequestQuit {
     [NSApp terminate:nil];
+}
+
+- (void)popoverContentSizeDidChange:(NSSize)size {
+    if (size.width > 0.0 && size.height > 0.0) {
+        _popover.contentSize = size;
+    }
 }
 
 - (void)onMenuOpen:(id)sender {

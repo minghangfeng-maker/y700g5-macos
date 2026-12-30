@@ -33,13 +33,29 @@ static const int kLimitPresets[4] = { 0, 60, 80, 90 };
 static NSView *makeCardView(NSView *content) {
     NSBox *box = [[NSBox alloc] initWithFrame:NSZeroRect];
     box.boxType = NSBoxCustom;
+    box.titlePosition = NSNoTitle;
     box.cornerRadius = 10.0;
     box.borderWidth = 0.5;
     box.borderColor = [NSColor separatorColor];
     box.fillColor = [[NSColor controlBackgroundColor] colorWithAlphaComponent:0.55];
-    box.contentViewMargins = NSMakeSize(10.0, 8.0);
+    box.contentViewMargins = NSZeroSize;
     box.translatesAutoresizingMaskIntoConstraints = NO;
-    box.contentView = content;
+
+    [content setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                      forOrientation:NSLayoutConstraintOrientationVertical];
+    [box setContentHuggingPriority:NSLayoutPriorityRequired
+                    forOrientation:NSLayoutConstraintOrientationVertical];
+    [box setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                  forOrientation:NSLayoutConstraintOrientationVertical];
+
+    NSView *container = box.contentView;
+    [container addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.topAnchor constraintEqualToAnchor:container.topAnchor constant:8.0],
+        [content.bottomAnchor constraintEqualToAnchor:container.bottomAnchor constant:-8.0],
+        [content.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:10.0],
+        [content.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-10.0],
+    ]];
     return box;
 }
 
@@ -71,12 +87,14 @@ static NSStackView *makeHStack(CGFloat spacing) {
 }
 
 - (void)loadView {
-    NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 336, 420)];
+    NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 336, 460)];
     root.material = NSVisualEffectMaterialPopover;
     root.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     root.state = NSVisualEffectStateActive;
 
     NSStackView *mainStack = makeVStack(10.0);
+    mainStack.distribution = NSStackViewDistributionFill;
+    mainStack.detachesHiddenViews = YES;
     mainStack.edgeInsets = NSEdgeInsetsMake(12.0, 12.0, 10.0, 12.0);
     [root addSubview:mainStack];
     [NSLayoutConstraint activateConstraints:@[
@@ -94,6 +112,8 @@ static NSStackView *makeHStack(CGFloat spacing) {
     _stateBadge = makeLabel(@"检测中", 11.0, NSFontWeightMedium, [NSColor secondaryLabelColor]);
     _percentLabel = makeLabel(@"--%", 20.0, NSFontWeightBold, [NSColor labelColor]);
     _percentLabel.font = [NSFont monospacedDigitSystemFontOfSize:20.0 weight:NSFontWeightBold];
+    [_percentLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSView *spacer1 = [[NSView alloc] initWithFrame:NSZeroRect];
     spacer1.translatesAutoresizingMaskIntoConstraints = NO;
     [spacer1 setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -121,6 +141,8 @@ static NSStackView *makeHStack(CGFloat spacing) {
 
     NSStackView *bypassRow = makeHStack(8.0);
     NSStackView *bypassTextStack = makeVStack(1.0);
+    [bypassTextStack setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                              forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSTextField *bypassTitle = makeLabel(@"旁路限流供电（维持 PD）", 12.5, NSFontWeightMedium, [NSColor labelColor]);
     _bypassSubLabel = makeLabel(@"插电且电量 > 20% 时生效，拔线/重启自动恢复", 10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
     [bypassTextStack addArrangedSubview:bypassTitle];
@@ -131,6 +153,10 @@ static NSStackView *makeHStack(CGFloat spacing) {
     _bypassSwitch.target = self;
     _bypassSwitch.action = @selector(onBypassToggled:);
     _bypassSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [_bypassSwitch setContentHuggingPriority:NSLayoutPriorityRequired
+                              forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_bypassSwitch setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSView *spacer2 = [[NSView alloc] initWithFrame:NSZeroRect];
     spacer2.translatesAutoresizingMaskIntoConstraints = NO;
     [spacer2 setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -187,7 +213,10 @@ static NSStackView *makeHStack(CGFloat spacing) {
 
     _sdamStatusLabel = makeLabel(@"检测 PMIC SDAM 切换支持...",
                                  10.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
+    _sdamStatusLabel.usesSingleLineMode = NO;
+    _sdamStatusLabel.maximumNumberOfLines = 0;
     _sdamStatusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _sdamStatusLabel.preferredMaxLayoutWidth = 292.0;
 
     [actionsStack addArrangedSubview:_keyboardButton];
     [actionsStack addArrangedSubview:_switchAndroidButton];
@@ -202,6 +231,10 @@ static NSStackView *makeHStack(CGFloat spacing) {
 
     // ---- 5. Status & Footer ----
     _statusMessageLabel = makeLabel(@"", 11.0, NSFontWeightRegular, [NSColor systemOrangeColor]);
+    _statusMessageLabel.usesSingleLineMode = NO;
+    _statusMessageLabel.maximumNumberOfLines = 0;
+    _statusMessageLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _statusMessageLabel.preferredMaxLayoutWidth = 312.0;
     _statusMessageLabel.hidden = YES;
     [mainStack addArrangedSubview:_statusMessageLabel];
 
@@ -222,17 +255,38 @@ static NSStackView *makeHStack(CGFloat spacing) {
     [footerRow.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
 
     self.view = root;
+    [self updatePreferredContentSize];
+}
+
+- (void)viewWillAppear {
+    [super viewWillAppear];
+    [self updatePreferredContentSize];
+}
+
+- (void)updatePreferredContentSize {
+    if (!self.isViewLoaded) return;
+    [self.view layoutSubtreeIfNeeded];
+    NSSize fit = self.view.fittingSize;
+    CGFloat height = fmin(fmax(ceil(fit.height), 420.0), 720.0);
+    NSSize next = NSMakeSize(336.0, height);
+    if (fabs(self.preferredContentSize.width - next.width) > 0.5 ||
+        fabs(self.preferredContentSize.height - next.height) > 0.5) {
+        self.preferredContentSize = next;
+        [self.delegate popoverContentSizeDidChange:next];
+    }
 }
 
 - (void)showMessage:(NSString *)msg isError:(BOOL)isError {
     if (msg.length == 0) {
         _statusMessageLabel.hidden = YES;
         _statusMessageLabel.stringValue = @"";
+        [self updatePreferredContentSize];
         return;
     }
     _statusMessageLabel.textColor = isError ? [NSColor systemRedColor] : [NSColor secondaryLabelColor];
     _statusMessageLabel.stringValue = msg;
     _statusMessageLabel.hidden = NO;
+    [self updatePreferredContentSize];
 }
 
 - (void)setBusy:(BOOL)busy message:(NSString *)msg {
@@ -403,6 +457,7 @@ static NSStackView *makeHStack(CGFloat spacing) {
     }
 
     _updatingControls = NO;
+    [self updatePreferredContentSize];
 }
 
 - (void)onBypassToggled:(NSSwitch *)sender {

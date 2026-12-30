@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji audio (wuji-f 0x4): the two Awinic AW88480 smart amplifiers of the speakers (chip id 0x2418, Awinic's aw882xx driver
- * PID_2418_ID; apfs-121: both answer, sysctrl 0x9303, sysctrl2 0x8000).
+ * wuji audio (wuji-f 0x4): the two Awinic AW88461 smart amplifiers of the speakers (chip id 0x2308, Awinic's aw882xx driver
+ * PID_2308_ID; both answer on I2C 0x34 left / 0x37 right, reset GPIOs 114 and 71).
  *
- * Android's wuji.dts, on i2c@a90000 (WujiAudioI2c.c): aw882xx_smartpa@34 (sound-channel 0, reset-gpio <&tlmm 0x72 0> = GPIO 114) and
- * aw882xx_smartpa@37 (sound-channel 1, reset-gpio <&tlmm 0x45 0> = GPIO 69); both pa-vddio-supply L1G_E0 (pmh0110_g_l1: min = max =
+ * Android's wuji.dts, on i2c@a90000 (WujiAudioI2c.c): aw882xx_smartpa@34 (sound-channel 0, reset-gpio <&tlmm 114 0>) and
+ * aw882xx_smartpa@37 (sound-channel 1, reset-gpio <&tlmm 71 0>); both pa-vddio-supply L1G_E0 (pmh0110_g_l1: min = max =
  * init 1.2 V, wuji.dts:8630-8633) and pa-dvdd-supply L12B_E0 (pmh0101_l12, 1.2-1.8 V, 1.8 V init, proxy-consumer-enable,
  * wuji.dts:8195-8199), aw-cali-mode "none", sync-load 1, no fade-flag. The speakers' audio comes from the primary MI2S of LPASS
  * (canoe_snd qcom,pri-mi2s-gpios, mi2s master; GPIO 122 SCK, 125 WS, 124 DATA1 = SD1 carries the speaker RX, 123 DATA0 = SD0 the
@@ -23,12 +23,16 @@
  * HMUTE | AMPPD | PWDN; 0x08 I2STXEN cleared), one "0xRR 0xVVVV" per line. Replaying a script leaves the amplifier exactly in
  * Android's idle state. Taken: registers 0x03-0x7f (Android's REG_MAX 0x80; 0x80-0x89 hold zeros past it).
  *
- * Speaker safety (b6, the critic's rules; the hand graph has no Awinic protection module in the DSP):
+ * Speaker safety (b6 + M13.6 calibrated protection chain):
  *   - Never written, whatever a script says: 0x00 except the soft reset, 0x01/0x02 (status), the test, trim and efuse registers
- *     (0x2d-0x30 TESTOUT/TESTIN, 0x39, 0x6f-0x7f); their present values are only compared with the script and counted. BOP_EN
- *     (0x04 bit 12) is kept as the chip has it: every SYSCTRL change is a read-modify-write of bits 15, 8, 1 and 0.
+ *     (0x2e TESTOUT, 0x38 TESTIN, 0x6e-0x7f); their present values are only compared with the script and counted. BOP_EN
+ *     (0x04 bit 12, Battery Brown Out Protection) is preserved from the factory Music script (1), never cleared back to reset default 0.
  *   - I2STXEN stays off: the amplifiers never drive SD0.
- *   - VOL is loaded as 1023 (mute) and ramps, after HMUTE = 0, to the script's VOL + 0x80 (12 dB quieter), never below 0x0a1.
+ *   - VOL is loaded as 1023 (mute) and ramps, after HMUTE = 0, to:
+ *       * baldur-audio-prot=1 (default): script VOL (0x00b) + AW_VOL_QUIET (0x15) = 0x020 (3.01 dB, >= AW_VOL_FLOOR 0x020,
+ *         paired with the integer fixed-point HPF+Comp+RMS-Cap+Limiter chain in WujiAudio.cpp submitRing()).
+ *       * baldur-audio-prot=0 (fallback): script VOL (0x00b) + AW_VOL_QUIET_SAFE (0x80) = 0x08b (>= AW_VOL_FLOOR_SAFE 0x08b,
+ *         paired with submitRing() >> 1). Unprotected loud mode is structurally disallowed.
  *   - A failed configuration write (the soft reset is judged by the re-read of 0x00 and 0x04) or a read-back that differs in a
  *     checked register stops the amplifier before PWDN = 0.
  *   - On: PWDN = 0, CLKS | PLLS awaited (the CCO_MUX divided-mode retry), AMPPD = 0, BSTS | CLKS | PLLS awaited; any fault bit
@@ -65,8 +69,10 @@
 #define AW_CCO_MUX   (1u << 13)
 #define AW_VOL       0x3ffu
 #define AW_VOL_STEP  64u        /* Awinic's fade step (~6 dB) */
-#define AW_VOL_QUIET 0x80u      /* first tones: 12 dB below the acf's VOL */
-#define AW_VOL_FLOOR 0x080u     /* never louder than this (acf 0x00b + 0x80 = 0x08b) until speaker protection exists */
+#define AW_VOL_QUIET      0x15u   /* protected mode: 21 steps above acf 0x00b -> 0x020 (3.01 dB, Linux SPEAKER_ATTEN_PROTECTED) */
+#define AW_VOL_FLOOR      0x020u  /* hard minimum attenuation when DSP protection is active (~2 dB below Android 0x00b) */
+#define AW_VOL_QUIET_SAFE 0x80u   /* unprotected fallback (baldur-audio-prot=0): 12 dB below acf -> 0x08b */
+#define AW_VOL_FLOOR_SAFE 0x08bu  /* hard minimum attenuation when DSP protection is disabled (matches 0x00b + 0x80) */
 #define AW_PLL_OK    0x0011u    /* CLKS | PLLS (AW_IIS_CHECK) */
 #define AW_ST_OK     0x0211u    /* BSTS | CLKS | PLLS */
 #define AW_FAULT     0x480au    /* UVLS 14, BSTOCS 11, OCDS 3, OTHS 1 (SYSST and SYSINT alike) */
@@ -77,6 +83,7 @@ static const uint8_t wa_reset[WUJI_AUDIO_AMPS] __attribute__((section("__DATA_CO
 #define WA_STR(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
 WA_STR(kAudioDir, "audio");
 WA_STR(kBootArg, "wuji-f");
+WA_STR(kProtBootArg, "baldur-audio-prot");
 WA_STR(kScriptFmt, "aw882xx-%02x.txt");
 WA_STR(kVddio, "L1G_E0");
 WA_STR(kDvdd, "L12B_E0");
@@ -90,15 +97,107 @@ typedef struct {
 	uint16_t n;
 	uint16_t idle;      /* the script's SYSCTRL with AW_IDLE: written when a read-modify-write of SYSCTRL cannot read */
 	uint16_t ctrl2;     /* the script's SYSCTRL2 without VOL */
-	uint16_t vol;       /* the playing VOL: script VOL + AW_VOL_QUIET, at least AW_VOL_FLOOR */
+	uint16_t vol;       /* playing VOL: 0x020 when baldur-audio-prot=1, 0x08b when 0 */
 	uint8_t state;      /* WUJI_AMP_*: 0 nothing done, LOAD idle (powered down, muted), ON (muted), UNMUTE */
 	uint8_t dither;     /* the script sets DITHER_EN */
+	uint8_t bop_en;     /* 1 if factory script enables BOP_EN (SYSCTRL bit 12) */
 	uint8_t reg[AW_MAX_REGS];
 	uint16_t val[AW_MAX_REGS];
 } AwScript;
 
 static AwScript *wa_script[WUJI_AUDIO_AMPS];
 static unsigned wa_present;
+/* Independent hardware read-back telemetry (updated solely from I2C reads, never from target fields). */
+static unsigned wa_hw_bop_mask;
+static unsigned wa_hw_valid_mask;
+static uint16_t wa_hw_vol[WUJI_AUDIO_AMPS];
+
+static void
+hw_state_clear(unsigned i)
+{
+	__atomic_fetch_and(&wa_hw_valid_mask, ~(1u << i), __ATOMIC_RELEASE);
+	__atomic_fetch_and(&wa_hw_bop_mask, ~(1u << i), __ATOMIC_RELEASE);
+	__atomic_store_n(&wa_hw_vol[i], (uint16_t)AW_VOL, __ATOMIC_RELAXED);
+}
+
+static void
+hw_bop_update(unsigned i, bool on)
+{
+	if (on) {
+		__atomic_fetch_or(&wa_hw_bop_mask, 1u << i, __ATOMIC_RELEASE);
+	} else {
+		__atomic_fetch_and(&wa_hw_bop_mask, ~(1u << i), __ATOMIC_RELEASE);
+	}
+}
+
+bool
+wuji_audio_prot_enabled(void)
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		uint32_t arg = 1u;
+		PE_parse_boot_argn(kProtBootArg, &arg, sizeof(arg));
+		v = (arg != 0u) ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v != 0;
+}
+
+unsigned
+wuji_audio_amp_present_mask(void)
+{
+	return __atomic_load_n(&wa_present, __ATOMIC_ACQUIRE);
+}
+
+uint16_t
+wuji_audio_amp_target_vol(unsigned amp)
+{
+	if (amp >= WUJI_AUDIO_AMPS) return 0;
+	const AwScript *s = __atomic_load_n(&wa_script[amp], __ATOMIC_ACQUIRE);
+	return s ? __atomic_load_n(&s->vol, __ATOMIC_RELAXED) : 0;
+}
+
+unsigned
+wuji_audio_amp_bop_target_mask(void)
+{
+	unsigned mask = 0;
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		const AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if (s && __atomic_load_n(&s->bop_en, __ATOMIC_RELAXED)) mask |= 1u << i;
+	}
+	return mask;
+}
+
+unsigned
+wuji_audio_amp_bop_mask(void)
+{
+	return __atomic_load_n(&wa_hw_bop_mask, __ATOMIC_ACQUIRE);
+}
+
+unsigned
+wuji_audio_amp_hw_valid_mask(void)
+{
+	return __atomic_load_n(&wa_hw_valid_mask, __ATOMIC_ACQUIRE);
+}
+
+uint16_t
+wuji_audio_amp_hw_vol(unsigned amp)
+{
+	if (amp >= WUJI_AUDIO_AMPS) return (uint16_t)AW_VOL;
+	if (!(__atomic_load_n(&wa_hw_valid_mask, __ATOMIC_ACQUIRE) & (1u << amp))) return (uint16_t)AW_VOL;
+	return __atomic_load_n(&wa_hw_vol[amp], __ATOMIC_RELAXED);
+}
+
+void
+wuji_audio_amp_invalidate_hw(void)
+{
+	__atomic_store_n(&wa_hw_valid_mask, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&wa_hw_bop_mask, 0u, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		__atomic_store_n(&wa_hw_vol[i], (uint16_t)AW_VOL, __ATOMIC_RELAXED);
+	}
+}
 
 static int
 aw_read(unsigned amp, uint8_t reg, uint16_t *value)
@@ -125,9 +224,9 @@ aw_bits(unsigned amp, uint8_t reg, uint16_t clear, uint16_t set)
 	return e ? e : aw_write(amp, reg, (uint16_t)((v & ~clear) | set));
 }
 
-/* The reset pins (DT reset-gpio <&tlmm 0x72 0> and <&tlmm 0x45 0>: flags 0, and Awinic's aw882xx_hw_reset drives the raw value low to
+/* The reset pins (DT reset-gpio <&tlmm 0x72 0> and <&tlmm 0x47 0>: flags 0, and Awinic's aw882xx_hw_reset drives the raw value low to
  * reset and high to run). Each pin read and logged before anything drives it, one "next:" line and 1.2 s pause per pin (the console
- * file flushes about once a second), so a hang names the pin. GPIO 114 and 69 are not in the DT's qcom,gpios-reserved list. */
+ * file flushes about once a second), so a hang names the pin. GPIO 114 and 71 are not in the DT's qcom,gpios-reserved list. */
 static void
 reset_pins_read(uint32_t ctl[WUJI_AUDIO_AMPS], uint32_t io[WUJI_AUDIO_AMPS])
 {
@@ -181,11 +280,12 @@ wuji_audio_amp_probe(void)
 	/* The ids on the bus as opened (apfs-121: both amplifiers answer at once; the b5 ladder's rungs B-D are gone). Reads only. */
 	uint16_t id[WUJI_AUDIO_AMPS] = {0, 0};
 	int e[WUJI_AUDIO_AMPS] = {ENXIO, ENXIO};
-	wa_present = 0;
+	unsigned present = 0;
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
 		e[i] = aw_read(i, AW_ID, &id[i]);
-		if (!e[i] && id[i] == AW_CHIP) wa_present |= 1u << i;
+		if (!e[i] && id[i] == AW_CHIP) present |= 1u << i;
 	}
+	__atomic_store_n(&wa_present, present, __ATOMIC_RELEASE);
 	/* Status reads on the amplifiers that answered: SYSST, SYSCTRL (reset default PWDN | AMPPD | HMUTE), SYSCTRL2. No write. */
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
 		uint16_t st = 0, sc = 0, sc2 = 0;
@@ -196,7 +296,7 @@ wuji_audio_amp_probe(void)
 		}
 		native_audio_amps[i][0] = (uint32_t)wa_addr[i] << 16 | id[i];
 		native_audio_amps[i][2] = st;
-		WUJI_LOG("audio amp %#x: id %#06x (AW88480: 0x2418) sysst %#06x sysctrl %#06x sysctrl2 %#06x (%d)\n", wa_addr[i], id[i], st,
+		WUJI_LOG("audio amp %#x: id %#06x (AW88461: 0x2308) sysst %#06x sysctrl %#06x sysctrl2 %#06x (%d)\n", wa_addr[i], id[i], st,
 		    sc, sc2, e[i]);
 		if (e[i]) native_audio_stats[13] = native_audio_stats[13] + 1;
 	}
@@ -271,12 +371,12 @@ untouchable(uint8_t reg)
 	return reg == 0x2eu || reg == 0x38u || reg >= 0x6eu;
 }
 
-/* What the load writes for a script value: Android's load masks enforced again, BOP_EN as the chip has it, I2STXEN off, VOL muted. */
+/* What the load writes for a script value: Android's load masks enforced again, factory BOP_EN preserved (Music=1), I2STXEN off, VOL muted. */
 static uint16_t
-load_value(const AwScript *s, uint8_t reg, uint16_t v, uint16_t bop)
+load_value(const AwScript *s, uint8_t reg, uint16_t v)
 {
 	if (reg == AW_SYSINTM) return 0xffffu;
-	if (reg == AW_SYSCTRL) return (uint16_t)((((v | AW_IDLE) & ~(AW_BOP_EN | AW_TXEN)) | bop));
+	if (reg == AW_SYSCTRL) return (uint16_t)((v | AW_IDLE) & ~AW_TXEN);
 	if (reg == AW_SYSCTRL2) return (uint16_t)(s->ctrl2 | AW_VOL);
 	return v;
 }
@@ -295,38 +395,57 @@ unsigned
 wuji_audio_amp_load(void)
 {
 	unsigned loaded = 0;
+	const bool prot = wuji_audio_prot_enabled();
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		AwScript *existing = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if (existing) {
+			/* Scripts are immutable once published for the boot. */
+			if (existing->n) loaded |= 1u << i;
+			continue;
+		}
 		char name[24];
 		snprintf(name, sizeof(name), kScriptFmt, wa_addr[i]);
 		uint8_t *data = NULL;
 		size_t size = 0;
 		int err = wuji_audio_file(kAudioDir, name, &data, &size);
-		if (!err && !wa_script[i]) {
-			wa_script[i] = IOMallocZeroData(sizeof(AwScript));
-			if (!wa_script[i]) err = ENOMEM;
+		AwScript *fresh = NULL;
+		if (!err) {
+			fresh = IOMallocZeroData(sizeof(AwScript));
+			if (!fresh) err = ENOMEM;
 		}
-		AwScript *s = wa_script[i];
 		uint16_t ctrl = 0, ctrl2 = 0, dbg = 0;
 		if (!err) {
-			bzero(s, sizeof(AwScript));
-			parse(s, (const char *)data, size);
+			parse(fresh, (const char *)data, size);
 			/* Fail closed: no SYSCTRL or SYSCTRL2 in the script, no power-up. */
-			if (!find(s, AW_SYSCTRL, &ctrl) || !find(s, AW_SYSCTRL2, &ctrl2)) err = EINVAL;
+			if (!find(fresh, AW_SYSCTRL, &ctrl) || !find(fresh, AW_SYSCTRL2, &ctrl2)) {
+				err = EINVAL;
+			} else if (prot && (ctrl & AW_BOP_EN) == 0) {
+				/* Protected loud mode (0x020) structurally requires factory BOP_EN=1. */
+				WUJI_LOG("audio amp %#x: script %s: BOP_EN missing in script (sysctrl %#06x), refusing loud mode\n",
+				    wa_addr[i], name, ctrl);
+				err = EINVAL;
+			}
 		}
 		if (!err) {
-			unsigned vol = (ctrl2 & AW_VOL) + AW_VOL_QUIET;
-			s->vol = (uint16_t)(vol < AW_VOL_FLOOR ? AW_VOL_FLOOR : vol > AW_VOL ? AW_VOL : vol);
-			s->ctrl2 = (uint16_t)(ctrl2 & ~AW_VOL);
-			s->idle = (uint16_t)(ctrl | AW_IDLE);
-			s->dither = find(s, AW_DBGCTRL, &dbg) && (dbg & AW_DITHER);
+			const unsigned quiet = prot ? AW_VOL_QUIET : AW_VOL_QUIET_SAFE;
+			const unsigned floor = prot ? AW_VOL_FLOOR : AW_VOL_FLOOR_SAFE;
+			unsigned vol = (ctrl2 & AW_VOL) + quiet;
+			fresh->vol = (uint16_t)(vol < floor ? floor : vol > AW_VOL ? AW_VOL : vol);
+			fresh->ctrl2 = (uint16_t)(ctrl2 & ~AW_VOL);
+			fresh->idle = (uint16_t)((ctrl | AW_IDLE) & ~AW_TXEN);
+			fresh->bop_en = (ctrl & AW_BOP_EN) != 0 ? 1u : 0u;
+			fresh->dither = find(fresh, AW_DBGCTRL, &dbg) && (dbg & AW_DITHER);
+			/* Publish only after all fields are fully populated (no torn reads by sysctl). */
+			__atomic_store_n(&wa_script[i], fresh, __ATOMIC_RELEASE);
 			loaded |= 1u << i;
-		} else if (s) {
-			s->n = 0;
+		} else if (fresh) {
+			IOFreeData(fresh, sizeof(AwScript));
+			fresh = NULL;
 		}
 		wuji_audio_file_free(data, size);
-		native_audio_amps[i][3] = s ? (uint32_t)s->n << 16 | s->vol : 0;
-		WUJI_LOG("audio amp %#x: script %s: %d, %u registers, vol %#x (script %#x)\n", wa_addr[i], name, err, s ? s->n : 0,
-		    s ? s->vol : 0, ctrl2 & AW_VOL);
+		native_audio_amps[i][3] = fresh ? (uint32_t)fresh->n << 16 | fresh->vol : 0;
+		WUJI_LOG("audio amp %#x: script %s: %d, %u registers, vol %#x (script %#x, prot=%u, bop=%u)\n", wa_addr[i], name, err,
+		    fresh ? fresh->n : 0, fresh ? fresh->vol : 0, ctrl2 & AW_VOL, prot ? 1u : 0u, fresh ? (unsigned)fresh->bop_en : 0u);
 	}
 	return loaded;
 }
@@ -336,15 +455,15 @@ wuji_audio_amp_load(void)
 static bool
 load(unsigned i, AwScript *s)
 {
-	uint16_t v = 0, id = 0, ctrl = 0;
+	hw_state_clear(i);
+	uint16_t v = 0, id = 0, ctrl = 0, ctrl_rd = 0;
+	bool saw_ctrl = false;
 	(void)aw_write(i, AW_ID, AW_RESET);          /* Android ignores its status too: judged by the re-read */
 	delay(2000);
 	int e = aw_read(i, AW_ID, &id);
 	if (!e) e = aw_read(i, AW_SYSCTRL, &ctrl);
 	if (!e && (id != AW_CHIP || (ctrl & (AW_HMUTE | AW_AMPPD | AW_PWDN)) != (AW_HMUTE | AW_AMPPD | AW_PWDN))) e = ENODEV;
-	const uint16_t bop = ctrl & AW_BOP_EN;
 	const bool replay = !e;                      /* nothing but the soft reset was written before this point */
-	if (replay) s->idle = (uint16_t)((s->idle & ~AW_BOP_EN) | bop);
 	unsigned kept = 0, differ = 0;
 	uint8_t kreg = 0, dreg = 0;
 	uint16_t kval = 0, dwant = 0, dgot = 0;
@@ -355,22 +474,33 @@ load(unsigned i, AwScript *s)
 			if (!e && v != s->val[k] && !kept++) {kreg = reg; kval = v;}
 			continue;
 		}
-		e = aw_write(i, reg, load_value(s, reg, s->val[k], bop));
+		e = aw_write(i, reg, load_value(s, reg, s->val[k]));
 	}
 	for (unsigned k = 0; k < s->n && !e; k++) {
 		const uint8_t reg = s->reg[k];
 		if (untouchable(reg)) continue;
-		const uint16_t want = load_value(s, reg, s->val[k], bop);
+		const uint16_t want = load_value(s, reg, s->val[k]);
 		e = aw_read(i, reg, &v);
-		if (e || v == want) continue;
+		if (e) continue;
+		if (reg == AW_SYSCTRL) {
+			ctrl_rd = v;
+			saw_ctrl = true;
+		}
+		if (v == want) continue;
 		if (!differ++ || (v ^ want) & checked_bits(reg)) {dreg = reg; dwant = want; dgot = v;}
 		if ((v ^ want) & checked_bits(reg)) e = EIO;
 	}
-	WUJI_LOG("audio amp %#x: load: chip %#06x sysctrl %#06x; %u registers, %u test/trim kept (%#x is %#06x), %u read back "
-	    "differ (%#x %#06x, wrote %#06x): %d\n", wa_addr[i], id, ctrl, s->n, kept, kreg, kval, differ, dreg, dgot, dwant, e);
+	if (!e && (!saw_ctrl || (s->bop_en && !(ctrl_rd & AW_BOP_EN)) || (ctrl_rd & AW_TXEN))) {
+		e = EIO;
+	}
+	WUJI_LOG("audio amp %#x: load: chip %#06x sysctrl %#06x/%#06x; %u registers, %u test/trim kept (%#x is %#06x), %u read back "
+	    "differ (%#x %#06x, wrote %#06x): %d\n", wa_addr[i], id, ctrl, ctrl_rd, s->n, kept, kreg, kval, differ, dreg, dgot, dwant, e);
 	if (e) {
-		if (replay) (void)aw_write(i, AW_SYSCTRL, s->idle);   /* whatever landed: powered down and muted, BOP_EN as it was */
+		hw_state_clear(i);
+		if (replay) (void)aw_write(i, AW_SYSCTRL, s->idle);   /* whatever landed: powered down and muted, factory BOP_EN preserved */
 		native_audio_stats[13] = native_audio_stats[13] + 1;
+	} else {
+		hw_bop_update(i, (ctrl_rd & AW_BOP_EN) != 0);
 	}
 	return !e;
 }
@@ -389,20 +519,45 @@ await(unsigned i, uint16_t want, uint16_t *st)
 	return ETIMEDOUT;
 }
 
-/* AMPPD then PWDN (the tail of aw882xx_device_stop and of the start's failure path); SYSCTRL's idle value if a step fails. */
+/* Mute VOL, clear TXEN, AMPPD then PWDN (tail of aw882xx_device_stop and start's failure path); SYSCTRL's idle value if a step fails. */
 static void
 off(unsigned i, AwScript *s)
 {
-	if (aw_bits(i, AW_SYSCTRL, 0, AW_AMPPD) || aw_bits(i, AW_SYSCTRL, 0, AW_PWDN)) (void)aw_write(i, AW_SYSCTRL, s->idle);
+	(void)aw_write(i, AW_SYSCTRL2, (uint16_t)(s->ctrl2 | AW_VOL));
+	if (aw_bits(i, AW_SYSCTRL, AW_TXEN, AW_AMPPD) || aw_bits(i, AW_SYSCTRL, AW_TXEN, AW_PWDN))
+		(void)aw_write(i, AW_SYSCTRL, s->idle);
+	hw_state_clear(i);
 	s->state = WUJI_AMP_LOAD;
 }
 
-/* aw882xx_device_start up to (not including) the unmute: dither off, PWDN = 0, the PLL, AMPPD = 0, the boost. I2STXEN stays off. */
+/* aw882xx_device_start up to (not including) the unmute: verify SYSCTRL & muted VOL first, then dither off, PWDN = 0, PLL, AMPPD = 0, boost. */
 static bool
 power_on(unsigned i, AwScript *s)
 {
-	uint16_t st = 0;
-	int e = AW_DITHER ? aw_bits(i, AW_DBGCTRL, AW_DITHER, 0) : 0;
+	uint16_t st = 0, ctrl = 0, ctrl2_rd = (uint16_t)AW_VOL;
+	/* Pre-on gate: verify BOP_EN/TXEN and preset+readback muted VOL before clearing PWDN/AMPPD. */
+	int e = aw_read(i, AW_SYSCTRL, &ctrl);
+	if (!e) {
+		const bool hw_bop = (ctrl & AW_BOP_EN) != 0;
+		hw_bop_update(i, hw_bop);
+		if ((ctrl & AW_TXEN) != 0 || (s->bop_en && !hw_bop)) {
+			WUJI_LOG("audio amp %#x: pre-on SYSCTRL verify failed (%#06x, want bop=%u tx=0)\n",
+			    wa_addr[i], ctrl, (unsigned)s->bop_en);
+			e = EIO;
+		}
+	}
+	if (!e) e = aw_write(i, AW_SYSCTRL2, (uint16_t)(s->ctrl2 | AW_VOL));
+	if (!e) e = aw_read(i, AW_SYSCTRL2, &ctrl2_rd);
+	if (!e && (ctrl2_rd & AW_VOL) != AW_VOL) {
+		WUJI_LOG("audio amp %#x: pre-on SYSCTRL2 mute verify failed (%#06x)\n", wa_addr[i], ctrl2_rd);
+		e = EIO;
+	}
+	if (e) {
+		off(i, s);
+		native_audio_stats[13] = native_audio_stats[13] + 1;
+		return false;
+	}
+	e = AW_DITHER ? aw_bits(i, AW_DBGCTRL, AW_DITHER, 0) : 0;
 	if (!e) e = aw_bits(i, AW_SYSCTRL, AW_PWDN, 0);
 	s->state = WUJI_AMP_ON;                      /* from here every failure goes back through off() */
 	delay(2000);
@@ -425,6 +580,17 @@ power_on(unsigned i, AwScript *s)
 	if (!e) e = aw_bits(i, AW_SYSCTRL, AW_AMPPD, 0);
 	delay(1000);
 	if (!e) e = await(i, AW_ST_OK, &st);
+	/* Verify hardware SYSCTRL after power-up: BOP_EN must still be latched if required, and I2STXEN must stay off. */
+	if (!e) e = aw_read(i, AW_SYSCTRL, &ctrl);
+	if (!e) {
+		const bool hw_bop = (ctrl & AW_BOP_EN) != 0;
+		hw_bop_update(i, hw_bop);
+		if ((s->bop_en && !hw_bop) || (ctrl & AW_TXEN)) {
+			WUJI_LOG("audio amp %#x: on: SYSCTRL verify failed (%#06x, want bop=%u tx=0)\n",
+			    wa_addr[i], ctrl, (unsigned)s->bop_en);
+			e = EIO;
+		}
+	}
 	native_audio_amps[i][2] = st;
 	if (!e) native_audio_stats[7] |= 1 << i;
 	/* aw882xx_dev_clear_int_status (read twice; Android's start clears what the power-up latched, the success and failure paths
@@ -432,7 +598,8 @@ power_on(unsigned i, AwScript *s)
 	uint16_t in = 0, in2 = 0;
 	(void)aw_read(i, AW_SYSINT, &in);
 	(void)aw_read(i, AW_SYSINT, &in2);
-	WUJI_LOG("audio amp %#x: on (muted): sysst %#06x sysint %#06x/%#06x, CCO_MUX retry %d: %d\n", wa_addr[i], st, in, in2, cco, e);
+	WUJI_LOG("audio amp %#x: on (muted): sysctrl %#06x sysst %#06x sysint %#06x/%#06x, CCO_MUX retry %d: %d\n",
+	    wa_addr[i], ctrl, st, in, in2, cco, e);
 	if (e) {
 		off(i, s);
 		native_audio_stats[13] = native_audio_stats[13] + 1;
@@ -440,13 +607,38 @@ power_on(unsigned i, AwScript *s)
 	return !e;
 }
 
-/* The rest of aw882xx_device_start: ULS_HMUTE = 0, dither back, HMUTE = 0, then VOL from mute down to the playing value (Awinic's
- * fade steps, 1 ms apart). The caller streams zeros meanwhile. */
+/* The rest of aw882xx_device_start: verify SYSCTRL & muted VOL first, then ULS_HMUTE = 0, dither back, HMUTE = 0, VOL ramp. */
 static bool
 unmute(unsigned i, AwScript *s)
 {
-	uint16_t st = 0, in = 0, ctrl = 0;
+	uint16_t st = 0, in = 0, ctrl = 0, ctrl2_rd = (uint16_t)AW_VOL;
 	int e = await(i, AW_ST_OK, &st);
+	/* Pre-unmute gate: verify BOP_EN/TXEN and muted VOL before clearing ULS_HMUTE/HMUTE. */
+	if (!e) e = aw_read(i, AW_SYSCTRL, &ctrl);
+	if (!e) {
+		const bool hw_bop = (ctrl & AW_BOP_EN) != 0;
+		hw_bop_update(i, hw_bop);
+		if ((ctrl & AW_TXEN) != 0 || (s->bop_en && !hw_bop)) {
+			WUJI_LOG("audio amp %#x: pre-unmute SYSCTRL verify failed (%#06x, want bop=%u tx=0)\n",
+			    wa_addr[i], ctrl, (unsigned)s->bop_en);
+			e = EIO;
+		}
+	}
+	if (!e) e = aw_read(i, AW_SYSCTRL2, &ctrl2_rd);
+	if (!e && (ctrl2_rd & AW_VOL) != AW_VOL) {
+		e = aw_write(i, AW_SYSCTRL2, (uint16_t)(s->ctrl2 | AW_VOL));
+		if (!e) e = aw_read(i, AW_SYSCTRL2, &ctrl2_rd);
+		if (!e && (ctrl2_rd & AW_VOL) != AW_VOL) {
+			WUJI_LOG("audio amp %#x: pre-unmute SYSCTRL2 mute verify failed (%#06x)\n", wa_addr[i], ctrl2_rd);
+			e = EIO;
+		}
+	}
+	if (e) {
+		hw_state_clear(i);
+		WUJI_LOG("audio amp %#x: unmute refused before unmute: sysctrl %#06x sysctrl2 %#06x sysst %#06x: %d\n",
+		    wa_addr[i], ctrl, ctrl2_rd, st, e);
+		return false;
+	}
 	if (!e) e = aw_bits(i, AW_SYSCTRL, AW_ULS_HMUTE, 0);
 	if (!e && s->dither) e = aw_bits(i, AW_DBGCTRL, 0, AW_DITHER);
 	if (!e) e = aw_bits(i, AW_SYSCTRL, AW_HMUTE, 0);
@@ -456,10 +648,30 @@ unmute(unsigned i, AwScript *s)
 		e = aw_write(i, AW_SYSCTRL2, (uint16_t)(s->ctrl2 | vol));
 		delay(1000);
 	}
+	/* Read back SYSCTRL and SYSCTRL2 while DSP is still streaming zeros; fail closed on any mismatch. */
 	if (!e) e = aw_read(i, AW_SYSCTRL, &ctrl);
+	if (!e) e = aw_read(i, AW_SYSCTRL2, &ctrl2_rd);
+	if (!e) {
+		const bool hw_bop = (ctrl & AW_BOP_EN) != 0;
+		const uint16_t hw_vol = (uint16_t)(ctrl2_rd & AW_VOL);
+		hw_bop_update(i, hw_bop);
+		__atomic_store_n(&wa_hw_vol[i], hw_vol, __ATOMIC_RELAXED);
+		if ((ctrl & AW_TXEN) != 0 || (s->bop_en && !hw_bop) || hw_vol != s->vol) {
+			WUJI_LOG("audio amp %#x: unmute verify failed: sysctrl %#06x sysctrl2 %#06x (want bop=%u tx=0 vol=%#x)\n",
+			    wa_addr[i], ctrl, ctrl2_rd, (unsigned)s->bop_en, s->vol);
+			e = EIO;
+		}
+	}
 	(void)aw_read(i, AW_SYSINT, &in);           /* aw882xx_dev_clear_int_status: read twice */
 	if (!e) e = aw_read(i, AW_SYSINT, &in);
-	WUJI_LOG("audio amp %#x: unmuted: sysctrl %#06x vol %#x sysst %#06x sysint %#06x: %d\n", wa_addr[i], ctrl, s->vol, st, in, e);
+	if (!e && (in & AW_FAULT)) e = EFAULT;
+	if (!e) {
+		__atomic_fetch_or(&wa_hw_valid_mask, 1u << i, __ATOMIC_RELEASE);
+	} else {
+		hw_state_clear(i);
+	}
+	WUJI_LOG("audio amp %#x: unmuted: sysctrl %#06x sysctrl2 %#06x (want vol %#x) sysst %#06x sysint %#06x: %d\n",
+	    wa_addr[i], ctrl, ctrl2_rd, s->vol, st, in, e);
 	return !e;
 }
 
@@ -468,11 +680,17 @@ static unsigned
 power_down(void)
 {
 	unsigned on = 0;
+	const unsigned present = __atomic_load_n(&wa_present, __ATOMIC_ACQUIRE);
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-		AwScript *s = wa_script[i];
-		if (!(wa_present & (1u << i)) || !s || s->state < WUJI_AMP_ON) continue;
+		AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if (!(present & (1u << i)) || !s) continue;
+		if (s->state < WUJI_AMP_ON) {
+			hw_state_clear(i);
+			continue;
+		}
 		on |= 1u << i;
 		if (aw_bits(i, AW_SYSCTRL, 0, AW_ULS_HMUTE | AW_HMUTE)) (void)aw_write(i, AW_SYSCTRL, s->idle);
+		(void)aw_write(i, AW_SYSCTRL2, (uint16_t)(s->ctrl2 | AW_VOL));
 	}
 	if (!on) return 0;
 	delay(10000);
@@ -482,7 +700,8 @@ power_down(void)
 	delay(1000);
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
 		if (!(on & (1u << i))) continue;
-		off(i, wa_script[i]);
+		AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		off(i, s);
 		uint16_t st = 0, in = 0, ctrl = 0;
 		(void)aw_read(i, AW_SYSST, &st);
 		(void)aw_read(i, AW_SYSINT, &in);
@@ -497,9 +716,10 @@ wuji_audio_amp_power(int phase)
 {
 	if (phase == WUJI_AMP_DOWN) return power_down();
 	unsigned done = 0;
+	const unsigned present = __atomic_load_n(&wa_present, __ATOMIC_ACQUIRE);
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-		AwScript *s = wa_script[i];
-		if (!(wa_present & (1u << i)) || !s || !s->n || s->state != phase - 1) continue;
+		AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if (!(present & (1u << i)) || !s || !s->n || s->state != phase - 1) continue;
 		bool ok;
 		if (phase == WUJI_AMP_LOAD) {
 			ok = load(i, s);
@@ -522,9 +742,11 @@ unsigned
 wuji_audio_amps_up(void)
 {
 	unsigned up = 0;
+	const unsigned present = __atomic_load_n(&wa_present, __ATOMIC_ACQUIRE);
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
 		uint16_t ctrl = 0;
-		if ((wa_present & (1u << i)) && wa_script[i] && wa_script[i]->state >= WUJI_AMP_LOAD &&
+		const AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if ((present & (1u << i)) && s && s->state >= WUJI_AMP_LOAD &&
 		    (aw_read(i, AW_SYSCTRL, &ctrl) || !(ctrl & AW_PWDN))) up |= 1u << i;
 	}
 	return up;
@@ -534,16 +756,43 @@ unsigned
 wuji_audio_amp_check(void)
 {
 	unsigned bad = 0;
+	const unsigned present = __atomic_load_n(&wa_present, __ATOMIC_ACQUIRE);
 	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
-		const AwScript *s = wa_script[i];
-		if (!(wa_present & (1u << i)) || !s || s->state < WUJI_AMP_ON) continue;
-		uint16_t st = 0, in = 0;
+		const AwScript *s = __atomic_load_n(&wa_script[i], __ATOMIC_ACQUIRE);
+		if (!(present & (1u << i)) || !s || s->state < WUJI_AMP_ON) continue;
+		uint16_t st = 0, in = 0, ctrl = 0, ctrl2_rd = (uint16_t)AW_VOL;
 		int e = aw_read(i, AW_SYSST, &st);
 		if (!e) e = aw_read(i, AW_SYSINT, &in);
+		if (!e) {
+			e = aw_read(i, AW_SYSCTRL, &ctrl);
+			if (!e) {
+				const bool hw_bop = (ctrl & AW_BOP_EN) != 0;
+				hw_bop_update(i, hw_bop);
+				if ((s->bop_en && !hw_bop) || (ctrl & AW_TXEN) != 0) {
+					WUJI_LOG("audio amp %#x: runtime SYSCTRL fault: %#06x (want bop=%u tx=0)\n",
+					    wa_addr[i], ctrl, (unsigned)s->bop_en);
+					e = EIO;
+				}
+			}
+		}
+		if (!e && s->state == WUJI_AMP_UNMUTE) {
+			e = aw_read(i, AW_SYSCTRL2, &ctrl2_rd);
+			if (!e) {
+				const uint16_t hw_vol = (uint16_t)(ctrl2_rd & AW_VOL);
+				__atomic_store_n(&wa_hw_vol[i], hw_vol, __ATOMIC_RELAXED);
+				if (hw_vol != s->vol) {
+					WUJI_LOG("audio amp %#x: runtime SYSCTRL2 VOL fault: %#06x (want vol=%#x)\n",
+					    wa_addr[i], ctrl2_rd, s->vol);
+					e = EIO;
+				}
+			}
+		}
 		native_audio_amps[i][2] = st;
 		if (e || ((st | in) & AW_FAULT)) {
+			hw_state_clear(i);
 			bad |= 1u << i;
-			WUJI_LOG("audio amp %#x: fault: sysst %#06x sysint %#06x (%d)\n", wa_addr[i], st, in, e);
+			WUJI_LOG("audio amp %#x: fault: sysst %#06x sysint %#06x sysctrl %#06x sysctrl2 %#06x (%d)\n",
+			    wa_addr[i], st, in, ctrl, ctrl2_rd, e);
 		}
 	}
 	return bad;

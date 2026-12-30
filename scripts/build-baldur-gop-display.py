@@ -974,10 +974,20 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
          '!attributes->setObject("DefaultColorSpaceIsSRGB",native_legacy_gamma_mode()>=2?kOSBooleanTrue:kOSBooleanFalse) ||'),
         ('edid[24]=0x02;', 'edid[24]=0x06;'),
+        ('*source=OSDictionary::withCapacity(5),', '*source=OSDictionary::withCapacity(7),'),
         ('!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0)',
          '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) ||\n'
          '               !putNumber(source,"IOMFBCompressionSupport",0) ||\n'
          '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
+        # M13.6: Advertise 1:1 IOMFBScalingLimits (matching BaldurExtDisplay) so
+        # WindowServer never offloads 4.5% underscan/layer scaling to IOMFB
+        # (dst=43,122+1818x2901), eliminating CPU nearest-neighbor broken ink and
+        # keeping nativeFull=true for DPU zero-copy scanout. Boot-arg
+        # baldur-fb-scale=4 restores the upstream 4x scaling advertisement.
+        ('if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
+         'unsigned scaleLimit=1;PE_parse_boot_argn("baldur-fb-scale",&scaleLimit,sizeof(scaleLimit));\n'
+         '            if(scaleLimit<1 || scaleLimit>4)scaleLimit=1;\n'
+         '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",scaleLimit) || !putNumber(scaling,"RGBLayer_MaxScale",scaleLimit))break;'),
         ('setProperty("TimingElements",timings) && ',
          'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) && '
          'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess && '),

@@ -1343,6 +1343,126 @@ def check_m13_video_vt(root: Path, errors: list[str]) -> None:
     print("m13: 19-KPI IOSurface resolver, VT paravirt frontend, XNU 0017 patch & VideoService checks ran")
 
 
+def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
+    """M13.6 invariants: 16 KiB user VA alignment, AW88461 speaker protection + BOP_EN, 1:1 display scaling, BaldurControl card layout."""
+    series_path = root / "patches/xnu/core/series"
+    if series_path.is_file():
+        series_lines = [l.strip() for l in read_text(series_path).splitlines() if l.strip() and not l.strip().startswith("#")]
+        if "0018-baldur-user-va-16k-align.patch" not in series_lines:
+            errors.append("patches/xnu/core/series missing 0018-baldur-user-va-16k-align.patch")
+    p18 = root / "patches/xnu/core/0018-baldur-user-va-16k-align.patch"
+    if not p18.is_file():
+        errors.append("Missing M13.6 XNU patch: patches/xnu/core/0018-baldur-user-va-16k-align.patch")
+    else:
+        ptext = read_text(p18)
+        for tok in (
+            "baldur-align16k",
+            "SIXTEENK_PAGE_MASK",
+            "SIXTEENK_PAGE_SHIFT",
+            "vm_map_locate_space_anywhere",
+            "vm_map_store_find_space_random",
+            "os_add_overflow",
+            "load_machfile",
+            "parse_machfile",
+            "load_rosetta",
+        ):
+            if tok not in ptext:
+                errors.append(f"0018-baldur-user-va-16k-align.patch missing token {tok!r}")
+
+    for rel in (
+        "package/BaldurMacos27Services/audio/BaldurSpeakerProtect.h",
+        "package/BaldurMacos27Services/audio/BaldurSpeakerProtect.c",
+        "package/BaldurMacos27Services/audio/tests/test_speaker_protect.cpp",
+    ):
+        if not (root / rel).is_file():
+            errors.append(f"Missing M13.6 audio deliverable: {rel}")
+
+    prot_h = root / "package/BaldurMacos27Services/audio/BaldurSpeakerProtect.h"
+    if prot_h.is_file():
+        htext = read_text(prot_h)
+        for tok in ("comp_rms_pwr[2]", "cap_rms_pwr[2]", "baldur_spk_prot_stream_reset"):
+            if tok not in htext:
+                errors.append(f"BaldurSpeakerProtect.h missing M13.6 token {tok!r}")
+
+    prot_c = root / "package/BaldurMacos27Services/audio/BaldurSpeakerProtect.c"
+    if prot_c.is_file():
+        ctext = read_text(prot_c)
+        if re.search(r"\b(?:float|double)\b", ctext):
+            errors.append("BaldurSpeakerProtect.c must be pure integer fixed-point (no float/double)")
+        if "baldur_spk_prot_stream_reset" not in ctext:
+            errors.append("BaldurSpeakerProtect.c missing baldur_spk_prot_stream_reset")
+
+    amp_c = root / "package/BaldurMacos27Services/audio/WujiAudioAmp.c"
+    if amp_c.is_file():
+        atext = read_text(amp_c)
+        for tok in (
+            "AW_VOL_QUIET      0x15u",
+            "AW_VOL_FLOOR      0x020u",
+            "AW_VOL_QUIET_SAFE 0x80u",
+            "AW_VOL_FLOOR_SAFE 0x08bu",
+            "wuji_audio_prot_enabled",
+            "wuji_audio_amp_bop_target_mask",
+            "wuji_audio_amp_hw_valid_mask",
+            "wuji_audio_amp_hw_vol",
+            "BOP_EN missing in script",
+            "baldur-audio-prot",
+        ):
+            if tok not in atext:
+                errors.append(f"WujiAudioAmp.c missing M13.6 safety token {tok!r}")
+        if "& ~(AW_BOP_EN | AW_TXEN)" in atext:
+            errors.append("WujiAudioAmp.c must preserve factory BOP_EN=1 (must not mask out AW_BOP_EN)")
+
+    audio_cpp = root / "package/BaldurMacos27Services/audio/WujiAudio.cpp"
+    if audio_cpp.is_file():
+        acpp = read_text(audio_cpp)
+        for tok in (
+            "baldur_spk_prot_process_frame",
+            "baldur_spk_prot_stream_reset",
+            "baldur_audio",
+            "bop_hw=",
+            "hw_valid=",
+            "vol_hw=",
+            "wuji_audio_prot_enabled",
+        ):
+            if tok not in acpp:
+                errors.append(f"WujiAudio.cpp missing M13.6 token {tok!r}")
+
+    svc_build = root / "scripts/build-baldur-macos27-services.py"
+    if svc_build.is_file() and "BaldurSpeakerProtect.c" not in read_text(svc_build):
+        errors.append("scripts/build-baldur-macos27-services.py does not compile BaldurSpeakerProtect.c")
+
+    gop_py = root / "scripts/build-baldur-gop-display.py"
+    if gop_py.is_file():
+        gtext = read_text(gop_py)
+        for tok in ("baldur-fb-scale", "RGBLayer_MinScaleFraction", "RGBLayer_MaxScale"):
+            if tok not in gtext:
+                errors.append(f"scripts/build-baldur-gop-display.py missing M13.6 scaling token {tok!r}")
+
+    ext_cpp = root / "package/BaldurGopDisplay/BaldurExtDisplay.cpp"
+    if ext_cpp.is_file():
+        etext = read_text(ext_cpp)
+        for tok in ("IOMFBCompressionSupport", "IOMFBAsyncRGBCompressionSupport"):
+            if tok not in etext:
+                errors.append(f"BaldurExtDisplay.cpp missing M13.6 compression-disable key {tok!r}")
+
+    pop_m = root / "userland/BaldurControl/BaldurPopoverController.m"
+    if pop_m.is_file():
+        mtext = read_text(pop_m)
+        if "box.contentView = content;" in mtext:
+            errors.append("BaldurPopoverController.m must NOT replace box.contentView directly (causes card collapse)")
+        for tok in ("box.titlePosition = NSNoTitle;", "[container addSubview:content];", "updatePreferredContentSize", "720.0"):
+            if tok not in mtext:
+                errors.append(f"BaldurPopoverController.m missing M13.6 layout fix token {tok!r}")
+
+    main_m = root / "userland/BaldurControl/main.m"
+    if main_m.is_file():
+        main_text = read_text(main_m)
+        if "_popover.contentSize" not in main_text:
+            errors.append("userland/BaldurControl/main.m missing _popover.contentSize synchronization")
+
+    print("m13.6: 16K VA align, AW88461 speaker protection + BOP_EN, 1:1 display scaling & BaldurControl checks ran")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
@@ -1369,6 +1489,7 @@ def main() -> None:
     check_m12a_memory_and_storage(root, errors)
     check_m12b_sdam_and_esp(root, errors)
     check_m13_video_vt(root, errors)
+    check_m13_6_ux_fixes(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

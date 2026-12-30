@@ -85,7 +85,7 @@ bool AGXAccelerator::start(IOService *provider)
         "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,WallpaperImageEx,WallpaperAerials,"
         "ControlCenter,MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,"
         "Spotlight,talagentd,iconservicesagent,CoreServicesUIAgent,SecurityAgent,avconferenced,"
-        "MTLCompilerService,System Settings,StorageSettings,StorageSettingsI,GeneralSettings,"
+        "MTLCompilerService,System Settings,Storage,StorageSettings,StorageSettingsI,GeneralSettings,"
         "Sharing,SharingPrefsExte,LocalAuthenticat,Battery,Sound,Displays,com.apple.WebKit,"
         "com.apple.WebKit.GPU,Safari,Preview,QuickLookUISer,VoiceMemos,QuickTime Player,"
         "TextEdit,Terminal";

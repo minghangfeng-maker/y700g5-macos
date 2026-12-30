@@ -630,7 +630,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         if (isReal) snprintf(uuid + 28, 9, "%04X%04X", maker, m->product);
         OSObject *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 0, false, nullptr, nullptr, nullptr, nullptr);
         OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(4), *chromaticity = OSDictionary::withCapacity(3);
-        OSDictionary *white = OSDictionary::withCapacity(3), *transport = OSDictionary::withCapacity(2), *source = OSDictionary::withCapacity(5);
+        OSDictionary *white = OSDictionary::withCapacity(3), *transport = OSDictionary::withCapacity(2), *source = OSDictionary::withCapacity(7);
         OSDictionary *scaling = OSDictionary::withCapacity(2), *layers = OSDictionary::withCapacity(1);
         OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(2);
         bool ok = false;
@@ -662,6 +662,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
                  putString(transport, "Upstream", "DP") && putString(transport, "Downstream", "DP") &&
                  putNumber(source, "MaxSrcBufferWidth", 16384) && putNumber(source, "MaxSrcBufferHeight", 16384) && putNumber(source, "MaxSrcRectWidth", 8192) &&
                  putNumber(source, "MaxSrcRectTotal", 0) && putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0) &&
+                 putNumber(source, "IOMFBCompressionSupport", 0) && putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0) &&
                  putNumber(scaling, "RGBLayer_MinScaleFraction", 1) && putNumber(scaling, "RGBLayer_MaxScale", 1) && putNumber(layers, "MaxNumLayers", 1) &&
                  setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) && setProperty("ColorElements", colors) &&
                  setProperty("TimingElements", timings) && setProperty("IOMFBMaxSrcPixels", source) && setProperty("IOMFBScalingLimits", scaling) &&

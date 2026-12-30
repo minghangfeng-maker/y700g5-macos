@@ -188,6 +188,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (audio_dir / "WujiAudioReach.c", [], True),
         (audio_dir / "WujiAudioI2c.c", [], True),
         (audio_dir / "WujiAudioAmp.c", [], True),
+        (audio_dir / "BaldurSpeakerProtect.c", [], True),
         (audio_dir / "WujiAudioPas.c", [], True),
         (audio_dir / "BaldurMicHw.cpp", [], False),
         (audio_dir / "BaldurMic.c", [], True),

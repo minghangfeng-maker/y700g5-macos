@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol BaldurPopoverDelegate <NSObject>
 - (void)popoverDidRequestRefresh;
 - (void)popoverDidRequestQuit;
+- (void)popoverContentSizeDidChange:(NSSize)size;
 @end
 
 @interface BaldurPopoverController : NSViewController
