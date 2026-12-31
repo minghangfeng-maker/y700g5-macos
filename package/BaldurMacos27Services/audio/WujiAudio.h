@@ -109,7 +109,7 @@ unsigned wuji_audio_amp_power(int phase);
 unsigned wuji_audio_amp_check(void);
 unsigned wuji_audio_amps_up(void);      /* a bit for each not known to be powered down, read back (the machine's sleep) */
 /* Speaker protection policy (boot-arg baldur-audio-prot, default 1):
- *   1: integer fixed-point protection chain in submitRing() (no >>1) + AW88461 VOL 0x020 (3.01 dB).
+ *   1: integer fixed-point protection chain in submitRing() (no >>1, 0 dB makeup) + AW88461 VOL 0x030 (4.50 dB).
  *   0: conservative fallback >>1 (-6.02 dB) + AW88461 VOL 0x08b (unprotected loud mode is forbidden). */
 bool wuji_audio_prot_enabled(void);
 unsigned wuji_audio_amp_present_mask(void);

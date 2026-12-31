@@ -24,10 +24,10 @@
 
 /* Q16 dB parameters (1 dB = 65536) */
 #define DB_FLOOR_Q16    (-120 * 65536)
-#define COMP_THRESH_Q16 (-24 * 65536)
+#define COMP_THRESH_Q16 (-12 * 65536)
 #define COMP_KNEE_Q16   (8 * 65536)
 #define COMP_SLOPE_Q16  39322LL   /* (1 - 1/2.5) * 65536 = 0.6 * 65536 */
-#define COMP_MAKEUP_Q16 (8 * 65536)
+#define COMP_MAKEUP_Q16 (0 * 65536)
 
 #define CAP_THRESH_Q16  (-14 * 65536)
 #define CAP_KNEE_Q16    (3 * 65536)
@@ -348,7 +348,7 @@ baldur_spk_prot_process_frame(BaldurSpkProt *p, int32_t *l, int32_t *r)
     int64_t yl = baldur_spk_hpf_step(&p->hpf[0], in_l * 256LL);
     int64_t yr = baldur_spk_hpf_step(&p->hpf[1], in_r * 256LL);
 
-    /* Stage 2: Gentle stereo-linked compressor (2.5:1 @ -24 dBFS, knee 8 dB, +8 dB makeup).
+    /* Stage 2: Gentle stereo-linked compressor (2.5:1 @ -12 dBFS, knee 8 dB, 0 dB makeup).
      * Track L and R RMS power independently and drive stereo-linked GR from max(L, R) so a
      * mono full-scale channel gets the same thermal limiting as stereo without crosstalk. */
     {

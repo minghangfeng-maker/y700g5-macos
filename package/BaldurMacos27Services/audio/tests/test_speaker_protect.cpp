@@ -92,8 +92,9 @@ void testFullChain50HzAttenuation() {
     std::printf("Full chain @ -30 dBFS peak: 50Hz=%.2f dBFS, 1kHz=%.2f dBFS, diff=%.2f dB\n",
                 out50, out1k, diff);
     CHECK(diff < -14.0, "50 Hz must be strongly attenuated (>=14 dB below 1 kHz) through full chain");
-    // Quiet 1 kHz (-30 dBFS peak = -33 dBFS RMS) should get +8 dB makeup (~ -25 dBFS RMS).
-    CHECK(out1k > -26.5 && out1k < -23.5, "Quiet 1 kHz should receive ~+8 dB gentle makeup lift");
+    // Quiet 1 kHz (-30 dBFS peak = -33 dBFS RMS) must stay transparent (unity gain, 0 dB makeup)
+    // so low macOS volume steps remain gentle and linear.
+    CHECK(out1k > -34.0 && out1k < -32.0, "Quiet 1 kHz should stay near unity gain (~-33 dBFS RMS, 0 dB makeup)");
 }
 
 // 3. Sustained 1 kHz full-scale sine: steady-state RMS capped (~-13.3 dBFS) and peak <= -1 dBFS.

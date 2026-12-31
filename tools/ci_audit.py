@@ -1467,8 +1467,8 @@ def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
     if amp_c.is_file():
         atext = read_text(amp_c)
         for tok in (
-            "AW_VOL_QUIET      0x15u",
-            "AW_VOL_FLOOR      0x020u",
+            "AW_VOL_QUIET      0x25u",
+            "AW_VOL_FLOOR      0x030u",
             "AW_VOL_QUIET_SAFE 0x80u",
             "AW_VOL_FLOOR_SAFE 0x08bu",
             "wuji_audio_prot_enabled",

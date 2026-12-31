@@ -29,8 +29,8 @@
  *     (0x04 bit 12, Battery Brown Out Protection) is preserved from the factory Music script (1), never cleared back to reset default 0.
  *   - I2STXEN stays off: the amplifiers never drive SD0.
  *   - VOL is loaded as 1023 (mute) and ramps, after HMUTE = 0, to:
- *       * baldur-audio-prot=1 (default): script VOL (0x00b) + AW_VOL_QUIET (0x15) = 0x020 (3.01 dB, >= AW_VOL_FLOOR 0x020,
- *         paired with the integer fixed-point HPF+Comp+RMS-Cap+Limiter chain in WujiAudio.cpp submitRing()).
+ *       * baldur-audio-prot=1 (default): script VOL (0x00b) + AW_VOL_QUIET (0x25) = 0x030 (4.50 dB, >= AW_VOL_FLOOR 0x030,
+ *         paired with the integer fixed-point HPF+Comp(0dB makeup)+RMS-Cap+Limiter chain in WujiAudio.cpp submitRing()).
  *       * baldur-audio-prot=0 (fallback): script VOL (0x00b) + AW_VOL_QUIET_SAFE (0x80) = 0x08b (>= AW_VOL_FLOOR_SAFE 0x08b,
  *         paired with submitRing() >> 1). Unprotected loud mode is structurally disallowed.
  *   - A failed configuration write (the soft reset is judged by the re-read of 0x00 and 0x04) or a read-back that differs in a
@@ -69,8 +69,8 @@
 #define AW_CCO_MUX   (1u << 13)
 #define AW_VOL       0x3ffu
 #define AW_VOL_STEP  64u        /* Awinic's fade step (~6 dB) */
-#define AW_VOL_QUIET      0x15u   /* protected mode: 21 steps above acf 0x00b -> 0x020 (3.01 dB, Linux SPEAKER_ATTEN_PROTECTED) */
-#define AW_VOL_FLOOR      0x020u  /* hard minimum attenuation when DSP protection is active (~2 dB below Android 0x00b) */
+#define AW_VOL_QUIET      0x25u   /* protected mode: 37 steps above acf 0x00b -> 0x030 (4.50 dB, balanced curve w/ 0 dB makeup) */
+#define AW_VOL_FLOOR      0x030u  /* hard minimum attenuation when DSP protection is active (4.50 dB) */
 #define AW_VOL_QUIET_SAFE 0x80u   /* unprotected fallback (baldur-audio-prot=0): 12 dB below acf -> 0x08b */
 #define AW_VOL_FLOOR_SAFE 0x08bu  /* hard minimum attenuation when DSP protection is disabled (matches 0x00b + 0x80) */
 #define AW_PLL_OK    0x0011u    /* CLKS | PLLS (AW_IIS_CHECK) */
@@ -97,7 +97,7 @@ typedef struct {
 	uint16_t n;
 	uint16_t idle;      /* the script's SYSCTRL with AW_IDLE: written when a read-modify-write of SYSCTRL cannot read */
 	uint16_t ctrl2;     /* the script's SYSCTRL2 without VOL */
-	uint16_t vol;       /* playing VOL: 0x020 when baldur-audio-prot=1, 0x08b when 0 */
+	uint16_t vol;       /* playing VOL: 0x030 when baldur-audio-prot=1, 0x08b when 0 */
 	uint8_t state;      /* WUJI_AMP_*: 0 nothing done, LOAD idle (powered down, muted), ON (muted), UNMUTE */
 	uint8_t dither;     /* the script sets DITHER_EN */
 	uint8_t bop_en;     /* 1 if factory script enables BOP_EN (SYSCTRL bit 12) */
@@ -420,7 +420,7 @@ wuji_audio_amp_load(void)
 			if (!find(fresh, AW_SYSCTRL, &ctrl) || !find(fresh, AW_SYSCTRL2, &ctrl2)) {
 				err = EINVAL;
 			} else if (prot && (ctrl & AW_BOP_EN) == 0) {
-				/* Protected loud mode (0x020) structurally requires factory BOP_EN=1. */
+				/* Protected loud mode (0x030) structurally requires factory BOP_EN=1. */
 				WUJI_LOG("audio amp %#x: script %s: BOP_EN missing in script (sysctrl %#06x), refusing loud mode\n",
 				    wa_addr[i], name, ctrl);
 				err = EINVAL;
