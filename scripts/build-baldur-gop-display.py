@@ -23,11 +23,14 @@ baldur-live-log keeps its console and nothing else changes.
 """
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from baldur_archive_util import (  # noqa: E402
@@ -1357,6 +1360,53 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     return text
 
 
+def stage_pinned_gop_source(gop_dir: Path, expected_gop: str, output: Path) -> Path:
+    """Return a directory containing the exact pinned GopFramebuffer tree.
+
+    `unixnu fetch` and `unixnu build kernel` invoke `git submodule update`, which
+    resets the live `drivers/GopFramebuffer` checkout back to UniXNU's gitlink.
+    When HEAD differs from `expected_gop`, export the pinned commit directly from
+    the submodule object store via `git archive` instead of mutating the checkout.
+    """
+    if revision(gop_dir) == expected_gop:
+        return gop_dir
+    probe = subprocess.run(
+        ['git', '-C', str(gop_dir), 'cat-file', '-e', f'{expected_gop}^{{commit}}'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise SystemExit(
+            f'drivers/GopFramebuffer commit {expected_gop} not present in {gop_dir}; '
+            f'run: git -C {gop_dir} fetch --depth 1 origin {expected_gop}'
+        )
+    staged = output / 'gop-pinned-src'
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True, exist_ok=True)
+    raw_tar = subprocess.check_output(
+        ['git', '-C', str(gop_dir), 'archive', '--format=tar', expected_gop]
+    )
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode='r:') as tf:
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or '..' in rel.parts:
+                raise SystemExit(f'Unsafe path in pinned GopFramebuffer archive: {member.name}')
+            if member.isdir():
+                (staged / rel).mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                dest = staged / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    raise SystemExit(f'Failed to extract {member.name} from pinned GopFramebuffer archive')
+                dest.write_bytes(src_f.read())
+            else:
+                raise SystemExit(f'Unsupported entry type in pinned GopFramebuffer archive: {member.name}')
+    return staged
+
+
 def main():
     device, tree, framework, lock = resolve_context()
     if revision(framework) != lock['unixnu']['commit']:
@@ -1364,12 +1414,6 @@ def main():
 
     gop_dir = framework / 'drivers/GopFramebuffer'
     expected_gop = (lock.get('gopframebuffer') or {}).get('commit') or '53f49cd506aa8e07adcfda22a620a2c70671e5b6'
-    got_gop = revision(gop_dir)
-    if got_gop != expected_gop:
-        raise SystemExit(
-            f'drivers/GopFramebuffer revision {got_gop} != pinned {expected_gop}; '
-            'check out the pinned GopFramebuffer commit before native build'
-        )
 
     records = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp_record_path = records / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
@@ -1402,13 +1446,15 @@ def main():
     archive = output / 'libBaldurGopDisplay.a'
     archive.unlink(missing_ok=True)
 
+    gop_src = stage_pinned_gop_source(gop_dir, expected_gop, output)
+
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
     generate_ext_abi_header(output / 'OriginalExtFramebufferABI.h', abi)
     gen_display = output / DISPLAY_SOURCE
-    gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
+    gen_display.write_text(transform_display(gop_src / DISPLAY_SOURCE))
     ext_display = device / 'package/BaldurGopDisplay/BaldurExtDisplay.cpp'
 
-    includes = [output, gop_dir, device / 'package/BaldurGopDisplay',
+    includes = [output, gop_src, device / 'package/BaldurGopDisplay',
                 device / 'package/BaldurA840/vendor',
                 device / 'package/BaldurMacos27Services/dp',
                 device / 'package/BaldurMacos27Services/pmic',

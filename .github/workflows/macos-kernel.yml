@@ -119,10 +119,11 @@ jobs:
             drivers/VirtioMmioBlock drivers/RamBlock \
             drivers/AppleKeyStoreState drivers/SoftwareAES \
             drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal
-          # Pin GopFramebuffer to the verified DPU13/Route-A baseline (53f49cd5) so
-          # upstream Sheng multi-layer rewrites do not shift NativeLegacyDisplay anchors.
+          # Pin GopFramebuffer to the verified DPU13/Route-A baseline (53f49cd5) in the
+          # submodule object store so build-baldur-gop-display.py can archive it cleanly
+          # even after `unixnu fetch`/`build` runs `git submodule update`.
           git -C .work/UniXNU/drivers/GopFramebuffer fetch --depth 1 origin 53f49cd506aa8e07adcfda22a620a2c70671e5b6
-          git -C .work/UniXNU/drivers/GopFramebuffer checkout --detach 53f49cd506aa8e07adcfda22a620a2c70671e5b6
+          git -C .work/UniXNU/drivers/GopFramebuffer update-ref refs/baldur-pinned-gop 53f49cd506aa8e07adcfda22a620a2c70671e5b6
 
       - name: Compute content-addressed XNU cache keys
         id: cache-key
