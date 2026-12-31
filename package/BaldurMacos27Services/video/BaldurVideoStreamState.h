@@ -78,9 +78,14 @@ struct Record {
 };
 
 inline bool exitEmit(Record &f, bool tiles, bool invalidated) {
+  (void)invalidated;
   if (f.phase == Phase::Free) return false;
   if (tiles) return f.completion.claimEmit();
-  return !invalidated && f.phase != Phase::Emitted && f.completion.needsErrorEmit();
+  // Always emit an error/dropped Demt for every admitted async frame on worker exit,
+  // INCLUDING during dinv (invalidated=true). Apple's RemoteVideoDecoder_Invalidate
+  // blocks forever in FigSemaphoreWaitRelative until every admitted async frame
+  // receives its output callback before dinv returns.
+  return f.phase != Phase::Emitted && f.completion.needsErrorEmit() && f.completion.claimEmit();
 }
 
 inline void completeHeldReply(Record &f, const HeldReplyPlan &plan, bool sent) {

@@ -709,10 +709,11 @@ void worker(void *arg, wait_result_t) {
   }
   IOLockLock(s->lock); const bool invalidated = s->invalidating; s->stopping = true; s->guest.cancel();
   const bool finish = s->finishWanted; const uint64_t finishID = s->finishRequest; s->finishWanted = false;
-  if (!invalidated && s->current && !s->currentAccepted && !s->currentEmitted) {
+  if (s->current && !s->currentAccepted && !s->currentEmitted) {
     uint8_t b[160]; Writer w(b, sizeof b); w.header(cc("Demt"), FlagHostRequest, s->uuid, s->nextRequest++);
     w.s64(cc(",frm"), int64_t(s->currentToken)); w.s32(cc(",err"), kDecodeError); w.u32(cc(",inf"), 3);
     IOLockUnlock(s->lock); send(s->client, w, b); IOLockLock(s->lock);
+    s->currentEmitted = true;
   }
   if (s->tiles) for (unsigned i = 0; i < baldurvideo::stream::Credits; ++i)
     if (baldurvideo::stream::exitEmit(s->frames.frames[i], true, invalidated)) {
@@ -733,7 +734,7 @@ void worker(void *arg, wait_result_t) {
     baldurvideo::stream::completeHeldReply(s->frames.frames[i], plan, sent);
   }
   contract::RejectedFrame rejection;
-  while (s->rejected.pop(rejection)) if (!invalidated) {
+  while (s->rejected.pop(rejection)) {
     uint8_t b[160]; Writer w(b, sizeof b); w.header(cc("Demt"), FlagHostRequest, s->uuid, s->nextRequest++);
     w.s64(cc(",frm"), rejection.token); w.s32(cc(",err"), kDecodeError); w.u32(cc(",inf"), 3);
     IOLockUnlock(s->lock); send(s->client, w, b); IOLockLock(s->lock);

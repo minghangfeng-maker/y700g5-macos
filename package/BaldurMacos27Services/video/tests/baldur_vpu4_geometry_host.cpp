@@ -22,6 +22,7 @@
 #include "../BaldurVideoHfi.h"
 #include "../BaldurVideoGeometry.h"
 #include "../BaldurVideoBuffers.h"
+#include "../BaldurVideoStreamState.h"
 #include "../BaldurVideoSmmuPool.h"
 #include "../BaldurVideoZeroCopy.h"
 #include "../BaldurVideoStreamState.h"
@@ -971,6 +972,53 @@ static void testVtWireMessages() {
          maxTdsrSize, maxSharedPlistTdsrSize, kReqBytes, kQueueBytes);
 }
 
+static void testStreamInvalidateExitEmit() {
+  using namespace baldurvideo::stream;
+  // 1. Admitted async video frame in flight when dinv (invalidated=true) arrives:
+  //    must emit error/dropped Demt exactly once so RemoteVideoDecoder_Invalidate
+  //    does not deadlock in FigSemaphoreWaitRelative.
+  Record f1{};
+  f1.token = 42u;
+  f1.flags = 1u;
+  f1.phase = Phase::Submitted;
+  f1.completion.begin(1u, 100u, 1000u);
+  assert(exitEmit(f1, false, true));
+  assert(!exitEmit(f1, false, true)); // claimEmit enforces exactly-once
+
+  // 2. Held (un-admitted) async video frame resolved via heldCleanupPlan(invalidated=true):
+  //    dfrm itself replies with error and completeHeldReply marks Phase::Emitted -> no duplicate Demt.
+  Record f2{};
+  f2.token = 43u;
+  f2.flags = 1u;
+  f2.phase = Phase::Admitting;
+  f2.completion.begin(1u, 101u, 1000u);
+  const auto plan = heldCleanupPlan(true, -12911);
+  assert(!plan.admit && plan.error == -12911);
+  completeHeldReply(f2, plan, true);
+  assert(f2.phase == Phase::Emitted);
+  assert(!exitEmit(f2, false, true));
+
+  // 3. Already-emitted async video frame -> no duplicate Demt.
+  Record f3{};
+  f3.token = 44u;
+  f3.flags = 1u;
+  f3.phase = Phase::Emitted;
+  f3.completion.begin(1u, 102u, 1000u);
+  assert(f3.completion.claimEmit());
+  f3.completion.sent(true);
+  assert(!exitEmit(f3, false, true));
+
+  // 4. Synchronous frame -> handled by syncReply, never Demt.
+  Record f4{};
+  f4.token = 45u;
+  f4.flags = 0u;
+  f4.phase = Phase::SyncQueued;
+  f4.completion.begin(0u, 103u, 1000u);
+  assert(!exitEmit(f4, false, true));
+
+  printf("[PASS] BaldurVideoStreamState dinv exitEmit (no RemoteVideoDecoder_Invalidate deadlock)\n");
+}
+
 int main() {
   testCaps();
   testVpu4Geometry();
@@ -979,6 +1027,7 @@ int main() {
   testSmmuPoolAndZeroCopy();
   testChunkedArenaMappingAndRollback();
   testVtWireMessages();
+  testStreamInvalidateExitEmit();
   printf("ALL BALDUR VPU 4.0 HOST TESTS PASSED!\n");
   return 0;
 }
