@@ -94,9 +94,15 @@ def _extract_whole_dev(entities: list[dict], context: str) -> str:
 
 
 def _detach_owned_devices(devs: set[str], before_devs: set[str]) -> list[tuple[str, str]]:
-    """Unmount and force-detach only newly attached whole-disk devices not in before_devs."""
+    """Unmount and force-detach only newly attached whole-disk devices not in before_devs.
+
+    APFS DMG attachments expose both the backing disk (e.g. /dev/disk7) and a synthesized
+    APFS container (e.g. /dev/disk8); detaching in reverse order and treating an already-gone
+    device ("No such file or directory" / absent from `hdiutil info`) as cleanly detached
+    prevents false failures when detaching the backing disk destroys the synthesized child.
+    """
     failed: list[tuple[str, str]] = []
-    for dev in sorted(devs - before_devs):
+    for dev in sorted(devs - before_devs, reverse=True):
         subprocess.run(
             ["diskutil", "unmountDisk", "force", dev],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -106,7 +112,18 @@ def _detach_owned_devices(devs: set[str], before_devs: set[str]) -> list[tuple[s
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
         )
         if res.returncode != 0:
-            failed.append((dev, (res.stdout or "").strip()))
+            msg = (res.stdout or "").strip()
+            if "no such file or directory" in msg.lower():
+                continue
+            try:
+                still_present = _attached_whole_devs(
+                    plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+                )
+                if dev not in still_present:
+                    continue
+            except Exception:
+                pass
+            failed.append((dev, msg))
     return failed
 
 
