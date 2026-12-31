@@ -67,6 +67,9 @@ extern "C" {
 void wuji_extdisp_static_init(void) __asm__("__GLOBAL__sub_I_BaldurExtDisplay.cpp");
 void wuji_extdisp_start(void);                   // LegacyDisplayProbe.cpp, once, after the built-in display
 void wuji_extdisp_windowserver_exit(void);       // the kernel, for every exit of a process of that name
+void baldur_ext_power_transition(bool on);
+void baldur_ext_plugged_notify(void);
+void baldur_on_extdisp_gone(void);
 uint64_t mach_continuous_time(void);
 kern_return_t thread_terminate(thread_t);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -125,6 +128,20 @@ WujiExtDisplay *gExt;
 ext_ctl gCtl;
 Monitor gMonitor;                                // of the EXT_REAL asked for last; plug() takes it over
 bool gRepaint;                                   // the monitor's scanout is a new one
+bool gUnplugModeSwitch;                          // next unplug is a DP mode renegotiation, not physical disconnect
+volatile uint32_t gExtPlugged;                   // lock-free mirror of (gCtl.now == EXT_REAL && gCtl.want == EXT_REAL)
+volatile uint32_t gExtModeSwitching;             // lock-free flag: DP mode-switch renegotiation in progress
+volatile uint64_t gExtModeSwitchDeadline;        // mach_absolute_time() upper bound for mode-switch hold
+constexpr uint32_t kModeSwitchTimeoutMs = 10000u;
+void syncExtPluggedLocked() {
+    const bool in = (gCtl.now == EXT_REAL && gCtl.want == EXT_REAL);
+    __atomic_store_n(&gExtPlugged, in ? 1u : 0u, __ATOMIC_RELEASE);
+}
+void clearModeSwitchLocked() {
+    gUnplugModeSwitch = false;
+    __atomic_store_n(&gExtModeSwitching, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gExtModeSwitchDeadline, 0u, __ATOMIC_RELEASE);
+}
 // Of one connection, the one that is or the last one. A frame received ends as one of copied, same, dropped and cut (it still waited at the
 // unplug or at a change of the mode); lost: those that did not, known once the queue is empty. missed: never received, begun before the plug or that
 // change, or sent after the unplug. overrun: how often there were more frames in the queue than are kept track of. Only cut and missed may be other
@@ -523,6 +540,12 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         if (!++connection) ++connection;
         stat([this](Stat &s) { s = { .size = s.size, .mode = mode, .connection = connection, .buffers = 2 }; });   // here only: the queue is empty, and nothing was taken before
         native_legacy_set_refresh_properties(this);
+        if (to == EXT_REAL) {
+            /* Publish plugged state & wake PM coordinator BEFORE macOS hotplug notification
+             * so external power callbacks observe plugged==true immediately. */
+            __atomic_store_n(&gExtPlugged, 1u, __ATOMIC_RELEASE);
+            baldur_ext_plugged_notify();
+        }
         native_legacy_hotplug_notify(this, 1);
         arm();
         WUJI_LOG("wuji dp: %u x %u plugged in\n", m->w, m->h);
@@ -561,7 +584,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         return setProperty("DisplayWidth", m->w, 32) && setProperty("DisplayHeight", m->h, 32) &&
                setProperty("DPTimingModeId", kTimingID + (mode ? mode : EXT_1080P) + (mode == EXT_REAL ? k : 0), 32);
     }
-    void unplug() {
+    void unplug(bool isModeSwitch = false) {
         drains = 0;
         if (!mode) { drain(); return; }
         mode = EXT_OFF;
@@ -573,8 +596,14 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         native_legacy_hotplug_notify(this, 0);
         memoryDown();
         const Stat s = statNow();
-        WUJI_LOG("wuji dp: unplugged after %u frames: %u copied, %u the same, %u dropped, %u cut off, %u lost; %u missed, %u refused, %u overruns; at most %u us at a time, %u times over a refresh\n",
+        WUJI_LOG("wuji dp: unplugged (%s) after %u frames: %u copied, %u the same, %u dropped, %u cut off, %u lost; %u missed, %u refused, %u overruns; at most %u us at a time, %u times over a refresh\n",
+                 isModeSwitch ? "mode-switch" : "gone",
                  s.received, s.copied, s.same, s.dropped, s.cut, s.lost, s.missed, s.refused, s.overrun, s.gateUs, s.gateOver);
+        __atomic_store_n(&gExtPlugged, 0u, __ATOMIC_RELEASE);
+        baldur_ext_plugged_notify();
+        if (!isModeSwitch) {
+            baldur_on_extdisp_gone();
+        }
     }
     void serve() {
         uint32_t to;
@@ -582,12 +611,34 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         IOLockLock(gLock);
         if (gRepaint) { gRepaint = false; repaint = shown && mode == EXT_REAL; }
         while (gExt == this && ext_next(&gCtl, &to)) {
+            const bool modeSwitch = (!to && gUnplugModeSwitch && gCtl.why == EXT_OPEN);
+            gUnplugModeSwitch = false;
             IOLockUnlock(gLock);
             int error = 0;
-            if (to) error = plug(to); else unplug();
+            if (to) error = plug(to); else unplug(modeSwitch);
             if (error) WUJI_LOG("wuji dp: %u not plugged in: error %d\n", to, error);
             IOLockLock(gLock);
             ext_did(&gCtl, to, error);
+            syncExtPluggedLocked();
+            bool replugFailedFromModeSwitch = false;
+            if (to != EXT_OFF) {
+                /* Re-plug finished (success already set gExtPlugged=1 above so there is zero gap;
+                 * failure drops modeSwitch and triggers L5 failsafe immediately). */
+                const bool wasModeSwitching =
+                    (__atomic_load_n(&gExtModeSwitching, __ATOMIC_ACQUIRE) != 0u);
+                clearModeSwitchLocked();
+                if (error != 0 && wasModeSwitching) {
+                    replugFailedFromModeSwitch = true;
+                }
+            } else if (!modeSwitch) {
+                clearModeSwitchLocked();
+            }
+            IOLockUnlock(gLock);
+            baldur_ext_plugged_notify();
+            if (replugFailedFromModeSwitch) {
+                baldur_on_extdisp_gone();
+            }
+            IOLockLock(gLock);
         }
         IOLockWakeup(gLock, &gCtl, false);
         IOLockUnlock(gLock);
@@ -752,6 +803,7 @@ public:
             if (gExt == this) {
                 gExt = nullptr;                  // nobody rings any more
                 ext_gone(&gCtl);
+                syncExtPluggedLocked();
                 IOLockWakeup(gLock, &gCtl, false);
             }
             IOLockUnlock(gLock);
@@ -779,7 +831,12 @@ public:
     // As it is in the original; the build has no other name for this slot and newUserClient's, which NativeLegacyDisplay overrides.
     void free() override { native_legacy_parent_free(this); }
     IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
-        return ordinal > 1 ? kIOReturnUnsupported : native_legacy_parent_set_power_state(this, ordinal, device);
+        if (ordinal > 1) return kIOReturnUnsupported;
+        const IOReturn rc = native_legacy_parent_set_power_state(this, ordinal, device);
+        if (rc == kIOReturnSuccess) {
+            baldur_ext_power_transition(ordinal != 0);
+        }
+        return rc;
     }
     void registerService(IOOptionBits options = 0) override {
         native_legacy_set_refresh_properties(this);
@@ -975,13 +1032,19 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn swapSetColorMatrix(void *, uint32_t, uint32_t) override { return kIOReturnSuccess; }
+    // Owned slot 479 override: tracks external display power transitions via applyStateRequest
+    // in addition to IOService::setPowerState (adopted via baldur_ext_owned_slots).
+    int applyStateRequest(OriginalLegacyStateRequest *request, bool poweredState) override {
+        const int rc = native_legacy_parent_apply_state_request(this, request, poweredState);
+        if (rc == 0 && request && !request->skipPowered) {
+            baldur_ext_power_transition(request->powered != 0);
+        }
+        return rc;
+    }
     // Unowned legacy slots: concrete guards so IOMobileFramebufferLegacy stays pure virtual;
     // native_baldur_ext_adopt() replaces every unowned slot with the live family entry at boot.
     void completeCurrentSwap() override { native_legacy_parent_complete_current_swap(this); }
     void create_default_fb_surface() override { native_legacy_parent_create_default_surface(this); }
-    int applyStateRequest(OriginalLegacyStateRequest *request, bool poweredState) override {
-        return native_legacy_parent_apply_state_request(this, request, poweredState);
-    }
 #define BALDUR_EXT_LEAF(n) __attribute__((noreturn)) void opaque##n() override { panic("BALDUR ExtDisplay: unowned slot %u", (unsigned)(n)); }
     BALDUR_EXT_LEAVES(BALDUR_EXT_LEAF)
 #undef BALDUR_EXT_LEAF
@@ -1008,13 +1071,32 @@ IOReturn extDisplayArea(WujiExtDisplay *me, float *area) {
 }
 
 namespace {
-int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr) {
+int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr, bool modeSwitch = false) {
     uint64_t deadline;
     clock_interval_to_deadline(kWaitMs, NSEC_PER_MSEC, &deadline);
     uint32_t ticket = 0;
     IOLockLock(gLock);
     int error = to && wuji_sleep_holds() ? EBUSY : !gExt ? ENXIO : to == EXT_REAL && gCtl.now == EXT_REAL ? EBUSY : ext_ask(&gCtl, to, &ticket);
+    bool notifyPm = false;
     if (!error) {
+        if (!to) {
+            /* Real unplug overrides any pending mode-switch hint.
+             * For mode-switch, arm gExtModeSwitching BEFORE syncExtPluggedLocked() clears gExtPlugged
+             * so (gExtPlugged || gExtModeSwitching) never glitches to 0 during renegotiation. */
+            if (!modeSwitch) {
+                clearModeSwitchLocked();
+            } else {
+                uint64_t msDeadline = 0;
+                clock_interval_to_deadline(kModeSwitchTimeoutMs, NSEC_PER_MSEC, &msDeadline);
+                __atomic_store_n(&gExtModeSwitchDeadline, msDeadline, __ATOMIC_RELEASE);
+                __atomic_store_n(&gExtModeSwitching, 1u, __ATOMIC_RELEASE);
+                gUnplugModeSwitch = true;
+            }
+            syncExtPluggedLocked();
+            notifyPm = true;
+        } else {
+            gUnplugModeSwitch = false;
+        }
         if (monitor) {
             gMonitor.modes = monitor->modes;
             gMonitor.now = monitor->now;
@@ -1027,8 +1109,15 @@ int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr) {
             if (late) { ext_leave(&gCtl, to); error = ETIMEDOUT; break; }
             late = IOLockSleepDeadline(gLock, &gCtl, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
         }
+        if (error && !to && modeSwitch) {
+            /* Mode-switch unplug failed/timed out: do not leave mode-switch eligibility latched. */
+            clearModeSwitchLocked();
+            syncExtPluggedLocked();
+            notifyPm = true;
+        }
     }
     IOLockUnlock(gLock);
+    if (notifyPm) baldur_ext_plugged_notify();
     if (error) WUJI_LOG("wuji dp: %u: error %d\n", to, error);
     return error;
 }
@@ -1062,26 +1151,69 @@ void wuji_extdisp_windowserver_exit(void) {
     if (!gLock) return;                          // no wuji-dp; set long before the first process
     IOLockLock(gLock);
     const bool locked = gExt && ext_lock_out(&gCtl, EXT_WINDOWSERVER);
+    const bool wasSwitching = (__atomic_load_n(&gExtModeSwitching, __ATOMIC_ACQUIRE) != 0u);
+    clearModeSwitchLocked();
+    syncExtPluggedLocked();
     if (locked) gExt->ring();
     IOLockUnlock(gLock);
+    baldur_ext_plugged_notify();
+    if (wasSwitching) baldur_on_extdisp_gone();
     if (locked) WUJI_LOG("wuji dp: WindowServer exited with the display plugged in: out, until the next boot\n");
 }
 
 int wuji_extdisp_plug(const struct wuji_ext_monitor *m) {
     if (!m->modes || m->modes > WUJI_EXT_MODES || m->now >= m->modes || (m->edid_bytes != 128 && m->edid_bytes != 256)) return EINVAL;
-    return extAsk(EXT_REAL, m);
+    return extAsk(EXT_REAL, m, false);
 }
 int wuji_extdisp_unplug(void) {
     IOLockLock(gLock);
     const bool ours = gCtl.now == EXT_REAL || gCtl.want == EXT_REAL || gCtl.plugging == EXT_REAL;
+    const bool wasSwitching = !ours && (__atomic_load_n(&gExtModeSwitching, __ATOMIC_ACQUIRE) != 0u);
+    if (!ours) {
+        clearModeSwitchLocked();
+        syncExtPluggedLocked();
+    }
     IOLockUnlock(gLock);
-    return ours ? extAsk(EXT_OFF) : 0;
+    if (ours) return extAsk(EXT_OFF, nullptr, false);
+    if (wasSwitching) {
+        baldur_ext_plugged_notify();
+        baldur_on_extdisp_gone();
+    }
+    return 0;
+}
+int wuji_extdisp_unplug_mode_switch(void) {
+    IOLockLock(gLock);
+    const bool ours = gCtl.now == EXT_REAL || gCtl.want == EXT_REAL || gCtl.plugging == EXT_REAL;
+    IOLockUnlock(gLock);
+    return ours ? extAsk(EXT_OFF, nullptr, true) : 0;
+}
+void wuji_extdisp_clear_mode_switch(void) {
+    if (gLock) {
+        IOLockLock(gLock);
+        clearModeSwitchLocked();
+        IOLockUnlock(gLock);
+    } else {
+        __atomic_store_n(&gExtModeSwitching, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gExtModeSwitchDeadline, 0u, __ATOMIC_RELEASE);
+    }
+}
+void wuji_extdisp_abort_mode_switch(void) {
+    wuji_extdisp_clear_mode_switch();
+    baldur_ext_plugged_notify();
+    baldur_on_extdisp_gone();
+}
+bool wuji_extdisp_mode_switching(void) {
+    if (__atomic_load_n(&gExtModeSwitching, __ATOMIC_ACQUIRE) == 0u) return false;
+    const uint64_t deadline = __atomic_load_n(&gExtModeSwitchDeadline, __ATOMIC_ACQUIRE);
+    if (deadline != 0u && mach_absolute_time() >= deadline) {
+        __atomic_store_n(&gExtModeSwitching, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gExtModeSwitchDeadline, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
 }
 bool wuji_extdisp_plugged(void) {
-    IOLockLock(gLock);
-    const bool in = gCtl.now == EXT_REAL && gCtl.want == EXT_REAL;
-    IOLockUnlock(gLock);
-    return in;
+    return __atomic_load_n(&gExtPlugged, __ATOMIC_ACQUIRE) != 0u;
 }
 uint32_t wuji_extdisp_refused(void) { return statNow().inRow; }
 void wuji_extdisp_repaint(void) {

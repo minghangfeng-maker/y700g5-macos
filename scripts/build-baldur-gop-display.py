@@ -185,7 +185,7 @@ EXT_EXTRA_METHODS = {
     'protectionBits': (367, 'uint64_t protectionBits()', 'opaque367_159458'),
     'finfoSupportIOSharedQueue': (461, 'bool finfoSupportIOSharedQueue()', 'opaque461_202156'),
 }
-EXT_UNOWNED_METHODS = {'completeCurrentSwap', 'create_default_fb_surface', 'applyStateRequest'}
+EXT_UNOWNED_METHODS = {'completeCurrentSwap', 'create_default_fb_surface'}
 EXT_IOSERVICE_SLOTS = ('probe', 'start', 'stop', 'free', 'setPowerState', 'newUserClient', 'registerService')
 
 

@@ -30,7 +30,7 @@ void native_legacy_gpu_complete(void *display, int status);
 uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 boolean_t preemption_enabled(void);
-bool baldur_display_is_on(void);
+bool baldur_internal_display_is_on(void);
 /* Optional per-surface GPU write wait overridden strongly by libBaldurTurnipGpu.a.
  * Returns -1 when absent (BaldurA840), 0 when GPU writes to memory are done, else errno. */
 __attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uint64_t timeout_ns) {
@@ -178,7 +178,7 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              "rej=%llu/%llu/%llu/%llu/%llu/%llu nf=%llu "
              "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u,rc=%d,hw=%x->%x,i=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
-             baldur_display_is_on() ? 1u : 0u,
+             baldur_internal_display_is_on() ? 1u : 0u,
              baldur_dpu_ready() ? 1 : 0, baldur_dpu_on_panel() ? 1 : 0,
              g.panelW, g.panelH,
              (unsigned long long)c[0], (unsigned long long)c[1],
@@ -404,7 +404,7 @@ void present(const Frame &f) {
 void worker(void *, wait_result_t) {
     IOLockLock(g.lock);
     for (;;) {
-        if (!baldur_display_is_on()) {
+        if (!baldur_internal_display_is_on()) {
             Frame dropped = {};
             bool hadPending = false;
             if (g.pending) {
@@ -426,7 +426,7 @@ void worker(void *, wait_result_t) {
                 if (dropped.memory) dropped.memory->release();
             }
             IOLockLock(g.lock);
-            if (!baldur_display_is_on()) {
+            if (!baldur_internal_display_is_on()) {
                 IOLockSleep(g.lock, &g.frame, THREAD_UNINT);
             }
             continue;
@@ -498,7 +498,7 @@ extern "C" void baldur_dpu_start(void) {
 
 extern "C" void baldur_dpu_note_prepare(void) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        !baldur_display_is_on() ||
+        !baldur_internal_display_is_on() ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
         return;
     }
@@ -561,7 +561,7 @@ extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint
         __atomic_fetch_add(&g.rej[0], 1u, __ATOMIC_RELAXED);
         return false;
     }
-    if (!baldur_display_is_on()) {
+    if (!baldur_internal_display_is_on()) {
         __atomic_fetch_add(&g.rej[1], 1u, __ATOMIC_RELAXED);
         return false;
     }
@@ -611,7 +611,7 @@ extern "C" bool baldur_dpu_cursor_offer(IOMemoryDescriptor *memory, uint32_t str
                                         int32_t panel_x, int32_t panel_y,
                                         uint32_t w, uint32_t h) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
-        !baldur_display_is_on() ||
+        !baldur_internal_display_is_on() ||
         !g.cursorEnabled || !baldur_dpu_cursor_capable() ||
         !memory || !g.cursorLock || !g.cursorPages ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {

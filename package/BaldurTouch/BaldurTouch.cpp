@@ -39,13 +39,20 @@
 
 extern "C" bool sm8850_apps_smmu_lock(void);
 extern "C" void sm8850_apps_smmu_unlock(void);
+extern "C" bool baldur_ext_display_active(void) __attribute__((weak_import));
+extern "C" bool baldur_backlight_is_dark(void) __attribute__((weak_import));
+extern "C" void baldur_touch_force_enable(void);
 
 SYSCTL_DECL(_kern);
 
 namespace {
 volatile uint32_t gTouchRotateDeg = 0u;
+volatile uint32_t gTouchDisable = 0u;
+volatile uint32_t gTouchAutoMute = 1u;
 bool gTouchSysctlReg = false;
 struct sysctl_oid gTouchRotateOid;
+struct sysctl_oid gTouchDisableOid;
+struct sysctl_oid gTouchAutoMuteOid;
 
 static int touchRotateSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -53,23 +60,85 @@ static int touchRotateSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg
     (void)arg1;
     (void)arg2;
     int val = (int)__atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
-    if (req->newptr) {
-        if (!kauth_cred_issuser(kauth_cred_get())) {
-            return EPERM;
-        }
-        int next = 0;
-        const int err = SYSCTL_IN(req, &next, sizeof(next));
-        if (err) {
-            return err;
-        }
-        if (next != 0 && next != 90 && next != 180 && next != 270) {
-            return EINVAL;
-        }
-        __atomic_store_n(&gTouchRotateDeg, (uint32_t)next, __ATOMIC_RELEASE);
-        IOLog("BALDUR Touch: runtime rotation -> %d\n", next);
-        val = next;
+    const int outErr = SYSCTL_OUT(req, &val, sizeof(val));
+    if (outErr || !req->newptr) {
+        return outErr;
     }
-    return SYSCTL_OUT(req, &val, sizeof(val));
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    if (req->newlen != sizeof(int)) {
+        return EINVAL;
+    }
+    int next = 0;
+    const int err = SYSCTL_IN(req, &next, sizeof(next));
+    if (err) {
+        return err;
+    }
+    if (next != 0 && next != 90 && next != 180 && next != 270) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gTouchRotateDeg, (uint32_t)next, __ATOMIC_RELEASE);
+    IOLog("BALDUR Touch: runtime rotation -> %d\n", next);
+    return 0;
+}
+
+static int touchDisableSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = (int)__atomic_load_n(&gTouchDisable, __ATOMIC_ACQUIRE);
+    const int outErr = SYSCTL_OUT(req, &val, sizeof(val));
+    if (outErr || !req->newptr) {
+        return outErr;
+    }
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    if (req->newlen != sizeof(int)) {
+        return EINVAL;
+    }
+    int next = 0;
+    const int err = SYSCTL_IN(req, &next, sizeof(next));
+    if (err) {
+        return err;
+    }
+    if (next != 0 && next != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gTouchDisable, (uint32_t)next, __ATOMIC_RELEASE);
+    IOLog("BALDUR Touch: kern.baldur_touch_disable -> %d\n", next);
+    return 0;
+}
+
+static int touchAutoMuteSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = (int)__atomic_load_n(&gTouchAutoMute, __ATOMIC_ACQUIRE);
+    const int outErr = SYSCTL_OUT(req, &val, sizeof(val));
+    if (outErr || !req->newptr) {
+        return outErr;
+    }
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    if (req->newlen != sizeof(int)) {
+        return EINVAL;
+    }
+    int next = 0;
+    const int err = SYSCTL_IN(req, &next, sizeof(next));
+    if (err) {
+        return err;
+    }
+    if (next != 0 && next != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gTouchAutoMute, (uint32_t)next, __ATOMIC_RELEASE);
+    IOLog("BALDUR Touch: kern.baldur_touch_auto_mute -> %d\n", next);
+    return 0;
 }
 }  // namespace
 
@@ -1355,34 +1424,80 @@ void noteTouchBoost(void)
     }
 }
 
-void emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+bool emitGestureReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
                         uint8_t *reportBytes, const baldurtouch::GestureOut &out,
                         uint64_t &totalReports)
 {
     if (out.count > 0) {
         noteTouchBoost();
     }
+    bool allOk = true;
     for (unsigned r = 0; r < out.count; ++r) {
         uint8_t buf[baldurtouch::kPointerBytes] = {};
         baldurtouch::encodePointerReport(out.events[r], buf);
         memcpy(reportBytes, buf, baldurtouch::kPointerBytes);
-        (void)baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
-        ++totalReports;
+        const IOReturn rc = baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        if (rc == kIOReturnSuccess) {
+            ++totalReports;
+        } else {
+            allOk = false;
+        }
     }
+    return allOk;
 }
 
-void emitNativeReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+bool emitNativeReports(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
                        uint8_t *reportBytes, const baldurtouch::NativeOut &out,
                        uint64_t &totalReports)
 {
     if (out.count > 0) {
         noteTouchBoost();
     }
+    bool allOk = true;
     for (unsigned r = 0; r < out.count; ++r) {
         memcpy(reportBytes, out.report[r], baldurtouch::kScreenReportBytes);
-        (void)baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
-        ++totalReports;
+        const IOReturn rc = baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        if (rc == kIOReturnSuccess) {
+            ++totalReports;
+        } else {
+            allOk = false;
+        }
     }
+    return allOk;
+}
+
+bool emitNativeCancelWithRetry(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+                               uint8_t *reportBytes, const baldurtouch::NativeOut &out,
+                               uint64_t &totalReports, unsigned &nextIndex)
+{
+    while (nextIndex < out.count) {
+        memcpy(reportBytes, out.report[nextIndex], baldurtouch::kScreenReportBytes);
+        const IOReturn rc = baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        if (rc != kIOReturnSuccess) {
+            return false;
+        }
+        ++totalReports;
+        ++nextIndex;
+    }
+    return true;
+}
+
+bool emitGestureCancelWithRetry(IOService *hidDev, IOBufferMemoryDescriptor *reportDesc,
+                                uint8_t *reportBytes, const baldurtouch::GestureOut &out,
+                                uint64_t &totalReports, unsigned &nextIndex)
+{
+    while (nextIndex < out.count) {
+        uint8_t buf[baldurtouch::kPointerBytes] = {};
+        baldurtouch::encodePointerReport(out.events[nextIndex], buf);
+        memcpy(reportBytes, buf, baldurtouch::kPointerBytes);
+        const IOReturn rc = baldur_hid_handle_report(hidDev, reportDesc, 0, 0);
+        if (rc != kIOReturnSuccess) {
+            return false;
+        }
+        ++totalReports;
+        ++nextIndex;
+    }
+    return true;
 }
 
 bool findInternalDisplayUuid(char *out, size_t outSize)
@@ -1534,18 +1649,6 @@ void touchWorker(void *, wait_result_t)
     (void)PE_parse_boot_argn("baldur-touch-rotate", &rotateArg, sizeof(rotateArg));
     uint32_t rotateDeg = baldurtouch::normalizeRotation(rotateArg);
     __atomic_store_n(&gTouchRotateDeg, rotateDeg, __ATOMIC_RELEASE);
-    if (!gTouchSysctlReg) {
-        gTouchRotateOid.oid_parent = &sysctl__kern_children;
-        gTouchRotateOid.oid_number = OID_AUTO;
-        gTouchRotateOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
-        gTouchRotateOid.oid_name = "baldur_touch_rotate";
-        gTouchRotateOid.oid_handler = touchRotateSysctlHandler;
-        gTouchRotateOid.oid_fmt = "I";
-        gTouchRotateOid.oid_descr = "";
-        gTouchRotateOid.oid_version = SYSCTL_OID_VERSION;
-        sysctl_register_oid(&gTouchRotateOid);
-        gTouchSysctlReg = true;
-    }
 
     for (unsigned tries = 0; !hidReady && tries < 25u; ++tries) {
         if (baldur_hid_ensure_ready()) {
@@ -1654,9 +1757,54 @@ void touchWorker(void *, wait_result_t)
 
     bool hadContacts = false;
     bool legacyDirectTouch = false;
+    bool wasMuted = false;
+    bool waitAllUp = false;
+    uint64_t waitAllUpIdleSinceMs = 0;
+    constexpr uint64_t kWaitAllUpIdleMs = 300u;
+    constexpr unsigned kMaxCancelRetries = 10u;
+    baldurtouch::NativeOut pendingNativeCancel = {};
+    unsigned pendingNativeCancelIdx = 0;
+    unsigned pendingNativeCancelRetries = 0;
+    baldurtouch::GestureOut pendingLegacyCancel = {};
+    unsigned pendingLegacyCancelIdx = 0;
+    unsigned pendingLegacyCancelRetries = 0;
     uint64_t lastPacketMs = 0;
     uint64_t totalPackets = 0;
     uint64_t totalReports = 0;
+
+    if (!gTouchSysctlReg) {
+        gTouchRotateOid.oid_parent = &sysctl__kern_children;
+        gTouchRotateOid.oid_number = OID_AUTO;
+        gTouchRotateOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+        gTouchRotateOid.oid_name = "baldur_touch_rotate";
+        gTouchRotateOid.oid_handler = touchRotateSysctlHandler;
+        gTouchRotateOid.oid_fmt = "I";
+        gTouchRotateOid.oid_descr = "";
+        gTouchRotateOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gTouchRotateOid);
+
+        gTouchDisableOid.oid_parent = &sysctl__kern_children;
+        gTouchDisableOid.oid_number = OID_AUTO;
+        gTouchDisableOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+        gTouchDisableOid.oid_name = "baldur_touch_disable";
+        gTouchDisableOid.oid_handler = touchDisableSysctlHandler;
+        gTouchDisableOid.oid_fmt = "I";
+        gTouchDisableOid.oid_descr = "";
+        gTouchDisableOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gTouchDisableOid);
+
+        gTouchAutoMuteOid.oid_parent = &sysctl__kern_children;
+        gTouchAutoMuteOid.oid_number = OID_AUTO;
+        gTouchAutoMuteOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+        gTouchAutoMuteOid.oid_name = "baldur_touch_auto_mute";
+        gTouchAutoMuteOid.oid_handler = touchAutoMuteSysctlHandler;
+        gTouchAutoMuteOid.oid_fmt = "I";
+        gTouchAutoMuteOid.oid_descr = "";
+        gTouchAutoMuteOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gTouchAutoMuteOid);
+
+        gTouchSysctlReg = true;
+    }
 
     gTouchStep = "active";
     gTouchErr = irqActiveLevel;
@@ -1665,9 +1813,119 @@ void touchWorker(void *, wait_result_t)
           displayUuid[0] ? displayUuid : "none", irqActiveLevel, pollAlways ? 1u : 0u);
 
     for (;;) {
+        const bool extActive = (baldur_ext_display_active != nullptr) && baldur_ext_display_active();
+        const bool blDark = (baldur_backlight_is_dark != nullptr) && baldur_backlight_is_dark();
+        const bool touchMuted =
+            (__atomic_load_n(&gTouchDisable, __ATOMIC_ACQUIRE) != 0u) ||
+            (__atomic_load_n(&gTouchAutoMute, __ATOMIC_ACQUIRE) != 0u && extActive && blDark);
+        if (touchMuted) {
+            if (!wasMuted) {
+                wasMuted = true;
+                waitAllUp = false;
+                if (nativeDigitizer) {
+                    pendingNativeCancel = {};
+                    pendingNativeCancelIdx = 0;
+                    pendingNativeCancelRetries = 0;
+                    baldurtouch::nativeCancel(nativeRouter, pendingNativeCancel);
+                    if (!emitNativeCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                   pendingNativeCancel, totalReports,
+                                                   pendingNativeCancelIdx)) {
+                        pendingNativeCancelRetries = 1u;
+                    }
+                } else {
+                    pendingLegacyCancel = {};
+                    pendingLegacyCancelIdx = 0;
+                    pendingLegacyCancelRetries = 0;
+                    if (hadContacts) {
+                        pendingLegacyCancel.count = 0u;
+                        pendingLegacyCancel.push(0u, gesture.lastX, gesture.lastY, gesture.width, gesture.height);
+                        if (!emitGestureCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                        pendingLegacyCancel, totalReports,
+                                                        pendingLegacyCancelIdx)) {
+                            pendingLegacyCancelRetries = 1u;
+                        }
+                    }
+                    baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+                }
+                hadContacts = false;
+                legacyDirectTouch = false;
+                gTouchReports = totalReports;
+                IOLog("BALDUR Touch: muted (disable=%u auto=%u ext=%u dark=%u)\n",
+                      __atomic_load_n(&gTouchDisable, __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&gTouchAutoMute, __ATOMIC_ACQUIRE),
+                      extActive ? 1u : 0u, blDark ? 1u : 0u);
+            } else {
+                /* Retry any HID cancel/release report that failed on mute entry. */
+                if (nativeDigitizer && pendingNativeCancelIdx < pendingNativeCancel.count &&
+                    pendingNativeCancelRetries < kMaxCancelRetries) {
+                    if (!emitNativeCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                   pendingNativeCancel, totalReports,
+                                                   pendingNativeCancelIdx)) {
+                        ++pendingNativeCancelRetries;
+                    }
+                    gTouchReports = totalReports;
+                } else if (!nativeDigitizer && pendingLegacyCancelIdx < pendingLegacyCancel.count &&
+                           pendingLegacyCancelRetries < kMaxCancelRetries) {
+                    if (!emitGestureCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                    pendingLegacyCancel, totalReports,
+                                                    pendingLegacyCancelIdx)) {
+                        ++pendingLegacyCancelRetries;
+                    }
+                    gTouchReports = totalReports;
+                }
+            }
+            IOSleep(50);
+            continue;
+        }
+        if (wasMuted) {
+            /* Flush any remaining cancel/release report before resuming active touch.
+             * Never discard unfinished cancel reports on HID failure (P2-1): keep
+             * pending indices intact and retry below until delivered or explicitly reset. */
+            if (nativeDigitizer && pendingNativeCancelIdx < pendingNativeCancel.count) {
+                (void)emitNativeCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                pendingNativeCancel, totalReports,
+                                                pendingNativeCancelIdx);
+            } else if (!nativeDigitizer && pendingLegacyCancelIdx < pendingLegacyCancel.count) {
+                (void)emitGestureCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                 pendingLegacyCancel, totalReports,
+                                                 pendingLegacyCancelIdx);
+            }
+            wasMuted = false;
+            waitAllUp = true;
+            waitAllUpIdleSinceMs = nowMs();
+            gTouchReports = totalReports;
+            IOLog("BALDUR Touch: unmuted (waiting for cancel flush & all-up frame)\n");
+        }
+
+        const bool hasPendingCancel = nativeDigitizer
+            ? (pendingNativeCancelIdx < pendingNativeCancel.count)
+            : (pendingLegacyCancelIdx < pendingLegacyCancel.count);
+        if (hasPendingCancel) {
+            bool cancelDone = false;
+            if (nativeDigitizer) {
+                cancelDone = emitNativeCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                       pendingNativeCancel, totalReports,
+                                                       pendingNativeCancelIdx);
+            } else {
+                cancelDone = emitGestureCancelWithRetry(hidDev, reportDesc, reportBytes,
+                                                        pendingLegacyCancel, totalReports,
+                                                        pendingLegacyCancelIdx);
+            }
+            gTouchReports = totalReports;
+            waitAllUpIdleSinceMs = nowMs();
+            if (!cancelDone) {
+                IOSleep(10);
+                continue;
+            }
+        }
+
         const uint32_t wantRot = __atomic_load_n(&gTouchRotateDeg, __ATOMIC_ACQUIRE);
         if (wantRot != rotateDeg) {
             const uint64_t rotNow = nowMs();
+            pendingNativeCancel = {};
+            pendingNativeCancelIdx = 0;
+            pendingLegacyCancel = {};
+            pendingLegacyCancelIdx = 0;
             if (nativeDigitizer) {
                 baldurtouch::NativeOut cout;
                 baldurtouch::nativeCancel(nativeRouter, cout);
@@ -1694,6 +1952,10 @@ void touchWorker(void *, wait_result_t)
             gPointData[0] = 0;
             if (nvtSpiRead(gPointData, sizeof(gPointData)) == 0) {
                 if (isRecoveryFrame(gPointData)) {
+                    pendingNativeCancel = {};
+                    pendingNativeCancelIdx = 0;
+                    pendingLegacyCancel = {};
+                    pendingLegacyCancelIdx = 0;
                     if (nativeDigitizer) {
                         baldurtouch::NativeOut cout;
                         baldurtouch::nativeCancel(nativeRouter, cout);
@@ -1787,6 +2049,15 @@ void touchWorker(void *, wait_result_t)
                         suppressed = true;
                     }
 
+                    if (waitAllUp) {
+                        if (count == 0u) {
+                            waitAllUp = false;
+                        } else {
+                            waitAllUpIdleSinceMs = now;
+                            suppressed = true;
+                        }
+                    }
+
                     if (!suppressed && nativeDigitizer) {
                         if (count > 0u || hadContacts) {
                             baldurtouch::NativeOut nout;
@@ -1835,6 +2106,10 @@ void touchWorker(void *, wait_result_t)
             }
         }
 
+        if (waitAllUp && !irqActive && (now - waitAllUpIdleSinceMs) >= kWaitAllUpIdleMs) {
+            waitAllUp = false;
+        }
+
         if (hadContacts) {
             if ((now - lastPacketMs) >= 40u) {
                 hadContacts = false;
@@ -1865,6 +2140,14 @@ void touchWorker(void *, wait_result_t)
 }
 
 }  // namespace
+
+extern "C" void baldur_touch_force_enable(void)
+{
+    const uint32_t prev = __atomic_exchange_n(&gTouchDisable, 0u, __ATOMIC_ACQ_REL);
+    if (prev != 0u) {
+        IOLog("BALDUR Touch: force enabled (cleared disable)\n");
+    }
+}
 
 extern "C" void baldur_touch_diag(const char **outStep, uint32_t *outErr,
                                   uint32_t *outTrim, uint64_t *outPackets, uint64_t *outReports)

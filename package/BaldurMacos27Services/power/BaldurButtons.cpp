@@ -24,14 +24,19 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <stdint.h>
 
 #include "BaldurHidDevice.h"
+
+SYSCTL_DECL(_kern);
 
 extern "C" {
 void baldur_buttons_probe(void);
 void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
                          uint32_t *outReports, uint32_t *outMask);
+void baldur_backlight_ensure_lit(void) __attribute__((weak_import));
+void baldur_touch_force_enable(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -53,6 +58,8 @@ constexpr unsigned kPollActiveMs  = 20u;
 constexpr unsigned kPollIdleMs    = 50u;
 constexpr unsigned kIdleAfterMs   = 10000u;
 constexpr unsigned kPowerMinMs    = 420u;
+constexpr unsigned kRecoverHoldMs = 1500u;
+constexpr unsigned kComboMaxGapMs = 250u;
 
 constexpr uint8_t kReportId       = 1u;
 constexpr uint8_t kBitPower       = 1u << 0;
@@ -96,6 +103,54 @@ volatile uint32_t gPolls = 0;
 volatile uint32_t gReports = 0;
 volatile uint32_t gPressedMask = 0;
 volatile uint32_t gReadErrors = 0;
+volatile uint32_t gDisplayRecoverSeq = 0;
+volatile uint32_t gRescueReady = 0;
+bool gRecoverSysctlReg = false;
+struct sysctl_oid gDisplayRecoverSeqOid;
+struct sysctl_oid gRescueReadyOid;
+
+static int displayRecoverSeqSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
+                                          struct sysctl_req *req) {
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    uint32_t val = __atomic_load_n(&gDisplayRecoverSeq, __ATOMIC_ACQUIRE);
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+static int rescueReadySysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
+                                    struct sysctl_req *req) {
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    uint32_t val = __atomic_load_n(&gRescueReady, __ATOMIC_ACQUIRE);
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+void registerDisplayRecoverSysctl() {
+    if (gRecoverSysctlReg) return;
+    gDisplayRecoverSeqOid.oid_parent = &sysctl__kern_children;
+    gDisplayRecoverSeqOid.oid_number = OID_AUTO;
+    gDisplayRecoverSeqOid.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDisplayRecoverSeqOid.oid_name = "baldur_display_recover_seq";
+    gDisplayRecoverSeqOid.oid_handler = displayRecoverSeqSysctlHandler;
+    gDisplayRecoverSeqOid.oid_fmt = "IU";
+    gDisplayRecoverSeqOid.oid_descr = "";
+    gDisplayRecoverSeqOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDisplayRecoverSeqOid);
+
+    gRescueReadyOid.oid_parent = &sysctl__kern_children;
+    gRescueReadyOid.oid_number = OID_AUTO;
+    gRescueReadyOid.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gRescueReadyOid.oid_name = "baldur_buttons_rescue_ready";
+    gRescueReadyOid.oid_handler = rescueReadySysctlHandler;
+    gRescueReadyOid.oid_fmt = "IU";
+    gRescueReadyOid.oid_descr = "";
+    gRescueReadyOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gRescueReadyOid);
+
+    gRecoverSysctlReg = true;
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
@@ -241,7 +296,17 @@ void buttonsWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "baldur buttons");
     // Wait until BaldurTouch has finished baldur_hid_ensure_ready() and IOHIDFamily is loaded.
     IOSleep(3500);
-    if (!setupHardware() || !createHidDevice()) {
+    if (!setupHardware()) {
+        __atomic_store_n(&gRescueReady, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    const bool hidOk = createHidDevice();
+    const bool rescueReady = gVolUpAvailable;
+    __atomic_store_n(&gRescueReady, rescueReady ? 1u : 0u, __ATOMIC_RELEASE);
+    printf("BALDUR Buttons: worker active (hid=%u rescue_ready=%u)\n",
+           hidOk ? 1u : 0u, rescueReady ? 1u : 0u);
+    if (!hidOk && !rescueReady) {
         thread_terminate(current_thread());
         return;
     }
@@ -254,13 +319,17 @@ void buttonsWorker(void *, wait_result_t) {
     bool lastRawPower = false;
     uint64_t lastChangeMs = nowMs();
     uint64_t powerHoldUntilMs = 0;
+    uint64_t comboAccumMs = 0;
+    uint64_t lastComboSampleMs = 0;
+    bool comboFired = false;
 
     for (;;) {
         const uint64_t now = nowMs();
         __atomic_fetch_add(&gPolls, 1u, __ATOMIC_RELAXED);
 
         uint8_t pon = 0;
-        if (spmiObsRead8(gPonApid, kRegRtSts, &pon) == 0) {
+        const bool spmiOk = (spmiObsRead8(gPonApid, kRegRtSts, &pon) == 0);
+        if (spmiOk) {
             lastPon = pon;
         } else {
             __atomic_fetch_add(&gReadErrors, 1u, __ATOMIC_RELAXED);
@@ -270,6 +339,44 @@ void buttonsWorker(void *, wait_result_t) {
         const bool rawPower = (pon & kPowerBit) != 0;
         const bool volDown = (pon & kResinBit) != 0;
         const bool volUp = gVolUpAvailable && ((gTlmm.va[1] & 1u) == 0u);
+
+        // Emergency Vol+ & Vol- hold rescue requires fresh, time-continuous valid SPMI samples.
+        // Any SPMI read failure immediately clears the accumulated hold timer so stale lastPon
+        // can never false-trigger recovery.
+        if (!spmiOk) {
+            comboAccumMs = 0u;
+            lastComboSampleMs = 0u;
+        } else if (volUp && volDown) {
+            if (lastComboSampleMs == 0u) {
+                lastComboSampleMs = now;
+                comboAccumMs = 0u;
+            } else if (now >= lastComboSampleMs && (now - lastComboSampleMs) <= kComboMaxGapMs) {
+                comboAccumMs += (now - lastComboSampleMs);
+                lastComboSampleMs = now;
+            } else {
+                // Non-continuous gap or clock anomaly: restart accumulation from this fresh sample.
+                lastComboSampleMs = now;
+                comboAccumMs = 0u;
+            }
+            if (!comboFired && comboAccumMs >= kRecoverHoldMs) {
+                comboFired = true;
+                const uint32_t seq = __atomic_add_fetch(&gDisplayRecoverSeq, 1u, __ATOMIC_ACQ_REL);
+                printf("BALDUR Buttons: Vol+ & Vol- held >= %u ms -> emergency display recover seq=%u\n",
+                       kRecoverHoldMs, seq);
+                if (baldur_touch_force_enable) {
+                    baldur_touch_force_enable();
+                }
+                if (baldur_backlight_ensure_lit) {
+                    baldur_backlight_ensure_lit();
+                }
+            }
+        } else {
+            comboAccumMs = 0u;
+            lastComboSampleMs = 0u;
+            if (!volUp && !volDown) {
+                comboFired = false;
+            }
+        }
 
         if (rawPower != lastRawPower) {
             lastRawPower = rawPower;
@@ -323,6 +430,10 @@ extern "C" void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
 extern "C" void baldur_buttons_probe(void) {
     static volatile uint32_t gStarted = 0;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+
+    // Register kern.baldur_display_recover_seq unconditionally at boot so userland
+    // can probe M13.8 Display 1/2 power decoupling even when baldur-buttons=0.
+    registerDisplayRecoverSysctl();
 
     unsigned enabled = 1u;
     (void)PE_parse_boot_argn("baldur-buttons", &enabled, sizeof(enabled));

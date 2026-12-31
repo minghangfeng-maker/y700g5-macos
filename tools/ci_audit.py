@@ -27,6 +27,7 @@ Flags:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import py_compile
 import re
@@ -1536,49 +1537,287 @@ def check_m13_6_ux_fixes(root: Path, errors: list[str]) -> None:
 
 
 def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
-    """Userland Route C2 external-display-only mode safety & packaging invariants."""
+    """M13.8 Display 1/2 kernel power decoupling + Route A / Route C2 external-display-only invariants."""
+    # 0. Track 2 XNU patch 0019 presence and series registration check.
+    patch_0019 = root / "patches/xnu/core/0019-baldur-apple-library-sandbox.patch"
+    series_file = root / "patches/xnu/core/series"
+    if not patch_0019.is_file() or patch_0019.stat().st_size == 0:
+        errors.append("Missing or empty patches/xnu/core/0019-baldur-apple-library-sandbox.patch")
+    if not series_file.is_file():
+        errors.append("Missing patches/xnu/core/series")
+    else:
+        series_lines = [ln.strip() for ln in read_text(series_file).splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if "0019-baldur-apple-library-sandbox.patch" not in series_lines:
+            errors.append("patches/xnu/core/series does not register 0019-baldur-apple-library-sandbox.patch")
+
+    # 1. Kernel M13.8 display power decoupling, serial PM coordinator, & L5 hardware failsafe invariants.
+    gop_sup = root / "package/BaldurGopDisplay/GopDisplaySupport.cpp"
+    if not gop_sup.is_file():
+        errors.append("Missing package/BaldurGopDisplay/GopDisplaySupport.cpp")
+    else:
+        gtext = read_text(gop_sup)
+        for tok in (
+            "gInternalDisplayOn",
+            "gExtDisplayOn",
+            "baldur_internal_display_is_on",
+            "baldur_ext_display_active",
+            "baldur_ext_power_transition",
+            "baldur_ext_plugged_notify",
+            "baldur_on_extdisp_gone",
+            "baldur_backlight_rescue_gen",
+            "baldur_backlight_power_for_rescue_gen",
+            "pmCoordinatorWorker",
+            "internalAppliedGen",
+            "internalRescueGen",
+            "wantDpQuiet",
+            "wuji_sleep_holds",
+            "wuji_extdisp_plugged",
+            "baldur_touch_force_enable",
+            "baldur_backlight_ensure_lit",
+        ):
+            if tok not in gtext:
+                errors.append(f"GopDisplaySupport.cpp missing M13.8 power-decoupling token {tok!r}")
+        if "hasPluggedEvent" in gtext:
+            errors.append("GopDisplaySupport.cpp must NOT cache stale hasPluggedEvent (always read wuji_extdisp_plugged)")
+        if "baldur_ext_plugged_transition" in gtext:
+            errors.append("GopDisplaySupport.cpp must use baldur_ext_plugged_notify(void), not boolean baldur_ext_plugged_transition")
+
+    dpu_pres = root / "package/BaldurGopDisplay/BaldurDpuPresent.cpp"
+    if not dpu_pres.is_file():
+        errors.append("Missing package/BaldurGopDisplay/BaldurDpuPresent.cpp")
+    else:
+        dtext = read_text(dpu_pres)
+        if "baldur_internal_display_is_on" not in dtext:
+            errors.append("BaldurDpuPresent.cpp must gate DPU scanout on baldur_internal_display_is_on()")
+        if "baldur_display_is_on" in dtext:
+            errors.append("BaldurDpuPresent.cpp must NOT call coupled baldur_display_is_on()")
+
+    ext_disp = root / "package/BaldurGopDisplay/BaldurExtDisplay.cpp"
+    if not ext_disp.is_file():
+        errors.append("Missing package/BaldurGopDisplay/BaldurExtDisplay.cpp")
+    else:
+        etext = read_text(ext_disp)
+        for tok in (
+            "wuji_extdisp_plugged",
+            "wuji_extdisp_unplug_mode_switch",
+            "baldur_ext_power_transition",
+            "baldur_ext_plugged_notify",
+            "baldur_on_extdisp_gone",
+            "applyStateRequest",
+        ):
+            if tok not in etext:
+                errors.append(f"BaldurExtDisplay.cpp missing M13.8 external power/unplug hook {tok!r}")
+        if "baldur_ext_plugged_transition" in etext:
+            errors.append("BaldurExtDisplay.cpp must NOT pass stale bool via baldur_ext_plugged_transition()")
+        m_extask = re.search(r"int\s+extAsk\s*\([^)]*\)\s*\{(.+?)\n\}", etext, re.DOTALL)
+        if m_extask and "nowPlugged" in m_extask.group(1):
+            errors.append("BaldurExtDisplay.cpp extAsk() must NOT capture stale nowPlugged across wait")
+
+    # P1-1: Verify via AST + fixture that applyStateRequest (slot 479) is owned by WujiExtDisplay.
+    build_gop = root / "scripts/build-baldur-gop-display.py"
+    fixture_json = root / "scripts/legacy-display-26C5035r.json"
+    if not build_gop.is_file():
+        errors.append("Missing scripts/build-baldur-gop-display.py")
+    elif not fixture_json.is_file():
+        errors.append("Missing scripts/legacy-display-26C5035r.json")
+    else:
+        try:
+            tree = ast.parse(read_text(build_gop), filename=str(build_gop))
+            ext_unowned = None
+            ext_extra = None
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == "EXT_UNOWNED_METHODS":
+                            ext_unowned = ast.literal_eval(node.value)
+                        elif isinstance(tgt, ast.Name) and tgt.id == "EXT_EXTRA_METHODS":
+                            ext_extra = ast.literal_eval(node.value)
+            if not isinstance(ext_unowned, set):
+                errors.append("scripts/build-baldur-gop-display.py missing literal set EXT_UNOWNED_METHODS")
+            elif "applyStateRequest" in ext_unowned:
+                errors.append("scripts/build-baldur-gop-display.py must NOT exclude 'applyStateRequest' in EXT_UNOWNED_METHODS")
+            else:
+                abi = json.loads(read_text(fixture_json))
+                asr_slot = abi.get("methods", {}).get("applyStateRequest")
+                if asr_slot != 479:
+                    errors.append(f"legacy-display-26C5035r.json applyStateRequest slot expected 479, got {asr_slot!r}")
+                ext_expected = {
+                    slot for name, slot in abi.get("methods", {}).items()
+                    if name not in ext_unowned
+                }
+                if isinstance(ext_extra, dict):
+                    ext_expected |= {entry[0] for entry in ext_extra.values()}
+                ext_expected.add(296)
+                if 479 not in ext_expected:
+                    errors.append("Computed WujiExtDisplay owned slots do NOT include slot 479 (applyStateRequest)")
+        except Exception as exc:
+            errors.append(f"Failed AST/fixture verification of build-baldur-gop-display.py: {exc}")
+
+    bl_cpp = root / "package/BaldurMacos27Services/power/BaldurBacklight.cpp"
+    if not bl_cpp.is_file():
+        errors.append("Missing package/BaldurMacos27Services/power/BaldurBacklight.cpp")
+    else:
+        bltext = read_text(bl_cpp)
+        for tok in (
+            "stableLitTarget",
+            "gLastLitLevel",
+            "baldur_backlight_is_dark",
+            "baldur_backlight_ensure_lit",
+            "baldur_backlight_rescue_gen",
+            "baldur_backlight_power_for_rescue_gen",
+            "rescueGenOlder30",
+            "kRescueGuardMs = 1200u",
+            "gRescueGen",
+            "gRescuePending",
+            "gPowerReq",
+            "handleRescue",
+        ):
+            if tok not in bltext:
+                errors.append(f"BaldurBacklight.cpp missing M13.8 backlight failsafe token {tok!r}")
+        m_apply = re.search(r"bool\s+applyCurrent\s*\([^)]*\)\s*\{([^}]*)\}", bltext, re.DOTALL)
+        if m_apply and ("recordLitLevel" in m_apply.group(1) or "recordStableLitTarget" in m_apply.group(1)):
+            errors.append("BaldurBacklight.cpp applyCurrent() must NOT overwrite stableLitTarget during fade steps")
+
+    touch_cpp = root / "package/BaldurTouch/BaldurTouch.cpp"
+    if not touch_cpp.is_file():
+        errors.append("Missing package/BaldurTouch/BaldurTouch.cpp")
+    else:
+        ttext = read_text(touch_cpp)
+        for tok in (
+            "baldur_touch_disable",
+            "baldur_touch_auto_mute",
+            "baldur_touch_force_enable",
+            "baldur_ext_display_active",
+            "baldur_backlight_is_dark",
+            "waitAllUp",
+            "kWaitAllUpIdleMs = 300u",
+            "hasPendingCancel",
+            "emitNativeCancelWithRetry",
+            "emitGestureCancelWithRetry",
+            "req->newlen != sizeof(int)",
+        ):
+            if tok not in ttext:
+                errors.append(f"BaldurTouch.cpp missing M13.8 touch auto-mute/safety token {tok!r}")
+        if "pendingNativeCancelIdx = pendingNativeCancel.count" in ttext or \
+           "pendingLegacyCancelIdx = pendingLegacyCancel.count" in ttext:
+            errors.append("BaldurTouch.cpp must NOT discard unfinished cancel reports on unmute failure")
+
+    btn_cpp = root / "package/BaldurMacos27Services/power/BaldurButtons.cpp"
+    if not btn_cpp.is_file():
+        errors.append("Missing package/BaldurMacos27Services/power/BaldurButtons.cpp")
+    else:
+        btntext = read_text(btn_cpp)
+        for tok in (
+            "baldur_display_recover_seq",
+            "baldur_buttons_rescue_ready",
+            "gRescueReady",
+            "baldur_touch_force_enable",
+            "baldur_backlight_ensure_lit",
+            "if (!spmiOk)",
+        ):
+            if tok not in btntext:
+                errors.append(f"BaldurButtons.cpp missing M13.8 hardware recovery token {tok!r}")
+
+    svc_cpp = root / "package/BaldurMacos27Services/Macos27Services.cpp"
+    if not svc_cpp.is_file():
+        errors.append("Missing package/BaldurMacos27Services/Macos27Services.cpp")
+    elif "baldur_on_extdisp_gone" not in read_text(svc_cpp):
+        errors.append("Macos27Services.cpp must call baldur_on_extdisp_gone() on WindowServer exit")
+
+    # 2. Userland BaldurControl Route A (gated on M13.8 kernel probe) + Route C2 fallback invariants.
     bc_dir = root / "userland/BaldurControl"
     dm_h = bc_dir / "BaldurDisplayMode.h"
     dm_m = bc_dir / "BaldurDisplayMode.m"
     if not dm_h.is_file():
         errors.append("Missing userland/BaldurControl/BaldurDisplayMode.h")
+    else:
+        htext = read_text(dm_h)
+        for tok in (
+            "BaldurDisplayModeStateRecovering",
+            "BaldurDisplayModeEngineSkyLight",
+            "BaldurDisplayModeEngineMirrorFallback",
+            "kernelDecoupled",
+            "buttonsRescueReady",
+            "guardQueue",
+            "setScreenAsleep:",
+        ):
+            if tok not in htext:
+                errors.append(f"BaldurDisplayMode.h missing M13.8 engine/probe/recovery token {tok!r}")
+
     if not dm_m.is_file():
         errors.append("Missing userland/BaldurControl/BaldurDisplayMode.m")
     else:
         mtext = read_text(dm_m)
+        if "NSWindowCollectionBehaviorMoveToActiveSpace" in mtext:
+            errors.append(
+                "BaldurDisplayMode.m must NOT combine NSWindowCollectionBehaviorMoveToActiveSpace "
+                "with CanJoinAllSpaces (AppKit exception risk)"
+            )
+        if "GPU 零渲染" in mtext:
+            errors.append("BaldurDisplayMode.m must not claim unverified 'GPU 零渲染' hardware state")
+        if "kDarkBrightnessThreshold" in mtext:
+            errors.append("BaldurDisplayMode.m must NOT keep loose 0.05 brightness verification threshold")
         for tok in (
             "kCGConfigureForSession",
+            "SLSConfigureDisplayEnabled",
+            "SLSGetDisplayList",
             "CGConfigureDisplayMirrorOfDisplay",
+            "CGGetActiveDisplayList",
             "CGDisplayRegisterReconfigurationCallback",
             "kCGDisplayBeginConfigurationFlag",
             "DisplayServicesGetBrightness",
             "DisplayServicesSetBrightness",
             "kern.wuji_dp",
+            "kern.baldur_display_recover_seq",
+            "kern.baldur_buttons_rescue_ready",
             "/tmp/org.baldur.control.extonly.json",
+            "/tmp/org.baldur.control.extonly.lock",
+            "flock(",
+            "kMinVerifiedBrightness = 0.20f",
+            "verifyBrightnessLitLockedOnDisplay:",
+            "verifyDirectedMirrorTopologyLockedForBuiltin:",
+            "canSafelyAssertC2DarkLockedForGeneration:",
+            "startRecoveryMonitorTimerLocked",
+            "BaldurDisplayModeStateRecovering",
+            "_guardQueue",
+            "CLOCK_MONOTONIC",
+            "instanceUUID",
+            "builtinMirrorTarget",
+            "externalMirrorTarget",
+            "@try",
+            "@catch",
         ):
             if tok not in mtext:
-                errors.append(f"BaldurDisplayMode.m missing required Route C2 safety token {tok!r}")
+                errors.append(f"BaldurDisplayMode.m missing required Route A / C2 safety token {tok!r}")
+        # P2-4: Verify Route A gate expression & guard timer invocations are actually wired in entry path.
+        if not re.search(
+            r"BOOL\s+tryRouteA\s*=\s*kernelDecoupled\s*&&\s*buttonsRescueSysctlOk\s*&&\s*buttonsRescueReady\s*&&\s*self->_guardQueueReady\s*&&\s*\[self\s+isSkyLightReady\]\s*;",
+            mtext,
+            re.DOTALL,
+        ):
+            errors.append("BaldurDisplayMode.m Route A gate must require kernelDecoupled && buttonsRescueSysctlOk && buttonsRescueReady && _guardQueueReady && isSkyLightReady")
+        if "[self startConfirmDeadlineTimerLocked]" not in mtext or "[self startWatchdogTimerLocked]" not in mtext:
+            errors.append("BaldurDisplayMode.m must invoke both startConfirmDeadlineTimerLocked and startWatchdogTimerLocked")
 
-    # Hard anti-lockout & M13.7 kernel-compatibility guardrails across all BaldurControl sources.
+    # Hard anti-lockout guardrail: NEVER persist display topology across reboots/WS restarts.
     for src in sorted(bc_dir.glob("*.[hm]")):
         stext = read_text(src)
-        for forbidden in (
-            "kCGConfigurePermanently",
-            "SLSConfigureDisplayEnabled",
-            "CGSConfigureDisplayEnabled",
-        ):
-            if forbidden in stext:
-                errors.append(f"{src.relative_to(root)} must NOT reference forbidden API {forbidden!r}")
+        if "kCGConfigurePermanently" in stext:
+            errors.append(f"{src.relative_to(root)} must NOT reference forbidden API 'kCGConfigurePermanently'")
 
     build_sh = bc_dir / "build.sh"
-    if build_sh.is_file():
+    if not build_sh.is_file():
+        errors.append("Missing userland/BaldurControl/build.sh")
+    else:
         btext = read_text(build_sh)
         for tok in ("-framework CoreGraphics", "BaldurDisplayMode.m"):
             if tok not in btext:
                 errors.append(f"userland/BaldurControl/build.sh missing {tok!r}")
 
     plist_path = bc_dir / "org.baldur.control.plist"
-    if plist_path.is_file():
+    if not plist_path.is_file():
+        errors.append("Missing userland/BaldurControl/org.baldur.control.plist")
+    else:
         ptext = read_text(plist_path)
         if not re.search(
             r"<key>KeepAlive</key>\s*<dict>\s*<key>Crashed</key>\s*<true/>\s*</dict>",
@@ -1588,10 +1827,14 @@ def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
             errors.append("userland/BaldurControl/org.baldur.control.plist must set KeepAlive={Crashed:true}")
 
     main_m = bc_dir / "main.m"
-    if main_m.is_file():
+    if not main_m.is_file():
+        errors.append("Missing userland/BaldurControl/main.m")
+    else:
         main_text = read_text(main_m)
         for tok in (
             "startMonitoringAndRecoverIfNeeded",
+            "setScreenAsleep:",
+            "guardQueue",
             "NSWorkspaceWillSleepNotification",
             "NSWorkspaceSessionDidResignActiveNotification",
             "applicationWillTerminate:",
@@ -1603,13 +1846,23 @@ def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
                 errors.append(f"userland/BaldurControl/main.m missing display-mode safeguard {tok!r}")
 
     pop_m = bc_dir / "BaldurPopoverController.m"
-    if pop_m.is_file():
+    if not pop_m.is_file():
+        errors.append("Missing userland/BaldurControl/BaldurPopoverController.m")
+    else:
         pop_text = read_text(pop_m)
-        for tok in ("BaldurDisplayMode", "onExtOnlyToggled:", "WLED 硬件熄屏"):
+        if "GPU 零渲染" in pop_text:
+            errors.append("BaldurPopoverController.m must not claim unverified 'GPU 零渲染' hardware state")
+        for tok in (
+            "BaldurDisplayMode",
+            "BaldurDisplayModeStateRecovering",
+            "onExtOnlyToggled:",
+            "BaldurDisplayModeEngineSkyLight",
+            "镜像熄屏兼容模式",
+        ):
             if tok not in pop_text:
                 errors.append(f"userland/BaldurControl/BaldurPopoverController.m missing external-display UI token {tok!r}")
 
-    print("baldur-control: Route C2 external-display-only mode & anti-lockout invariants checked")
+    print("baldur-control: M13.8 kernel power decoupling + Route A/C2 display-mode & anti-lockout invariants checked")
 
 
 def main() -> None:

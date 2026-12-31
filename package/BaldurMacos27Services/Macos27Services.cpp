@@ -45,6 +45,7 @@ extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
 extern "C" void wuji_battery_start(void);
 extern "C" void baldur_pmic_sysctls_init(void);
 extern "C" void wuji_extdisp_windowserver_exit(void);
+extern "C" void baldur_on_extdisp_gone(void) __attribute__((weak_import));
 extern "C" void wuji_audio_publish(void);
 extern "C" void wuji_audio_start(void);
 extern "C" void baldur_video_probe(void);
@@ -459,6 +460,9 @@ extern "C" void native_exit_trace(int pid, const char *name, int status)
     }
     if (strcmp(name, "WindowServer") == 0) {
         wuji_extdisp_windowserver_exit();
+        if (baldur_on_extdisp_gone) {
+            baldur_on_extdisp_gone();
+        }
     }
     if (isGui) {
         const char *uerr = baldur_usb_cdc_error();

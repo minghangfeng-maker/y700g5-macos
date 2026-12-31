@@ -204,7 +204,7 @@ static NSStackView *makeHStack(CGFloat spacing) {
     [mainStack addArrangedSubview:perfCard];
     [perfCard.widthAnchor constraintEqualToAnchor:mainStack.widthAnchor constant:-24.0].active = YES;
 
-    // ---- 4. External Display (Mac mini Mode, Route C2) Card ----
+    // ---- 4. External Display (Mac mini Mode, Route A + Route C2 Fallback) Card ----
     NSStackView *extStack = makeVStack(6.0);
     NSTextField *extCardTitle = makeLabel(@"外接显示（小主机模式）", 12.0, NSFontWeightMedium, [NSColor labelColor]);
     _extDisplayStatusLabel = makeLabel(@"检测外接显示器...", 11.0, NSFontWeightRegular, [NSColor secondaryLabelColor]);
@@ -351,25 +351,46 @@ static NSStackView *makeHStack(CGFloat spacing) {
         _extDisplayStatusLabel.textColor = [NSColor secondaryLabelColor];
     }
 
-    if (ds.state == BaldurDisplayModeStatePendingConfirm) {
+    if (ds.state == BaldurDisplayModeStateRecovering) {
+        _extOnlySwitch.state = NSControlStateValueOff;
+        _extOnlySwitch.enabled = !_busy;
+        _extOnlySubLabel.stringValue = @"正在恢复平板内屏并复核状态，可从托盘菜单点击「恢复平板内屏」立即重试";
+    } else if (ds.state == BaldurDisplayModeStatePendingConfirm) {
         _extOnlySwitch.state = NSControlStateValueOn;
         _extOnlySwitch.enabled = !_busy;
-        _extOnlySubLabel.stringValue = [NSString stringWithFormat:@"WLED 硬件熄屏 · 等待确认（%d 秒后自动恢复）",
-                                        ds.confirmSecondsRemaining];
+        if (ds.engine == BaldurDisplayModeEngineSkyLight) {
+            _extOnlySubLabel.stringValue = [NSString stringWithFormat:
+                @"已请求逻辑关闭平板内屏与背光 · 等待确认（%d 秒）",
+                ds.confirmSecondsRemaining];
+        } else {
+            _extOnlySubLabel.stringValue = [NSString stringWithFormat:
+                @"已请求镜像熄屏兼容模式 · 等待确认（%d 秒）",
+                ds.confirmSecondsRemaining];
+        }
     } else if (ds.state == BaldurDisplayModeStateExternalOnly) {
         _extOnlySwitch.state = NSControlStateValueOn;
         _extOnlySwitch.enabled = !_busy;
-        _extOnlySubLabel.stringValue = @"WLED 硬件熄屏 · 镜像至外屏 · 拔线自动亮回";
+        if (ds.engine == BaldurDisplayModeEngineSkyLight) {
+            _extOnlySubLabel.stringValue = @"已请求逻辑关闭平板内屏与背光（自动触控静音受内核设置控制）";
+        } else {
+            _extOnlySubLabel.stringValue = @"已请求镜像熄屏兼容模式与背光关闭（拔线自动恢复）";
+        }
     } else {
         _extOnlySwitch.state = NSControlStateValueOff;
-        BOOL canEnable = (ds.hasBuiltinDisplay && ds.hasExternalDisplay && ds.displayServicesAvailable);
+        BOOL dpBlocks = (ds.dpSysctlAvailable && !ds.dpHpdHigh);
+        BOOL canEnable = (ds.hasBuiltinDisplay && ds.hasExternalDisplay &&
+                          ds.displayServicesAvailable && !dpBlocks);
         _extOnlySwitch.enabled = !_busy && canEnable;
         if (!ds.displayServicesAvailable) {
             _extOnlySubLabel.stringValue = @"DisplayServices 背光接口不可用";
         } else if (!ds.hasExternalDisplay) {
             _extOnlySubLabel.stringValue = @"接入外接显示器后可开启，拔线自动亮回";
+        } else if (dpBlocks) {
+            _extOnlySubLabel.stringValue = @"外接 DP 链路无效或 HPD 为 0，暂不可开启";
+        } else if (ds.kernelDecoupled && ds.buttonsRescueReady && ds.skyLightAvailable && ds.guardQueueReady) {
+            _extOnlySubLabel.stringValue = @"请求逻辑关闭平板内屏并关闭背光，拔线、超时或重启自动恢复";
         } else {
-            _extOnlySubLabel.stringValue = @"关闭平板背光并镜像至外屏，拔线或重启自动恢复";
+            _extOnlySubLabel.stringValue = @"请求镜像熄屏兼容模式并关闭背光，拔线、超时或重启自动恢复";
         }
     }
 
@@ -397,8 +418,10 @@ static NSStackView *makeHStack(CGFloat spacing) {
     _profileControl.enabled = !busy && _snap.powerProfileValid && _snap.cpuReady;
     _switchAndroidButton.enabled = !busy && _snap.sdamSupported;
     BaldurDisplayModeSnapshot ds = [[BaldurDisplayMode sharedManager] currentSnapshot];
+    BOOL dpBlocks = (ds.dpSysctlAvailable && !ds.dpHpdHigh);
     BOOL canExtToggle = (ds.state != BaldurDisplayModeStateNormal) ||
-                        (ds.hasBuiltinDisplay && ds.hasExternalDisplay && ds.displayServicesAvailable);
+                        (ds.hasBuiltinDisplay && ds.hasExternalDisplay &&
+                         ds.displayServicesAvailable && !dpBlocks);
     _extOnlySwitch.enabled = !busy && canExtToggle;
     if (msg.length > 0) {
         [self showMessage:msg isError:NO];
@@ -568,10 +591,19 @@ static NSStackView *makeHStack(CGFloat spacing) {
 
 - (void)onExtOnlyToggled:(NSSwitch *)sender {
     if (_updatingControls || _busy) return;
+    BaldurDisplayMode *mgr = [BaldurDisplayMode sharedManager];
+    if (mgr.state == BaldurDisplayModeStateRecovering) {
+        _updatingControls = YES;
+        sender.state = NSControlStateValueOff;
+        _updatingControls = NO;
+        [mgr restoreInternalDisplayWithReason:@"已手动触发平板内屏恢复重试"];
+        [self refreshDisplayModeUI];
+        return;
+    }
     BOOL wantOn = (sender.state == NSControlStateValueOn);
     if (wantOn) {
         NSString *err = nil;
-        if (![[BaldurDisplayMode sharedManager] enableExternalOnlyModeWithError:&err]) {
+        if (![mgr enableExternalOnlyModeWithError:&err]) {
             _updatingControls = YES;
             sender.state = NSControlStateValueOff;
             _updatingControls = NO;
@@ -580,7 +612,7 @@ static NSStackView *makeHStack(CGFloat spacing) {
             [self showMessage:@"" isError:NO];
         }
     } else {
-        [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"已手动恢复平板内屏"];
+        [mgr restoreInternalDisplayWithReason:@"已手动恢复平板内屏"];
     }
     [self refreshDisplayModeUI];
 }

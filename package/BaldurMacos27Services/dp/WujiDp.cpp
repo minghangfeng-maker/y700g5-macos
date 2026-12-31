@@ -92,6 +92,7 @@ int wuji_gpu_blocks(const uint64_t [2], uint64_t, const char **);
 int wuji_gpu_words(const uint64_t *, const uint32_t *, uint32_t);
 int wuji_gpu_copy(uint32_t, uint32_t, uint32_t *);
 void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+void baldur_on_extdisp_gone(void) __attribute__((weak_import));
 extern volatile uint32_t wuji_sleep_hold;
 }
 
@@ -1247,6 +1248,7 @@ int session(uint32_t level, bool first) {
     struct ext_mode given[WUJI_EXT_MODES] = {};
     unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0, gave = 0, spent = 0;
     bool theirs = false;
+    bool pendingModeSwitchRecovery = false;
     int error = 0;
     gOut->modes = 0;
     gOut->most = 0;
@@ -1319,8 +1321,13 @@ int session(uint32_t level, bool first) {
             bool late = false;                   // macOS has asked before its display was out
             if (offers && (!same(lit, aim) || (news && plugs < kPlugs))) {
                 WUJI_LOG("wuji dp: out: the monitor has other modes than before\n");
-                (void)wuji_extdisp_unplug();
+                const int msErr = wuji_extdisp_unplug_mode_switch();
+                if (msErr != 0) {
+                    WUJI_LOG("wuji dp: out: mode-switch unplug failed (%d), falling back to unplug\n", msErr);
+                    (void)wuji_extdisp_unplug();
+                }
                 offers = 0;
+                pendingModeSwitchRecovery = (msErr == 0);
                 IOLockLock(gOut->lock);
                 late = gOut->asked;
                 IOLockUnlock(gOut->lock);
@@ -1333,9 +1340,14 @@ int session(uint32_t level, bool first) {
             } else if ((error = plugs++ < kPlugs ? plug(shown, modes, want = now) : ELOOP)) {
                 gOut->out.fail("macOS does not take the display", static_cast<uint32_t>(error));
                 out = error == EPERM || error == ELOOP;
+                if (pendingModeSwitchRecovery) {
+                    pendingModeSwitchRecovery = false;
+                    wuji_extdisp_abort_mode_switch();
+                }
                 end = whyNot();
             } else {
                 offers = modes;
+                pendingModeSwitchRecovery = false;
                 offer.set(shown, modes);
                 if (list != Both) WUJI_LOG("wuji dp: out: %u x %u is the only mode from here on\n", lit.w, lit.h);
                 first = false;
@@ -1410,6 +1422,10 @@ int session(uint32_t level, bool first) {
                 continue;
             }
             if (!refused && rounds < kLater) {
+                if (pendingModeSwitchRecovery && !offers) {
+                    pendingModeSwitchRecovery = false;
+                    wuji_extdisp_abort_mode_switch();
+                }
                 ++rounds;
                 WUJI_LOG("wuji dp: out: from the beginning again in %u s, %u of %u\n", kLaterMs / 1000, rounds, kLater);
                 state("failed: another try in a moment");
@@ -1426,7 +1442,13 @@ int session(uint32_t level, bool first) {
         break;
     }
     wuji_dpaudio_absent();
-    if (offers) (void)wuji_extdisp_unplug();     // from the dark
+    if (offers) {
+        (void)wuji_extdisp_unplug();     // from the dark
+    } else if (pendingModeSwitchRecovery) {
+        // Mode-switch unplug did not re-plug before teardown: clear mode-switch and fire L5 failsafe.
+        pendingModeSwitchRecovery = false;
+        wuji_extdisp_abort_mode_switch();
+    }
     return error;
 }
 

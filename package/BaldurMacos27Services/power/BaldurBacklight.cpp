@@ -40,6 +40,10 @@ extern kmod_info_t g_kernel_kmod_info;
 void baldur_backlight_static_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 void baldur_backlight_probe(void);
 void baldur_backlight_sleep(bool dark);
+bool baldur_backlight_is_dark(void);
+void baldur_backlight_ensure_lit(void);
+uint32_t baldur_backlight_rescue_gen(void);
+bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen);
 void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                            uint32_t *outWrites, uint32_t *outErrs);
 }
@@ -65,6 +69,7 @@ constexpr uint8_t  kRegStrEn        = 0x0du;
 
 constexpr uint32_t kMaxLevel        = 4095u;
 constexpr uint32_t kDefaultLevel    = 2047u;
+constexpr uint32_t kMinLitLevel     = 256u;
 constexpr uint32_t kMinNits         = 2u;
 constexpr uint32_t kMidNits         = 180u;
 constexpr uint32_t kMaxNits         = 600u;
@@ -78,6 +83,9 @@ uint64_t gStretchLimitTicks = 0;
 uint8_t gCfg4Upper = 0;
 uint8_t gStrEnOn = 0xf8u;
 bool gStrIsOn = true;
+volatile uint32_t gDisplayOn = 1u;
+volatile uint32_t gStrIsOnAtomic = 1u;
+volatile uint32_t gLastLitLevel = kDefaultLevel;
 int32_t gInitLevel = -1;
 int32_t gLastShown = -1;
 volatile int32_t gStage = 0;
@@ -85,9 +93,97 @@ volatile uint32_t gWriteCount = 0;
 volatile uint32_t gWriteErrors = 0;
 volatile uint64_t gRequest = 0;
 volatile uint32_t gCurrentLevel = kDefaultLevel;
-volatile uint32_t gPowerStateReq = 0;  // 0=none, 1=OFF, 2=ON
-volatile uint32_t gPowerReqGen = 0;    // monotonic request generation (prevents stale retries overwriting newer requests)
+// Packed atomic power transition request:
+//   bits [63:32] = monotonic power gen
+//   bits [31:2]  = rescue gen snapshot (30-bit) when intent was decided
+//   bits [1:0]   = code (0=none, 1=OFF, 2=ON)
+volatile uint64_t gPowerReq = 0;
+// Independent hardware rescue event: monotonic generation + pending flag so rescue can never
+// be dropped or overwritten by queued/late OFF, in-flight fade, or write-zero within guard window.
+volatile uint32_t gRescueGen = 0;
+volatile uint32_t gRescuePending = 0;
+volatile uint32_t gRescueFloorPowerGen = 0;
 IOTimerEventSource *gReqTimer = nullptr;
+
+constexpr uint32_t kRescueGenMask30 = 0x3fffffffu;
+
+inline uint64_t packPowerReq(uint32_t gen, uint32_t rescueGen, uint32_t code) {
+    return ((uint64_t)gen << 32) |
+           ((uint64_t)(rescueGen & kRescueGenMask30) << 2) |
+           (uint64_t)(code & 3u);
+}
+
+inline uint32_t publishPowerReq(uint32_t code, uint32_t rescueGen) {
+    uint64_t cur = __atomic_load_n(&gPowerReq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t nextGen = (uint32_t)(cur >> 32) + 1u;
+        if (nextGen == 0u) nextGen = 1u;
+        const uint64_t desired = packPowerReq(nextGen, rescueGen, code);
+        if (__atomic_compare_exchange_n(&gPowerReq, &cur, desired,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return nextGen;
+        }
+    }
+}
+
+inline uint32_t cancelPendingPowerOffForRescue() {
+    uint64_t cur = __atomic_load_n(&gPowerReq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t curGen = (uint32_t)(cur >> 32);
+        const uint32_t curRgen = (uint32_t)((cur >> 2) & kRescueGenMask30);
+        const uint32_t curCode = (uint32_t)(cur & 3u);
+        if (curCode != 1u) {
+            return curGen;
+        }
+        const uint64_t desired = packPowerReq(curGen, curRgen, 0u);
+        if (__atomic_compare_exchange_n(&gPowerReq, &cur, desired,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return curGen;
+        }
+    }
+}
+
+inline bool consumePowerReq(uint32_t *outGen, uint32_t *outRescueGen, uint32_t *outCode) {
+    uint64_t cur = __atomic_load_n(&gPowerReq, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t gen = (uint32_t)(cur >> 32);
+        const uint32_t rgen = (uint32_t)((cur >> 2) & kRescueGenMask30);
+        const uint32_t code = (uint32_t)(cur & 3u);
+        if (code == 0u) {
+            *outGen = gen;
+            *outRescueGen = rgen;
+            *outCode = 0u;
+            return false;
+        }
+        const uint64_t desired = packPowerReq(gen, rgen, 0u);
+        if (__atomic_compare_exchange_n(&gPowerReq, &cur, desired,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            *outGen = gen;
+            *outRescueGen = rgen;
+            *outCode = code;
+            return true;
+        }
+    }
+}
+
+inline uint32_t currentPowerReqGen() {
+    return (uint32_t)(__atomic_load_n(&gPowerReq, __ATOMIC_ACQUIRE) >> 32);
+}
+
+inline bool powerGenNotNewer(uint32_t gen, uint32_t floorGen) {
+    return (int32_t)(gen - floorGen) <= 0;
+}
+
+inline bool rescueGenOlder30(uint32_t stamped, uint32_t live) {
+    const int32_t diff = (int32_t)(((stamped - live) & kRescueGenMask30) << 2);
+    return diff < 0;
+}
+
+inline uint32_t clampLitLevel(uint32_t lvl) {
+    if (lvl < kMinLitLevel) return kMinLitLevel;
+    if (lvl > kMaxLevel) return kMaxLevel;
+    return lvl;
+}
 
 inline volatile uint32_t *pinCtl(uint32_t pin) {
     return reinterpret_cast<volatile uint32_t *>(gTlmmVa + (uintptr_t)pin * kPinStride + kPinCtlOff);
@@ -243,7 +339,10 @@ bool applyHardwareLevel(uint32_t requested, bool force, bool allowCutStr = false
     bool ok = awWrite2(kRegBrtMsb, msb, lsb);
     if (ok && wantOn != gStrIsOn) {
         ok = awWriteReg(kRegStrEn, wantOn ? gStrEnOn : 0x00u);
-        if (ok) gStrIsOn = wantOn;
+        if (ok) {
+            gStrIsOn = wantOn;
+            __atomic_store_n(&gStrIsOnAtomic, wantOn ? 1u : 0u, __ATOMIC_RELEASE);
+        }
     }
     if (ok && gWriteCount < 4u) {
         uint8_t rbMsb = 0, rbLsb = 0;
@@ -253,7 +352,10 @@ bool applyHardwareLevel(uint32_t requested, bool force, bool allowCutStr = false
             ok = awWrite2(kRegBrtMsb, msb, lsb);
             if (ok && wantOn) {
                 ok = awWriteReg(kRegStrEn, gStrEnOn);
-                if (ok) gStrIsOn = true;
+                if (ok) {
+                    gStrIsOn = true;
+                    __atomic_store_n(&gStrIsOnAtomic, 1u, __ATOMIC_RELEASE);
+                }
             }
         }
     }
@@ -270,43 +372,139 @@ class BaldurBacklight : public IOService {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *reqTimer = nullptr;
     uint32_t level = kDefaultLevel, from = kDefaultLevel, to = kDefaultLevel;
+    uint32_t stableLitTarget = kDefaultLevel;
     uint64_t startAbs = 0, periodAbs = 0;
     uint32_t setCount = 0;
     uint32_t powerRetryCount = 0;
     uint32_t lastPowerGen = 0;
+    uint32_t rescueRetryCount = 0;
+    uint32_t activeRescueGen = 0;
+    uint32_t rescueFloorPowerGen = 0;
+    bool rescueInProgress = false;
+    bool rescueGuardActive = false;
+    uint64_t rescueGuardUntilAbs = 0;
     bool displayOn = true;
 
     static constexpr uint32_t kMaxPowerRetries = 5u;
+    static constexpr uint32_t kMaxRescueRetries = 10u;
+    static constexpr uint32_t kRescueGuardMs = 1200u;
 
     static inline const OSMetaClass *gAppleClass = nullptr;
     static inline bool gImpersonating = false;
 
     static uint64_t nowAbs() { return mach_absolute_time(); }
 
+    void recordStableLitTarget(uint32_t lvl) {
+        if (lvl > 0u) {
+            stableLitTarget = clampLitLevel(lvl);
+            __atomic_store_n(&gLastLitLevel, stableLitTarget, __ATOMIC_RELEASE);
+        }
+    }
+
+    uint32_t resolvedLitTarget() const {
+        return clampLitLevel(
+            stableLitTarget ? stableLitTarget
+                            : (gInitLevel > 0 ? (uint32_t)gInitLevel : kDefaultLevel));
+    }
+
     bool applyCurrent(bool force = false) {
+        /* Never overwrite stableLitTarget from intermediate fade steps! */
         __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
         if (!displayOn) return true;
         /* Cut STR_EN when macOS Display Sleep explicitly requests brightness == 0. */
         return applyHardwareLevel(level, force, level == 0u);
     }
 
-    void schedulePowerRetry(uint32_t reqCode, uint32_t reqGen) {
+    void schedulePowerRetry(uint32_t reqCode, uint32_t reqGen, uint32_t stampedRescueGen) {
         /* Only retry if no newer power transition arrived and retry budget remains. */
-        if (__atomic_load_n(&gPowerReqGen, __ATOMIC_ACQUIRE) != reqGen) return;
+        if (currentPowerReqGen() != reqGen) return;
+        if (reqCode == 1u) {
+            const uint32_t liveRescue = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+            if (rescueInProgress || rescueGenOlder30(stampedRescueGen, liveRescue)) {
+                return;
+            }
+        }
         if (powerRetryCount >= kMaxPowerRetries) {
             printf("BALDUR Backlight: power req=%u gen=%u failed after %u retries; giving up\n",
                    reqCode, reqGen, powerRetryCount);
             return;
         }
         powerRetryCount++;
-        uint32_t expected = 0u;
-        if (__atomic_compare_exchange_n(&gPowerStateReq, &expected, reqCode,
+        uint64_t expected = packPowerReq(reqGen, stampedRescueGen, 0u);
+        const uint64_t desired = packPowerReq(reqGen, stampedRescueGen, reqCode);
+        if (__atomic_compare_exchange_n(&gPowerReq, &expected, desired,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if (reqTimer) reqTimer->setTimeoutMS(20u * powerRetryCount);
         }
     }
 
-    void handlePower(bool on, uint32_t reqGen) {
+    void scheduleRescueRetry(uint32_t rgen) {
+        if (__atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE) != rgen) {
+            if (reqTimer) reqTimer->setTimeoutUS(1);
+            return;
+        }
+        if (rescueRetryCount >= kMaxRescueRetries) {
+            printf("BALDUR Backlight: rescue gen=%u failed after %u retries; keeping rescue guard\n",
+                   rgen, rescueRetryCount);
+            rescueInProgress = false;
+            return;
+        }
+        rescueRetryCount++;
+        __atomic_store_n(&gRescuePending, 1u, __ATOMIC_RELEASE);
+        if (reqTimer) reqTimer->setTimeoutMS(20u * rescueRetryCount);
+    }
+
+    void handleRescue(uint32_t rgen) {
+        fade->cancelTimeout();
+        if (rgen != activeRescueGen) {
+            activeRescueGen = rgen;
+            rescueRetryCount = 0u;
+        }
+        rescueFloorPowerGen = __atomic_load_n(&gRescueFloorPowerGen, __ATOMIC_ACQUIRE);
+        rescueInProgress = true;
+        rescueGuardActive = true;
+        rescueGuardUntilAbs = 0;
+
+        /* Discard any stale pending brightness request queued prior to or during rescue. */
+        (void)__atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
+
+        displayOn = true;
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+        const uint32_t target = resolvedLitTarget();
+        level = from = to = target;
+        if (!applyCurrent(true)) {
+            scheduleRescueRetry(rgen);
+            return;
+        }
+        recordStableLitTarget(target);
+        rescueInProgress = false;
+        rescueRetryCount = 0u;
+        uint64_t guardTicks = 0;
+        nanoseconds_to_absolutetime((uint64_t)kRescueGuardMs * NSEC_PER_MSEC, &guardTicks);
+        rescueGuardUntilAbs = nowAbs() + guardTicks;
+        publishParams(level);
+        printf("BALDUR Backlight: rescue gen=%u hardware lit level=%u (guard=%ums)\n",
+               rgen, level, kRescueGuardMs);
+    }
+
+    void handlePower(bool on, uint32_t reqGen, uint32_t stampedRescueGen) {
+        if (!on) {
+            const uint32_t liveRescue = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+            /* Never let a pre-rescue or in-progress rescue OFF override hardware rescue. */
+            if (rescueInProgress ||
+                __atomic_load_n(&gRescuePending, __ATOMIC_ACQUIRE) != 0u ||
+                rescueGenOlder30(stampedRescueGen, liveRescue) ||
+                (activeRescueGen != 0u &&
+                 (rescueGenOlder30(stampedRescueGen, activeRescueGen) ||
+                  powerGenNotNewer(reqGen, rescueFloorPowerGen)))) {
+                printf("BALDUR Backlight: dropped stale OFF reqGen=%u stampedRgen=%u (liveRgen=%u active=%u floor=%u inProg=%u)\n",
+                       reqGen, stampedRescueGen, liveRescue, activeRescueGen,
+                       rescueFloorPowerGen, rescueInProgress ? 1u : 0u);
+                return;
+            }
+            /* A genuinely newer post-rescue power OFF (normal Display Sleep) ends the rescue guard. */
+            rescueGuardActive = false;
+        }
         fade->cancelTimeout();
         if (reqGen != lastPowerGen) {
             lastPowerGen = reqGen;
@@ -314,35 +512,58 @@ class BaldurBacklight : public IOService {
         }
         if (!on) {
             displayOn = false;
+            __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
             if (!applyHardwareLevel(0u, true, true)) {
-                schedulePowerRetry(1u, reqGen);
+                schedulePowerRetry(1u, reqGen, stampedRescueGen);
             } else {
                 powerRetryCount = 0u;
             }
             return;
         }
         displayOn = true;
-        const uint32_t target = (level > 0u) ? level : (gInitLevel > 0 ? (uint32_t)gInitLevel : kDefaultLevel);
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+        /* Always restore stableLitTarget (never adopt intermediate mid-fade level). */
+        const uint32_t target = resolvedLitTarget();
         level = from = to = target;
         if (!applyCurrent(true)) {
-            schedulePowerRetry(2u, reqGen);
+            schedulePowerRetry(2u, reqGen, stampedRescueGen);
         } else {
             powerRetryCount = 0u;
+            publishParams(level);
         }
     }
 
     static void reqFired(OSObject *owner, IOTimerEventSource *) {
         BaldurBacklight *self = static_cast<BaldurBacklight *>(owner);
         if (!self) return;
-        const uint32_t gen = __atomic_load_n(&gPowerReqGen, __ATOMIC_ACQUIRE);
-        const uint32_t p = __atomic_exchange_n(&gPowerStateReq, 0u, __ATOMIC_ACQ_REL);
-        if (p == 1u) {
-            self->handlePower(false, gen);
-        } else if (p == 2u) {
-            self->handlePower(true, gen);
+
+        /* 1. Highest priority: independent hardware rescue event. */
+        if (__atomic_exchange_n(&gRescuePending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            const uint32_t rgen = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+            self->handleRescue(rgen);
+            if (self->rescueInProgress) {
+                return;
+            }
         }
+
+        /* 2. Packed atomic power transition (gen, stampedRescueGen, code). */
+        uint32_t gen = 0u, stampedRgen = 0u, p = 0u;
+        if (consumePowerReq(&gen, &stampedRgen, &p)) {
+            if (p == 1u) {
+                self->handlePower(false, gen, stampedRgen);
+            } else if (p == 2u) {
+                self->handlePower(true, gen, stampedRgen);
+            }
+        }
+
+        /* 3. Property brightness / fade request (stamped with gRescueGen at enqueue). */
         uint64_t r = __atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
-        if (r >> 63) self->beginFade((uint32_t)((r >> 16) & 0xffffu), (uint32_t)(r & 0xffffu));
+        if (r >> 63) {
+            const uint32_t reqRgen = (uint32_t)((r >> 32) & 0x7fffffffu);
+            const uint32_t goal = (uint32_t)((r >> 16) & 0xffffu);
+            const uint32_t ms = (uint32_t)(r & 0xffffu);
+            self->beginFade(goal, ms, reqRgen);
+        }
     }
 
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
@@ -356,23 +577,59 @@ class BaldurBacklight : public IOService {
         }
         if (next != self->level) {
             self->level = next;
-            (void)self->applyCurrent(false);
+            if (self->applyCurrent(false)) {
+                self->publishParams(self->level);
+            }
         }
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
 
-    void beginFade(uint32_t goal, uint32_t ms) {
+    void beginFade(uint32_t goal, uint32_t ms, uint32_t reqRgen) {
+        if (goal == 0u) {
+            if (rescueInProgress || __atomic_load_n(&gRescuePending, __ATOMIC_ACQUIRE) != 0u) {
+                printf("BALDUR Backlight: rejected late goal=0 during active rescue (rgen=%u)\n", activeRescueGen);
+                return;
+            }
+            if (rescueGuardActive) {
+                const bool olderThanRescue =
+                    (activeRescueGen != 0u &&
+                     ((int32_t)(((reqRgen - activeRescueGen) & 0x7fffffffu) << 1) < 0));
+                const bool withinWindow = (nowAbs() < rescueGuardUntilAbs);
+                if (olderThanRescue || withinWindow) {
+                    printf("BALDUR Backlight: rejected late goal=0 in %ums rescue guard (reqRgen=%u active=%u)\n",
+                           kRescueGuardMs, reqRgen, activeRescueGen);
+                    return;
+                }
+                /* Bounded 1200ms rescue window expired: resume normal write-zero handling. */
+                rescueGuardActive = false;
+            }
+        }
         fade->cancelTimeout();
         if (!displayOn) {
-            /* Display is OFF: remember latest requested target without lighting STR_EN. */
+            /* Display is OFF: remember stable target if non-zero without lighting STR_EN. */
+            if (goal > 0u) {
+                recordStableLitTarget(goal);
+            }
             level = from = to = goal;
             __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
             return;
         }
         if (ms == 0u) {
             level = from = to = goal;
-            (void)applyCurrent(false);
+            if (applyCurrent(false)) {
+                /* Non-zero write updates stableLitTarget on hardware success,
+                 * but intentionally keeps any active rescue guard window intact against late zero writes. */
+                if (goal > 0u) {
+                    recordStableLitTarget(goal);
+                }
+                publishParams(level);
+            } else {
+                publishParams(gLastShown >= 0 ? (uint32_t)gLastShown : 0u);
+            }
             return;
+        }
+        if (goal > 0u) {
+            recordStableLitTarget(goal);
         }
         from = level;
         to = goal;
@@ -439,6 +696,8 @@ class BaldurBacklight : public IOService {
         int32_t rd = gInitLevel;
         if (rd > (int32_t)kMaxLevel) rd = (int32_t)kMaxLevel;
         level = from = to = (rd > 0) ? (uint32_t)rd : kDefaultLevel;
+        recordStableLitTarget(level);
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
         gLastShown = (int32_t)level;
 
@@ -475,6 +734,7 @@ public:
         gCfg4Upper = cfg4 & 0xf0u;
         if (strEn != 0u) gStrEnOn = strEn;
         gStrIsOn = (strEn != 0u);
+        __atomic_store_n(&gStrIsOnAtomic, gStrIsOn ? 1u : 0u, __ATOMIC_RELEASE);
         gInitLevel = (int32_t)lvl;
         printf("BALDUR Backlight: AW99706A probe ok: cfg0=0x%02x cfg4=0x%02x cfg5=0x%02x str=0x%02x lvl=%u\n",
                cfg0, cfg4, cfg5, strEn, lvl);
@@ -538,9 +798,11 @@ public:
                    __atomic_load_n(&gWriteCount, __ATOMIC_RELAXED),
                    __atomic_load_n(&gWriteErrors, __ATOMIC_RELAXED));
         }
-        __atomic_store_n(&gRequest, (1ULL << 63) | ((uint64_t)goal << 16) | ms, __ATOMIC_RELEASE);
+        const uint32_t rgen = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE) & 0x7fffffffu;
+        __atomic_store_n(&gRequest,
+                         (1ULL << 63) | ((uint64_t)rgen << 32) | ((uint64_t)goal << 16) | ms,
+                         __ATOMIC_RELEASE);
         reqTimer->setTimeoutUS(1);
-        publishParams(goal);
         return kIOReturnSuccess;
     }
 };
@@ -556,22 +818,62 @@ const OSMetaClass *BaldurBacklight::getMetaClass() const {
 OSMetaClassConstructorInit(BaldurBacklight, IOService, )
 OSDefineDefaultStructors(BaldurBacklight, IOService)
 
-extern "C" void baldur_backlight_sleep(bool dark) {
+extern "C" bool baldur_backlight_is_dark(void) {
+    return (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) == 0u) ||
+           (__atomic_load_n(&gStrIsOnAtomic, __ATOMIC_ACQUIRE) == 0u) ||
+           (__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE) == 0u);
+}
+
+extern "C" void baldur_backlight_ensure_lit(void) {
     if (!gTlmmVa || !gBusLock) return;
     IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);
-    if (timer) {
-        __atomic_add_fetch(&gPowerReqGen, 1u, __ATOMIC_ACQ_REL);
-        __atomic_store_n(&gPowerStateReq, dark ? 1u : 2u, __ATOMIC_RELEASE);
-        timer->setTimeoutUS(1);
+    const uint32_t rgen = __atomic_add_fetch(&gRescueGen, 1u, __ATOMIC_ACQ_REL);
+    const uint32_t floorGen = cancelPendingPowerOffForRescue();
+    __atomic_store_n(&gRescueFloorPowerGen, floorGen, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRequest, 0ULL, __ATOMIC_RELEASE);
+    if (!timer) {
+        const uint32_t lit = clampLitLevel(__atomic_load_n(&gLastLitLevel, __ATOMIC_ACQUIRE));
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCurrentLevel, lit, __ATOMIC_RELEASE);
+        (void)applyHardwareLevel(lit, true, false);
         return;
     }
-    (void)applyHardwareLevel(dark ? 0u : (gInitLevel > 0 ? (uint32_t)gInitLevel : kDefaultLevel),
-                             true, dark);
+    __atomic_store_n(&gRescuePending, 1u, __ATOMIC_RELEASE);
+    timer->setTimeoutUS(1);
+    printf("BALDUR Backlight: emergency rescue queued gen=%u floorPowerGen=%u (lastLit=%u)\n",
+           rgen, floorGen, __atomic_load_n(&gLastLitLevel, __ATOMIC_ACQUIRE));
+}
+
+extern "C" uint32_t baldur_backlight_rescue_gen(void) {
+    return __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen) {
+    if (!gTlmmVa || !gBusLock) return false;
+    const uint32_t liveRescue = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+    if (!on && rescueGenOlder30(expectedRescueGen, liveRescue)) {
+        printf("BALDUR Backlight: dropped pre-rescue OFF at enqueue (expectedRgen=%u liveRgen=%u)\n",
+               expectedRescueGen, liveRescue);
+        return true;
+    }
+    IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);
+    if (timer) {
+        (void)publishPowerReq(on ? 2u : 1u, expectedRescueGen);
+        timer->setTimeoutUS(1);
+        return true;
+    }
+    const uint32_t lit = clampLitLevel(__atomic_load_n(&gLastLitLevel, __ATOMIC_ACQUIRE));
+    return applyHardwareLevel(on ? lit : 0u, true, !on);
+}
+
+extern "C" void baldur_backlight_sleep(bool dark) {
+    const uint32_t rgen = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+    (void)baldur_backlight_power_for_rescue_gen(!dark, rgen);
 }
 
 extern "C" bool baldur_backlight_power(bool on) {
-    baldur_backlight_sleep(!on);
-    return gTlmmVa != nullptr;
+    const uint32_t rgen = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
+    return baldur_backlight_power_for_rescue_gen(on, rgen);
 }
 
 extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,

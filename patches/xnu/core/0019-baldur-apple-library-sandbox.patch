@@ -1,0 +1,828 @@
+Subject: [PATCH] baldur: materialize /Library/Apple installer sandbox with SIP flags
+
+Fixes macOS 27.3 system_installd failing to install Apple-signed update
+packages (Command Line Tools, XProtect, MRT) with PKInstallErrorDomain
+Code=100 caused by EROFS when creating tamper-proof installer sandboxes
+under /Library/Apple/System/Library/InstallerSandboxes or atomically
+replacing bundles under /Library/Apple/System/Library/CoreServices.
+
+Upstream make-macos-data-seed.py replaces /System/Volumes/Data/Library/Apple
+with a symlink to the read-only system volume template
+(/System/Library/Templates/Data/Library/Apple), and strips SF_RESTRICTED
+flags on SIP-protected Data directories during seed creation.
+
+In bsd/kern/kern_exec.c:
+1. Add native_owner_macos_apple_library_prepare(void), invoked from
+   native_owner_macos_data_prepare() immediately after
+   native_owner_data_stage = 4 and BEFORE native_owner_data_firmlinks()
+   (always non-fatal; boot-arg baldur-apple-sandbox=0 skips it).
+2. Using vfs_context_kernel():
+   - Materialize 6 real 0755 root:wheel directories on the Data volume:
+     Apple, Apple/System, Apple/System/Library,
+     Apple/System/Library/InstallerSandboxes,
+     Apple/System/Library/Receipts, and
+     Apple/System/Library/CoreServices.
+   - If /System/Volumes/Data/Library/Apple is missing (ENOENT) or a
+     symlink (VLNK): safely clear/restore any blocking flags on parent
+     and link, unlink1() the symlink, and create all 6 real directories.
+   - If /System/Volumes/Data/Library/Apple is already a real directory
+     (VDIR, subsequent boot, fresh Data seed, or recovery after an
+     interrupted migration): ensure any missing subdirectories among
+     the 5 required child paths are created (temporarily clearing and
+     restoring SF_RESTRICTED on the immediate parent only when needed).
+   - On the common path after VLNK/VDIR merge (before final SF_RESTRICTED
+     application), run 5 native_apple_lib_link_dir() passes (Apple,
+     System, System/Library skipping InstallerSandboxes/Receipts/CoreServices,
+     CoreServices, and Receipts) to idempotently symlink missing template
+     entries (keeping bundles such as XProtect.bundle, MRT.app, and kexts
+     as intact directory symlinks while CoreServices itself is writable for
+     atomic replacement). Only when an entry is missing (ENOENT) is
+     SF_RESTRICTED lazily cleared on dst_dir and restored before return;
+     when all entries already exist, zero writes or flag churn occur.
+3. Idempotently ensure root:wheel 0755 on all 6 directories (temporarily
+   clearing and restoring SF_RESTRICTED only when uid/gid/mode actually
+   need updating), apply SF_RESTRICTED bottom-up (CoreServices, Receipts,
+   InstallerSandboxes, System/Library, System, Apple) without setting
+   com.apple.rootless xattr so system_installd retains write access, and
+   ensure SF_NOUNLINK on /System/Volumes/Data/Library without adding
+   SF_RESTRICTED to /Library. Surface link and flag clear/restore errors
+   in native_owner_apple_library_status while staying strictly non-fatal.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 56eba88..3fd552b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10093,6 +10093,765 @@ native_gpu_addon_release(void)
+ 	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
+ }
+ 
++/*
++ * Ensure /System/Volumes/Data/Library/Apple is a real writable directory on the Data
++ * volume with SIP-protected installer sandbox, receipt, and CoreServices directories
++ * rather than a symlink to the read-only system template.
++ *
++ * Upstream make-macos-data-seed.py replaces /System/Volumes/Data/Library/Apple with a
++ * symlink to /System/Library/Templates/Data/Library/Apple (read-only system volume) to
++ * save space and avoid intra-bundle kext symlinks. Under SIP, system_installd requires
++ * a writable, SF_RESTRICTED tamper-proof sandbox repository at
++ * /Library/Apple/System/Library/InstallerSandboxes (plus writable Receipts and
++ * CoreServices so XProtect/MRT bundles can be atomically replaced in place), and
++ * SF_NOUNLINK on /Library. When /Library/Apple resolves to the read-only system volume,
++ * PackageKit fails with EROFS and wraps it as PKInstallErrorDomain Code=100.
++ *
++ * Runs right after /System/Volumes/Data is mounted read-write (stage 4) and before
++ * native_owner_data_firmlinks(), so /Library/Apple also firmlinks cleanly. Never fatal;
++ * boot-arg baldur-apple-sandbox=0 skips this step.
++ */
++volatile int native_owner_apple_library_migrated = 0;
++volatile int native_owner_apple_library_linked = 0;
++volatile int native_owner_apple_library_status = 0;
++
++static int
++native_apple_lib_clear_flags(const char *path, uint32_t mask, uint32_t *cleared_out,
++    vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	uint32_t to_clear = 0;
++	int error;
++
++	if (cleared_out != NULL) {
++		*cleared_out = 0;
++	}
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	error = vnode_getattr(vp, &va, ctx);
++	if (error == 0 && VATTR_IS_SUPPORTED(&va, va_flags)) {
++		to_clear = va.va_flags & mask;
++		if (to_clear != 0) {
++			uint32_t updated = va.va_flags & ~to_clear;
++			struct vnode_attr set_va;
++			VATTR_INIT(&set_va);
++			VATTR_SET(&set_va, va_flags, updated);
++			error = vnode_setattr(vp, &set_va, ctx);
++			if (error == 0 && cleared_out != NULL) {
++				*cleared_out = to_clear;
++			}
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static int
++native_apple_lib_set_flags(const char *path, uint32_t mask, bool require_dir,
++    vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int error;
++
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	if (require_dir && vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return ENOTDIR;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	error = vnode_getattr(vp, &va, ctx);
++	if (error == 0) {
++		uint32_t current = VATTR_IS_SUPPORTED(&va, va_flags) ? va.va_flags : 0;
++		if ((current & mask) != mask) {
++			struct vnode_attr set_va;
++			VATTR_INIT(&set_va);
++			VATTR_SET(&set_va, va_flags, current | mask);
++			error = vnode_setattr(vp, &set_va, ctx);
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static int
++native_apple_lib_ensure_dir_mode(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int error;
++
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return ENOTDIR;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_flags);
++	error = vnode_getattr(vp, &va, ctx);
++	if (error == 0) {
++		bool need_update = false;
++		if (!VATTR_IS_SUPPORTED(&va, va_uid) || va.va_uid != 0) {
++			need_update = true;
++		}
++		if (!VATTR_IS_SUPPORTED(&va, va_gid) || va.va_gid != 0) {
++			need_update = true;
++		}
++		if (!VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & ALLPERMS) != 0755) {
++			need_update = true;
++		}
++		if (need_update) {
++			uint32_t orig_flags = VATTR_IS_SUPPORTED(&va, va_flags) ? va.va_flags : 0;
++			uint32_t cleared = orig_flags & SF_RESTRICTED;
++			bool cleared_ok = false;
++
++			if (cleared != 0) {
++				struct vnode_attr clr_va;
++				VATTR_INIT(&clr_va);
++				VATTR_SET(&clr_va, va_flags, orig_flags & ~cleared);
++				error = vnode_setattr(vp, &clr_va, ctx);
++				if (error == 0) {
++					cleared_ok = true;
++				}
++			}
++			if (error == 0) {
++				struct vnode_attr set_va;
++				VATTR_INIT(&set_va);
++				VATTR_SET(&set_va, va_uid, 0);
++				VATTR_SET(&set_va, va_gid, 0);
++				VATTR_SET(&set_va, va_mode, 0755);
++				error = vnode_setattr(vp, &set_va, ctx);
++			}
++			if (cleared_ok) {
++				struct vnode_attr rest_va;
++				VATTR_INIT(&rest_va);
++				VATTR_SET(&rest_va, va_flags, orig_flags);
++				int rest_err = vnode_setattr(vp, &rest_va, ctx);
++				if (rest_err != 0) {
++					printf("owner Data: apple library restore flags on %s failed (%d)\n",
++					    path, rest_err);
++					if (error == 0) {
++						error = rest_err;
++					}
++				}
++			}
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static int
++native_apple_lib_mkdir(const char *path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP, dvp = NULLVP;
++	struct vnode_attr va;
++	struct nameidata nd;
++	int update_flags = 0;
++	int error;
++
++	/*
++	 * Early-boot kernel context (vfs_context_kernel(), pre-launchd): intentionally
++	 * omit AUDITVNPATH1 and pass VN_CREATE_NOAUTH; vn_create() still runs
++	 * vnode_label(..., VNODE_LABEL_CREATE) when CONFIG_MACF is enabled.
++	 */
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(path), ctx);
++	nd.ni_cnd.cn_flags |= WILLBEDIR;
++	nd.ni_flag = NAMEI_COMPOUNDMKDIR;
++
++continue_lookup:
++	error = namei(&nd);
++	if (error != 0) {
++		return error;
++	}
++	dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++
++	if (vp != NULLVP) {
++		error = (vnode_vtype(vp) == VDIR) ? EEXIST : ENOTDIR;
++		goto out;
++	}
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, 0755);
++	VATTR_SET(&va, va_uid, 0);
++	VATTR_SET(&va, va_gid, 0);
++
++	error = vn_create(dvp, &vp, &nd, &va, VN_CREATE_NOAUTH, 0, NULL, ctx);
++	if (error == EKEEPLOOKING) {
++		nd.ni_vp = vp;
++		vp = NULLVP;
++		goto continue_lookup;
++	}
++	if (error != 0) {
++		goto out;
++	}
++
++	if (vp != NULLVP) {
++		if (vp->v_name == NULL) {
++			update_flags |= VNODE_UPDATE_NAME;
++		}
++		if (vp->v_parent == NULLVP) {
++			update_flags |= VNODE_UPDATE_PARENT;
++		}
++		if (update_flags != 0) {
++			vnode_update_identity(vp, dvp, nd.ni_cnd.cn_nameptr,
++			    nd.ni_cnd.cn_namelen, nd.ni_cnd.cn_hash, update_flags);
++		}
++	}
++
++out:
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	return error;
++}
++
++static int
++native_apple_lib_ensure_dir(const char *parent, const char *path,
++    int *flag_err_out, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	uint32_t parent_cleared = 0;
++	int error;
++
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error == 0) {
++		enum vtype vt = vnode_vtype(vp);
++		vnode_put(vp);
++		return (vt == VDIR) ? 0 : ENOTDIR;
++	}
++	if (error != ENOENT) {
++		return error;
++	}
++
++	if (parent != NULL) {
++		int clr_err = native_apple_lib_clear_flags(parent, SF_RESTRICTED,
++		    &parent_cleared, ctx);
++		if (clr_err != 0) {
++			printf("owner Data: apple library clear flags on %s failed (%d)\n",
++			    parent, clr_err);
++			if (flag_err_out != NULL && *flag_err_out == 0) {
++				*flag_err_out = clr_err;
++			}
++		}
++	}
++	error = native_apple_lib_mkdir(path, ctx);
++	if (error == EEXIST) {
++		error = 0;
++	}
++	if (parent != NULL && parent_cleared != 0) {
++		int rest_err = native_apple_lib_set_flags(parent, parent_cleared, true, ctx);
++		if (rest_err != 0) {
++			printf("owner Data: apple library restore flags on %s failed (%d)\n",
++			    parent, rest_err);
++			if (flag_err_out != NULL && *flag_err_out == 0) {
++				*flag_err_out = rest_err;
++			}
++		}
++	}
++	return error;
++}
++
++static int
++native_apple_lib_symlink(char *target, const char *link_path, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP, dvp = NULLVP;
++	struct vnode_attr va;
++	struct nameidata nd;
++	int error;
++
++	/*
++	 * Early-boot kernel context (vfs_context_kernel(), pre-launchd): intentionally
++	 * omit AUDITVNPATH1 and pass noauth=1 to vnode_authattr_new().
++	 */
++	NDINIT(&nd, CREATE, OP_SYMLINK, LOCKPARENT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(link_path), ctx);
++	error = namei(&nd);
++	if (error != 0) {
++		return error;
++	}
++	dvp = nd.ni_dvp;
++	vp = nd.ni_vp;
++
++	if (vp != NULLVP) {
++		error = EEXIST;
++		goto out;
++	}
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VLNK);
++	VATTR_SET(&va, va_mode, 0755);
++	VATTR_SET(&va, va_uid, 0);
++	VATTR_SET(&va, va_gid, 0);
++
++	error = vnode_authattr_new(dvp, &va, 1, ctx);
++	if (error == 0) {
++		vp = NULLVP;
++		error = VNOP_SYMLINK(dvp, &vp, &nd.ni_cnd, &va, target, ctx);
++	}
++	if (error == 0 && vp != NULLVP) {
++		error = vnode_setattr_fallback(vp, &va, ctx);
++	}
++#if CONFIG_MACF
++	if (error == 0 && vp != NULLVP) {
++		error = vnode_label(vnode_mount(vp), dvp, vp, &nd.ni_cnd, VNODE_LABEL_CREATE, ctx);
++	}
++#endif
++	if (error == 0 && vp != NULLVP) {
++		int update_flags = 0;
++		if (vp->v_name == NULL) {
++			update_flags |= VNODE_UPDATE_NAME;
++		}
++		if (vp->v_parent == NULLVP) {
++			update_flags |= VNODE_UPDATE_PARENT;
++		}
++		if (update_flags != 0) {
++			vnode_update_identity(vp, dvp, nd.ni_cnd.cn_nameptr,
++			    nd.ni_cnd.cn_namelen, nd.ni_cnd.cn_hash, update_flags);
++		}
++	}
++
++out:
++	nameidone(&nd);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	if (dvp != NULLVP) {
++		vnode_put(dvp);
++	}
++	return error;
++}
++
++static int
++native_apple_lib_link_dir(const char *src_dir, const char *dst_dir,
++    const char *const *skip_names, size_t skip_count, int *linked_out,
++    vfs_context_t ctx)
++{
++	const uint32_t entries_size = 4096;
++	vnode_t dir = NULLVP;
++	vnode_t dst_vp = NULLVP;
++	uint8_t *entries = NULL;
++	char *src_path = NULL;
++	char *dst_path = NULL;
++	uint32_t dst_cleared = 0;
++	bool dst_unlock_attempted = false;
++	int error;
++	int first_err = 0;
++
++	error = vnode_lookup(src_dir, 0, &dir, ctx);
++	if (error == ENOENT) {
++		return 0;
++	}
++	if (error != 0) {
++		return error;
++	}
++	if (vnode_vtype(dir) != VDIR) {
++		vnode_put(dir);
++		return ENOTDIR;
++	}
++
++	error = vnode_lookup(dst_dir, VNODE_LOOKUP_NOFOLLOW, &dst_vp, ctx);
++	if (error != 0) {
++		vnode_put(dir);
++		return error;
++	}
++	if (vnode_vtype(dst_vp) != VDIR) {
++		vnode_put(dst_vp);
++		vnode_put(dir);
++		return ENOTDIR;
++	}
++	vnode_put(dst_vp);
++	dst_vp = NULLVP;
++
++	entries = kalloc_data(entries_size, Z_WAITOK);
++	src_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	dst_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (entries == NULL || src_path == NULL || dst_path == NULL) {
++		error = ENOMEM;
++		goto out;
++	}
++
++	while (dir != NULLVP) {
++		error = VNOP_OPEN(dir, FREAD, ctx);
++		if (error != 0) {
++			break;
++		}
++		off_t offset = 0;
++		for (int eof = 0; error == 0 && !eof;) {
++			uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++			if (uio == NULL) {
++				error = ENOMEM;
++				break;
++			}
++			if (uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size) != 0) {
++				uio_free(uio);
++				error = EINVAL;
++				break;
++			}
++			int count = 0;
++			error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++			user_ssize_t resid = uio_resid(uio);
++			offset = uio_offset(uio);
++			uio_free(uio);
++			if (error != 0) {
++				break;
++			}
++			if (resid < 0 || (uint64_t)resid > entries_size) {
++				error = EIO;
++				break;
++			}
++			uint32_t filled = entries_size - (uint32_t)resid;
++			if (filled == 0) {
++				break;
++			}
++			for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++				const struct direntry *entry =
++				    (const struct direntry *)(const void *)(entries + at);
++				uint32_t reclen = (uint32_t)entry->d_reclen;
++				if ((size_t)reclen < offsetof(struct direntry, d_name) ||
++				    at + reclen > filled) {
++					error = EINVAL;
++					break;
++				}
++				at += reclen;
++				if (entry->d_ino == 0 || entry->d_namlen == 0) {
++					continue;
++				}
++				size_t max_name = (size_t)reclen -
++				    offsetof(struct direntry, d_name);
++				if ((size_t)entry->d_namlen >= max_name ||
++				    entry->d_name[entry->d_namlen] != '\0') {
++					continue;
++				}
++				const char *name = entry->d_name;
++				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
++				    strchr(name, '/') != NULL) {
++					continue;
++				}
++				bool skip = false;
++				for (size_t s = 0; s < skip_count; ++s) {
++					if (strcmp(name, skip_names[s]) == 0) {
++						skip = true;
++						break;
++					}
++				}
++				if (skip) {
++					continue;
++				}
++				int src_len = snprintf(src_path, MAXPATHLEN, "%s/%s", src_dir, name);
++				int dst_len = snprintf(dst_path, MAXPATHLEN, "%s/%s", dst_dir, name);
++				if (src_len < 0 || (size_t)src_len >= MAXPATHLEN ||
++				    dst_len < 0 || (size_t)dst_len >= MAXPATHLEN) {
++					if (first_err == 0) {
++						first_err = ENAMETOOLONG;
++					}
++					continue;
++				}
++				vnode_t existing = NULLVP;
++				int exist_err = vnode_lookup(dst_path, VNODE_LOOKUP_NOFOLLOW,
++				    &existing, ctx);
++				if (exist_err == 0) {
++					vnode_put(existing);
++					continue;
++				}
++				if (exist_err != ENOENT) {
++					printf("owner Data: apple library lookup %s failed (%d)\n",
++					    dst_path, exist_err);
++					if (first_err == 0) {
++						first_err = exist_err;
++					}
++					continue;
++				}
++				if (!dst_unlock_attempted) {
++					dst_unlock_attempted = true;
++					int clr_err = native_apple_lib_clear_flags(dst_dir,
++					    SF_RESTRICTED, &dst_cleared, ctx);
++					if (clr_err != 0) {
++						printf("owner Data: apple library clear flags on %s failed (%d)\n",
++						    dst_dir, clr_err);
++						if (first_err == 0) {
++							first_err = clr_err;
++						}
++					}
++				}
++				int link_err = native_apple_lib_symlink(src_path, dst_path, ctx);
++				if (link_err == 0) {
++					(*linked_out)++;
++				} else if (link_err != EEXIST) {
++					printf("owner Data: apple library symlink %s -> %s failed (%d)\n",
++					    dst_path, src_path, link_err);
++					if (first_err == 0) {
++						first_err = link_err;
++					}
++				}
++			}
++		}
++		(void)VNOP_CLOSE(dir, FREAD, ctx);
++		if (error != 0) {
++			break;
++		}
++#if CONFIG_UNION_MOUNTS
++		if (vnode_mount(dir) != NULL && (vnode_mount(dir)->mnt_flag & MNT_UNION)) {
++			vnode_t lower = NULLVP;
++			if (lookup_traverse_union(dir, &lower, ctx) == 0) {
++				if (vnode_vtype(lower) == VDIR) {
++					vnode_put(dir);
++					dir = lower;
++					continue;
++				}
++				vnode_put(lower);
++			}
++		}
++#endif
++		break;
++	}
++
++out:
++	if (dir != NULLVP) {
++		vnode_put(dir);
++	}
++	if (dst_path != NULL) {
++		kfree_data(dst_path, MAXPATHLEN);
++	}
++	if (src_path != NULL) {
++		kfree_data(src_path, MAXPATHLEN);
++	}
++	if (entries != NULL) {
++		kfree_data(entries, entries_size);
++	}
++	if (dst_cleared != 0) {
++		int rest_err = native_apple_lib_set_flags(dst_dir, dst_cleared, true, ctx);
++		if (rest_err != 0) {
++			printf("owner Data: apple library restore flags on %s failed (%d)\n",
++			    dst_dir, rest_err);
++			if (first_err == 0) {
++				first_err = rest_err;
++			}
++		}
++	}
++	return error != 0 ? error : first_err;
++}
++
++static void
++native_owner_macos_apple_library_prepare(void)
++{
++	static const char dst_library[] = "/System/Volumes/Data/Library";
++	static const char dst_apple[] = "/System/Volumes/Data/Library/Apple";
++	static const char dst_system[] = "/System/Volumes/Data/Library/Apple/System";
++	static const char dst_syslib[] = "/System/Volumes/Data/Library/Apple/System/Library";
++	static const char dst_sandboxes[] =
++	    "/System/Volumes/Data/Library/Apple/System/Library/InstallerSandboxes";
++	static const char dst_receipts[] =
++	    "/System/Volumes/Data/Library/Apple/System/Library/Receipts";
++	static const char dst_coreservices[] =
++	    "/System/Volumes/Data/Library/Apple/System/Library/CoreServices";
++	static const char tpl_apple[] = "/System/Library/Templates/Data/Library/Apple";
++	static const char tpl_system[] = "/System/Library/Templates/Data/Library/Apple/System";
++	static const char tpl_syslib[] =
++	    "/System/Library/Templates/Data/Library/Apple/System/Library";
++	static const char tpl_coreservices[] =
++	    "/System/Library/Templates/Data/Library/Apple/System/Library/CoreServices";
++	static const char tpl_receipts[] =
++	    "/System/Library/Templates/Data/Library/Apple/System/Library/Receipts";
++	static const struct {
++		const char *parent;
++		const char *path;
++	} dirs[] = {
++		{ dst_library, dst_apple },
++		{ dst_apple, dst_system },
++		{ dst_system, dst_syslib },
++		{ dst_syslib, dst_sandboxes },
++		{ dst_syslib, dst_receipts },
++		{ dst_syslib, dst_coreservices },
++	};
++	static const char *const skip_apple[] = { "System" };
++	static const char *const skip_system[] = { "Library" };
++	static const char *const skip_syslib[] = {
++		"InstallerSandboxes", "Receipts", "CoreServices"
++	};
++	static const struct {
++		const char *src;
++		const char *dst;
++		const char *const *skip;
++		size_t skip_count;
++	} link_dirs[] = {
++		{ tpl_apple, dst_apple, skip_apple, sizeof(skip_apple) / sizeof(skip_apple[0]) },
++		{ tpl_system, dst_system, skip_system, sizeof(skip_system) / sizeof(skip_system[0]) },
++		{ tpl_syslib, dst_syslib, skip_syslib, sizeof(skip_syslib) / sizeof(skip_syslib[0]) },
++		{ tpl_coreservices, dst_coreservices, NULL, 0 },
++		{ tpl_receipts, dst_receipts, NULL, 0 },
++	};
++	uint32_t enabled = 1;
++	if (PE_parse_boot_argn("baldur-apple-sandbox", &enabled, (int)sizeof(enabled)) &&
++	    enabled == 0) {
++		return;
++	}
++
++	vfs_context_t kctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	enum vtype apple_type = VNON;
++	int migrated = 0;
++	int linked = 0;
++	int first_err = 0;
++
++	int lookup_err = vnode_lookup(dst_apple, VNODE_LOOKUP_NOFOLLOW, &vp, kctx);
++	if (lookup_err == 0) {
++		apple_type = vnode_vtype(vp);
++		vnode_put(vp);
++		vp = NULLVP;
++	}
++
++	if (lookup_err == ENOENT || (lookup_err == 0 && apple_type == VLNK)) {
++		if (lookup_err == 0 && apple_type == VLNK) {
++			uint32_t parent_cleared = 0;
++			uint32_t link_cleared = 0;
++			int clr_err = native_apple_lib_clear_flags(dst_library,
++			    SF_RESTRICTED | SF_NOUNLINK, &parent_cleared, kctx);
++			if (clr_err != 0) {
++				printf("owner Data: apple library clear flags on %s failed (%d)\n",
++				    dst_library, clr_err);
++				if (first_err == 0) {
++					first_err = clr_err;
++				}
++			}
++			clr_err = native_apple_lib_clear_flags(dst_apple,
++			    SF_RESTRICTED | SF_NOUNLINK | UF_IMMUTABLE | SF_IMMUTABLE,
++			    &link_cleared, kctx);
++			if (clr_err != 0) {
++				printf("owner Data: apple library clear flags on %s failed (%d)\n",
++				    dst_apple, clr_err);
++				if (first_err == 0) {
++					first_err = clr_err;
++				}
++			}
++			int unlink_err = unlink1(kctx, NULLVP,
++			    CAST_USER_ADDR_T(dst_apple), UIO_SYSSPACE, 0);
++			if (parent_cleared != 0) {
++				int rest_err = native_apple_lib_set_flags(dst_library,
++				    parent_cleared, true, kctx);
++				if (rest_err != 0) {
++					printf("owner Data: apple library restore flags on %s failed (%d)\n",
++					    dst_library, rest_err);
++					if (first_err == 0) {
++						first_err = rest_err;
++					}
++				}
++			}
++			if (unlink_err != 0) {
++				if (link_cleared != 0) {
++					int rest_err = native_apple_lib_set_flags(dst_apple,
++					    link_cleared, false, kctx);
++					if (rest_err != 0) {
++						printf("owner Data: apple library restore flags on %s failed (%d)\n",
++						    dst_apple, rest_err);
++					}
++				}
++				native_owner_apple_library_status = unlink_err;
++				printf("owner Data: apple library unlink %s failed (%d)\n",
++				    dst_apple, unlink_err);
++				return;
++			}
++		}
++
++		for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
++			int mk_err = native_apple_lib_ensure_dir(dirs[i].parent, dirs[i].path,
++			    &first_err, kctx);
++			if (mk_err != 0) {
++				native_owner_apple_library_status = mk_err;
++				printf("owner Data: apple library mkdir %s failed (%d)\n",
++				    dirs[i].path, mk_err);
++				return;
++			}
++		}
++		migrated = 1;
++	} else if (lookup_err == 0 && apple_type == VDIR) {
++		for (size_t i = 1; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
++			int mk_err = native_apple_lib_ensure_dir(dirs[i].parent, dirs[i].path,
++			    &first_err, kctx);
++			if (mk_err != 0) {
++				printf("owner Data: apple library mkdir %s failed (%d)\n",
++				    dirs[i].path, mk_err);
++				if (first_err == 0) {
++					first_err = mk_err;
++				}
++			}
++		}
++	} else {
++		int err = lookup_err != 0 ? lookup_err : ENOTDIR;
++		native_owner_apple_library_status = err;
++		printf("owner Data: apple library unexpected %s (err=%d type=%d)\n",
++		    dst_apple, lookup_err, (int)apple_type);
++		return;
++	}
++
++	/*
++	 * Common path for both initial migration (VLNK/ENOENT) and existing real directory
++	 * (VDIR): idempotently populate any missing template entries without overwriting
++	 * existing files/updates or touching directory flags when everything is present.
++	 */
++	for (size_t i = 0; i < sizeof(link_dirs) / sizeof(link_dirs[0]); ++i) {
++		int link_err = native_apple_lib_link_dir(link_dirs[i].src, link_dirs[i].dst,
++		    link_dirs[i].skip, link_dirs[i].skip_count, &linked, kctx);
++		if (link_err != 0) {
++			printf("owner Data: apple library link %s failed (%d)\n",
++			    link_dirs[i].src, link_err);
++			if (first_err == 0) {
++				first_err = link_err;
++			}
++		}
++	}
++
++	/* Ensure root:wheel 0755 on all 6 directories before setting SF_RESTRICTED bottom-up
++	 * (without com.apple.rootless xattr so system_installd keeps standard write access),
++	 * and ensure SF_NOUNLINK on /System/Volumes/Data/Library (never SF_RESTRICTED). */
++	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
++		int attr_err = native_apple_lib_ensure_dir_mode(dirs[i].path, kctx);
++		if (attr_err != 0 && first_err == 0) {
++			first_err = attr_err;
++		}
++	}
++	for (size_t i = sizeof(dirs) / sizeof(dirs[0]); i > 0; --i) {
++		int flag_err = native_apple_lib_set_flags(dirs[i - 1].path, SF_RESTRICTED, true, kctx);
++		if (flag_err != 0 && first_err == 0) {
++			first_err = flag_err;
++		}
++	}
++	{
++		int lib_err = native_apple_lib_set_flags(dst_library, SF_NOUNLINK, true, kctx);
++		if (lib_err != 0 && first_err == 0) {
++			first_err = lib_err;
++		}
++	}
++
++	native_owner_apple_library_migrated = migrated;
++	native_owner_apple_library_linked = linked;
++	native_owner_apple_library_status = first_err;
++	printf("owner Data: apple library sandbox ready (migrated=%d linked=%d status=%d)\n",
++	    migrated, linked, first_err);
++}
++
+ static int
+ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -10153,6 +10912,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) native_owner_macos_apple_library_prepare();
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {

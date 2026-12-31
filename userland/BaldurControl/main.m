@@ -5,6 +5,7 @@
 #import "BaldurPopoverController.h"
 #import "BaldurTelemetry.h"
 #include <signal.h>
+#include <unistd.h>
 
 @interface BaldurControlApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, BaldurPopoverDelegate>
 @end
@@ -100,26 +101,46 @@ static BaldurControlApp *gAppDelegate = nil;
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
 
-    __weak typeof(self) weakSelf = self;
-    _sigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGTERM, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(_sigTermSource, ^{
-        typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [[BaldurDisplayMode sharedManager]
-            restoreSynchronouslyForTerminationWithReason:@"收到 SIGTERM，已自动恢复平板内屏"];
-        [NSApp terminate:nil];
-    });
-    dispatch_resume(_sigTermSource);
+    // P0-3 / P1-6: Execute signal recovery directly on _guardQueue so SIGTERM/SIGINT
+    // restores the built-in display even if the AppKit main queue is stalled.
+    dispatch_queue_t sigQueue = [BaldurDisplayMode sharedManager].guardQueue
+        ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    _sigIntSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGINT, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(_sigIntSource, ^{
-        typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [[BaldurDisplayMode sharedManager]
-            restoreSynchronouslyForTerminationWithReason:@"收到 SIGINT，已自动恢复平板内屏"];
-        [NSApp terminate:nil];
-    });
-    dispatch_resume(_sigIntSource);
+    _sigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGTERM, 0, sigQueue);
+    if (_sigTermSource) {
+        dispatch_source_set_event_handler(_sigTermSource, ^{
+            [[BaldurDisplayMode sharedManager]
+                restoreSynchronouslyForTerminationWithReason:@"收到 SIGTERM，已自动恢复平板内屏"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp terminate:nil];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                _exit(0);
+            });
+        });
+        dispatch_resume(_sigTermSource);
+    } else {
+        signal(SIGTERM, SIG_DFL);
+    }
+
+    _sigIntSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGINT, 0, sigQueue);
+    if (_sigIntSource) {
+        dispatch_source_set_event_handler(_sigIntSource, ^{
+            [[BaldurDisplayMode sharedManager]
+                restoreSynchronouslyForTerminationWithReason:@"收到 SIGINT，已自动恢复平板内屏"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp terminate:nil];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                _exit(0);
+            });
+        });
+        dispatch_resume(_sigIntSource);
+    } else {
+        signal(SIGINT, SIG_DFL);
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -239,12 +260,14 @@ static BaldurControlApp *gAppDelegate = nil;
 - (void)onScreenSleep:(NSNotification *)notification {
     (void)notification;
     _screenAsleep = YES;
+    [[BaldurDisplayMode sharedManager] setScreenAsleep:YES];
     [self rescheduleTimer];
 }
 
 - (void)onScreenWake:(NSNotification *)notification {
     (void)notification;
     _screenAsleep = NO;
+    [[BaldurDisplayMode sharedManager] setScreenAsleep:NO];
     [self refreshTelemetry];
     [self rescheduleTimer];
 }

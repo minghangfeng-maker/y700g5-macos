@@ -6,25 +6,41 @@
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *kExtOnlyStatePath = "/tmp/org.baldur.control.extonly.json";
+static const char *kExtOnlyLockPath = "/tmp/org.baldur.control.extonly.lock";
 static const char *kDisplayServicesPath =
     "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices";
+static const char *kSkyLightPath =
+    "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
 
 static const float kMinSavedBrightness = 0.15f;
 static const float kDefaultSavedBrightness = 0.50f;
 static const float kMinRestoreBrightness = 0.25f;
-static const float kDarkBrightnessThreshold = 0.05f;
+static const float kMinVerifiedBrightness = 0.20f;
 static const int kConfirmTimeoutSeconds = 15;
+static const uint32_t kMaxAutoRecoveryRetries = 20u;
+static const uint32_t kMaxStartupScanRetries = 8u;
+static const uint64_t kRecoveryMonitorIntervalSec = 2u;
+static const void *kGuardQueueKey = &kGuardQueueKey;
 
 typedef int (*BaldurDSGetBrightnessFn)(CGDirectDisplayID display, float *brightness);
 typedef int (*BaldurDSSetBrightnessFn)(CGDirectDisplayID display, float brightness);
+typedef CGError (*BaldurSLSConfigureDisplayEnabledFn)(CGDisplayConfigRef config,
+                                                      CGDirectDisplayID display,
+                                                      bool enabled);
+typedef CGError (*BaldurSLSGetDisplayListFn)(uint32_t maxDisplays,
+                                             CGDirectDisplayID *displays,
+                                             uint32_t *displayCount);
 
 @interface BaldurConfirmPanel : NSPanel
 @property (nonatomic, copy, nullable) dispatch_block_t onCancelAction;
@@ -38,6 +54,14 @@ typedef int (*BaldurDSSetBrightnessFn)(CGDirectDisplayID display, float brightne
     }
 }
 @end
+
+static double monotonicNowSeconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+    return NSProcessInfo.processInfo.systemUptime;
+}
 
 static void queryWujiDpStatus(BOOL *outAvailable, BOOL *outHpdHigh, BOOL *outExplicitHpdZero) {
     if (outAvailable) *outAvailable = NO;
@@ -92,59 +116,55 @@ static void queryWujiDpStatus(BOOL *outAvailable, BOOL *outHpdHigh, BOOL *outExp
     }
 }
 
-static BOOL writeStateFileAtomically(CGDirectDisplayID builtinID,
-                                     CGDirectDisplayID externalID,
-                                     float savedBrightness,
-                                     BOOL wasMirrored) {
-    NSDictionary *payload = @{
-        @"active": @YES,
-        @"builtinID": @((unsigned int)builtinID),
-        @"externalID": @((unsigned int)externalID),
-        @"savedBrightness": @((double)savedBrightness),
-        @"wasMirrored": @(wasMirrored),
-        @"pid": @((int)getpid()),
-        @"timestamp": @((long long)[[NSDate date] timeIntervalSince1970]),
-    };
-
-    NSError *jsonErr = nil;
-    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
-    if (!data || jsonErr) {
+static BOOL queryDisplayRecoverSeq(uint32_t *outSeq) {
+    uint32_t seq = 0;
+    size_t len = sizeof(seq);
+    if (sysctlbyname("kern.baldur_display_recover_seq", &seq, &len, NULL, 0) != 0 ||
+        len != sizeof(seq)) {
         return NO;
     }
-
-    char tmpTemplate[] = "/tmp/org.baldur.control.extonly.XXXXXX";
-    int fd = mkstemp(tmpTemplate);
-    if (fd < 0) {
-        return NO;
-    }
-    (void)fchmod(fd, 0600);
-
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    size_t remaining = (size_t)data.length;
-    while (remaining > 0) {
-        ssize_t written = write(fd, bytes, remaining);
-        if (written < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(tmpTemplate);
-            return NO;
-        }
-        bytes += (size_t)written;
-        remaining -= (size_t)written;
-    }
-    (void)fsync(fd);
-    if (close(fd) != 0) {
-        unlink(tmpTemplate);
-        return NO;
-    }
-    if (rename(tmpTemplate, kExtOnlyStatePath) != 0) {
-        unlink(tmpTemplate);
-        return NO;
-    }
+    if (outSeq) *outSeq = seq;
     return YES;
 }
 
-static NSDictionary * _Nullable readStateFileIfOwned(void) {
+static BOOL queryButtonsRescueReady(BOOL *outReady) {
+    if (outReady) *outReady = NO;
+    uint32_t ready = 0;
+    size_t len = sizeof(ready);
+    if (sysctlbyname("kern.baldur_buttons_rescue_ready", &ready, &len, NULL, 0) != 0 ||
+        len != sizeof(ready)) {
+        return NO;
+    }
+    if (outReady) *outReady = (ready == 1u);
+    return YES;
+}
+
+static int acquireStateFileLock(void) {
+    int fd = open(kExtOnlyLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(fd);
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void releaseStateFileLock(int fd) {
+    if (fd >= 0) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+static NSDictionary * _Nullable readStateFileUnlocked(void) {
     struct stat st;
     if (lstat(kExtOnlyStatePath, &st) != 0) {
         return nil;
@@ -187,8 +207,131 @@ static NSDictionary * _Nullable readStateFileIfOwned(void) {
     return (NSDictionary *)parsed;
 }
 
-static void removeStateFile(void) {
-    (void)unlink(kExtOnlyStatePath);
+static NSDictionary * _Nullable readStateFileIfOwned(void) {
+    int lockFd = acquireStateFileLock();
+    if (lockFd < 0) {
+        return readStateFileUnlocked();
+    }
+    NSDictionary *saved = readStateFileUnlocked();
+    releaseStateFileLock(lockFd);
+    return saved;
+}
+
+static BOOL stateFileOwnedByOtherLiveInstance(NSDictionary * _Nullable saved, NSString *selfUUID) {
+    if (!saved) return NO;
+    NSString *fileUUID = [saved[@"instanceUUID"] isKindOfClass:[NSString class]] ? saved[@"instanceUUID"] : nil;
+    if (fileUUID.length > 0 && [fileUUID isEqualToString:selfUUID]) {
+        return NO;
+    }
+    NSNumber *pidNum = [saved[@"pid"] isKindOfClass:[NSNumber class]] ? saved[@"pid"] : nil;
+    pid_t filePid = pidNum ? (pid_t)pidNum.intValue : 0;
+    if (filePid <= 0 || filePid == getpid()) {
+        return NO;
+    }
+    return (kill(filePid, 0) == 0);
+}
+
+static BOOL writeStateFileAtomically(CGDirectDisplayID builtinID,
+                                     CGDirectDisplayID externalID,
+                                     float savedBrightness,
+                                     CGDirectDisplayID builtinMirrorTarget,
+                                     CGDirectDisplayID externalMirrorTarget,
+                                     NSString *engineName,
+                                     NSString *instanceUUID,
+                                     BOOL recovering,
+                                     BOOL * _Nullable outBlockedByOtherLive) {
+    if (outBlockedByOtherLive) *outBlockedByOtherLive = NO;
+    int lockFd = acquireStateFileLock();
+    if (lockFd < 0) {
+        return NO;
+    }
+
+    // Re-check ownership atomically under flock before overwriting.
+    NSDictionary *existing = readStateFileUnlocked();
+    if (stateFileOwnedByOtherLiveInstance(existing, instanceUUID)) {
+        if (outBlockedByOtherLive) *outBlockedByOtherLive = YES;
+        releaseStateFileLock(lockFd);
+        return NO;
+    }
+
+    NSDictionary *payload = @{
+        @"active": @YES,
+        @"recovering": @(recovering),
+        @"engine": engineName ?: @"mirror",
+        @"instanceUUID": instanceUUID ?: @"",
+        @"builtinID": @((unsigned int)builtinID),
+        @"externalID": @((unsigned int)externalID),
+        @"savedBrightness": @((double)savedBrightness),
+        @"wasMirrored": @(builtinMirrorTarget != kCGNullDirectDisplay),
+        @"builtinMirrorTarget": @((unsigned int)builtinMirrorTarget),
+        @"externalMirrorTarget": @((unsigned int)externalMirrorTarget),
+        @"pid": @((int)getpid()),
+        @"timestamp": @((long long)[[NSDate date] timeIntervalSince1970]),
+    };
+
+    NSError *jsonErr = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
+    if (!data || jsonErr) {
+        releaseStateFileLock(lockFd);
+        return NO;
+    }
+
+    char tmpTemplate[] = "/tmp/org.baldur.control.extonly.XXXXXX";
+    int fd = mkstemp(tmpTemplate);
+    if (fd < 0) {
+        releaseStateFileLock(lockFd);
+        return NO;
+    }
+    (void)fchmod(fd, 0600);
+
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t remaining = (size_t)data.length;
+    while (remaining > 0) {
+        ssize_t written = write(fd, bytes, remaining);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmpTemplate);
+            releaseStateFileLock(lockFd);
+            return NO;
+        }
+        bytes += (size_t)written;
+        remaining -= (size_t)written;
+    }
+    (void)fsync(fd);
+    if (close(fd) != 0) {
+        unlink(tmpTemplate);
+        releaseStateFileLock(lockFd);
+        return NO;
+    }
+    if (rename(tmpTemplate, kExtOnlyStatePath) != 0) {
+        unlink(tmpTemplate);
+        releaseStateFileLock(lockFd);
+        return NO;
+    }
+    releaseStateFileLock(lockFd);
+    return YES;
+}
+
+static BOOL removeStateFileWithLock(NSString *selfUUID, BOOL allowDeadOwnerTakeover) {
+    int lockFd = acquireStateFileLock();
+    if (lockFd < 0) {
+        return NO;
+    }
+    NSDictionary *saved = readStateFileUnlocked();
+    if (!saved) {
+        releaseStateFileLock(lockFd);
+        return YES;
+    }
+    NSString *fileUUID = [saved[@"instanceUUID"] isKindOfClass:[NSString class]] ? saved[@"instanceUUID"] : nil;
+    BOOL sameUUID = (fileUUID.length > 0 && [fileUUID isEqualToString:selfUUID]);
+    BOOL deadTakeover = (allowDeadOwnerTakeover && !stateFileOwnedByOtherLiveInstance(saved, selfUUID));
+    BOOL removed = NO;
+    if (sameUUID || deadTakeover) {
+        removed = (unlink(kExtOnlyStatePath) == 0 || errno == ENOENT);
+    }
+    releaseStateFileLock(lockFd);
+    return removed;
 }
 
 static float sanitizeRestoreBrightness(float brt) {
@@ -203,31 +346,58 @@ static float sanitizeRestoreBrightness(float brt) {
 }
 
 @interface BaldurDisplayMode ()
-- (void)handleDisplayReconfiguration;
+- (void)handleDisplayReconfigurationOnGuardQueue;
 @end
 
 @implementation BaldurDisplayMode {
+    dispatch_queue_t _guardQueue;
+    BOOL _guardQueueReady;
+    NSString *_instanceUUID;
+
     void *_dsHandle;
     BaldurDSGetBrightnessFn _dsGetBrightness;
     BaldurDSSetBrightnessFn _dsSetBrightness;
 
+    void *_slHandle;
+    BaldurSLSConfigureDisplayEnabledFn _slsConfigureDisplayEnabled;
+    BaldurSLSGetDisplayListFn _slsGetDisplayList;
+
+    // All fields below are serialized exclusively on _guardQueue.
     BOOL _monitoringStarted;
     BOOL _transitioning;
     BOOL _reconfigDebounceScheduled;
-    NSTimeInterval _suppressReconfigUntil;
+    BOOL _screenAsleep;
+    BOOL _ownsStateFile;
+    double _suppressReconfigUntilMono;
+    double _confirmDeadlineMono;
     uint64_t _generation;
 
     BaldurDisplayModeState _state;
+    BaldurDisplayModeEngine _activeEngine;
     CGDirectDisplayID _builtinDisplayID;
     CGDirectDisplayID _externalDisplayID;
+    CGDirectDisplayID _origBuiltinMirrorTarget;
+    CGDirectDisplayID _origExternalMirrorTarget;
     float _savedBrightness;
-    BOOL _wasMirrored;
+    BOOL _startedWithDpSysctlAvailable;
     BOOL _startedWithDpHpdHigh;
+    BOOL _hasInitialRecoverSeq;
+    uint32_t _initialRecoverSeq;
+    uint32_t _recoveryAttemptCount;
+    uint32_t _startupScanAttemptCount;
+    double _lastRecoveryAttemptMono;
+    NSString *_pendingRecoveryReason;
 
     dispatch_source_t _watchdogTimer;
     dispatch_source_t _confirmTimer;
+    dispatch_source_t _recoveryRetryTimer;
+    dispatch_source_t _recoveryMonitorTimer;
+    dispatch_source_t _postRecoveryVerifyTimer;
+    dispatch_source_t _startupScanTimer;
+    BOOL _postRecoveryVerifyPending;
     int _confirmSecondsRemaining;
 
+    // AppKit UI state (accessed strictly on the main queue).
     BaldurConfirmPanel *_confirmPanel;
     NSTextField *_confirmBodyLabel;
 }
@@ -244,13 +414,47 @@ static float sanitizeRestoreBrightness(float brt) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _guardQueue = dispatch_queue_create("org.baldur.control.displayguard", attr);
+        if (_guardQueue != NULL) {
+            dispatch_queue_set_specific(_guardQueue, kGuardQueueKey, (void *)1, NULL);
+            _guardQueueReady = YES;
+        }
+        _instanceUUID = [[NSUUID UUID] UUIDString];
         _state = BaldurDisplayModeStateNormal;
+        _activeEngine = BaldurDisplayModeEngineNone;
         _builtinDisplayID = kCGNullDirectDisplay;
         _externalDisplayID = kCGNullDirectDisplay;
+        _origBuiltinMirrorTarget = kCGNullDirectDisplay;
+        _origExternalMirrorTarget = kCGNullDirectDisplay;
         _savedBrightness = kDefaultSavedBrightness;
         [self loadDisplayServices];
+        [self loadSkyLight];
     }
     return self;
+}
+
+- (void)runOnGuardQueueSync:(dispatch_block_t)block {
+    if (!block) return;
+    if (dispatch_get_specific(kGuardQueueKey) != NULL || _guardQueue == NULL) {
+        block();
+    } else {
+        dispatch_sync(_guardQueue, block);
+    }
+}
+
+- (void)runOnGuardQueueAsync:(dispatch_block_t)block {
+    if (!block) return;
+    if (_guardQueue != NULL) {
+        dispatch_async(_guardQueue, block);
+    } else {
+        block();
+    }
+}
+
+- (dispatch_queue_t)guardQueue {
+    return _guardQueue;
 }
 
 - (void)loadDisplayServices {
@@ -262,16 +466,59 @@ static float sanitizeRestoreBrightness(float brt) {
     }
 }
 
+- (void)loadSkyLight {
+    if (_slHandle != NULL) return;
+    _slHandle = dlopen(kSkyLightPath, RTLD_LAZY | RTLD_LOCAL);
+    if (_slHandle != NULL) {
+        _slsConfigureDisplayEnabled =
+            (BaldurSLSConfigureDisplayEnabledFn)dlsym(_slHandle, "SLSConfigureDisplayEnabled");
+        if (_slsConfigureDisplayEnabled == NULL) {
+            _slsConfigureDisplayEnabled =
+                (BaldurSLSConfigureDisplayEnabledFn)dlsym(_slHandle, "CGSConfigureDisplayEnabled");
+        }
+        _slsGetDisplayList = (BaldurSLSGetDisplayListFn)dlsym(_slHandle, "SLSGetDisplayList");
+        if (_slsGetDisplayList == NULL) {
+            _slsGetDisplayList = (BaldurSLSGetDisplayListFn)dlsym(_slHandle, "CGSGetDisplayList");
+        }
+    }
+    if (_slsConfigureDisplayEnabled == NULL) {
+        _slsConfigureDisplayEnabled =
+            (BaldurSLSConfigureDisplayEnabledFn)dlsym(RTLD_DEFAULT, "CGSConfigureDisplayEnabled");
+    }
+    if (_slsGetDisplayList == NULL) {
+        _slsGetDisplayList =
+            (BaldurSLSGetDisplayListFn)dlsym(RTLD_DEFAULT, "CGSGetDisplayList");
+    }
+}
+
 - (BOOL)isDisplayServicesReady {
-    return (_dsSetBrightness != NULL);
+    return (_dsSetBrightness != NULL && _dsGetBrightness != NULL);
+}
+
+// P1-5: Route A requires BOTH SLSConfigureDisplayEnabled and SLSGetDisplayList
+// so disabled built-in displays can always be enumerated and re-enabled.
+- (BOOL)isSkyLightReady {
+    return (_slsConfigureDisplayEnabled != NULL && _slsGetDisplayList != NULL);
 }
 
 - (BaldurDisplayModeState)state {
-    return _state;
+    __block BaldurDisplayModeState st = BaldurDisplayModeStateNormal;
+    [self runOnGuardQueueSync:^{
+        st = self->_state;
+    }];
+    return st;
+}
+
+- (BaldurDisplayModeEngine)activeEngine {
+    __block BaldurDisplayModeEngine eng = BaldurDisplayModeEngineNone;
+    [self runOnGuardQueueSync:^{
+        eng = self->_activeEngine;
+    }];
+    return eng;
 }
 
 - (BOOL)isExternalOnlyActive {
-    return (_state != BaldurDisplayModeStateNormal);
+    return (self.state != BaldurDisplayModeStateNormal);
 }
 
 static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
@@ -284,26 +531,67 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     }
     BaldurDisplayMode *mgr = (__bridge BaldurDisplayMode *)userInfo;
     if (!mgr) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [mgr handleDisplayReconfiguration];
-    });
+    // Dispatch directly onto _guardQueue — never blocked by AppKit main queue stalls.
+    [mgr runOnGuardQueueAsync:^{
+        [mgr handleDisplayReconfigurationOnGuardQueue];
+    }];
 }
 
 - (void)startMonitoringAndRecoverIfNeeded {
-    if (!_monitoringStarted) {
-        _monitoringStarted = YES;
-        (void)CGDisplayRegisterReconfigurationCallback(baldurDisplayReconfigCallback,
-                                                       (__bridge void *)self);
-    }
-    [self recoverFromCrashStateIfNeeded];
+    [self runOnGuardQueueSync:^{
+        if (!self->_monitoringStarted) {
+            CGError regErr = CGDisplayRegisterReconfigurationCallback(baldurDisplayReconfigCallback,
+                                                                      (__bridge void *)self);
+            if (regErr == kCGErrorSuccess) {
+                self->_monitoringStarted = YES;
+            }
+        }
+        [self recoverFromCrashStateIfNeededLocked];
+    }];
 }
 
-- (void)enumerateOnlineDisplaysWithBuiltin:(CGDirectDisplayID *)outBuiltin
-                                hasBuiltin:(BOOL *)outHasBuiltin
-                                  external:(CGDirectDisplayID *)outExternal
-                             externalCount:(uint32_t *)outExtCount
-                             externalWidth:(size_t *)outExtWidth
-                            externalHeight:(size_t *)outExtHeight {
+- (void)setScreenAsleep:(BOOL)asleep {
+    [self runOnGuardQueueAsync:^{
+        BOOL wasAsleep = self->_screenAsleep;
+        self->_screenAsleep = asleep;
+        if (wasAsleep && !asleep) {
+            // On screen wake, immediately re-verify health or retry pending recovery (P1-6).
+            if (self->_state == BaldurDisplayModeStateRecovering) {
+                [self stopPostRecoveryVerifyTimerLocked];
+                if (![self attemptRecoveryLockedWithReason:self->_pendingRecoveryReason
+                                            clearStateFile:YES
+                                               synchronous:NO]) {
+                    [self scheduleRecoveryRetryLocked];
+                }
+            } else if (self->_state == BaldurDisplayModeStatePendingConfirm ||
+                       self->_state == BaldurDisplayModeStateExternalOnly) {
+                [self evaluateActiveModeHealthLockedFromSource:@"screen-wake"];
+            } else {
+                [self scanForOrphanDisabledBuiltinLockedFromSource:@"screen-wake"
+                                                     slsEnumFailed:NULL];
+            }
+        }
+    }];
+}
+
+#pragma mark - Pure C Display Enumeration & Configuration Helpers (_guardQueue)
+
+- (BOOL)isPlausiblePhysicalExternalDisplay:(CGDirectDisplayID)did {
+    if (did == kCGNullDirectDisplay) return NO;
+    if (CGDisplayIsBuiltin(did)) return NO;
+    if (!CGDisplayIsOnline(did)) return NO;
+    size_t w = CGDisplayPixelsWide(did);
+    size_t h = CGDisplayPixelsHigh(did);
+    if (w == 0 || h == 0) return NO;
+    return YES;
+}
+
+- (BOOL)enumerateOnlineDisplaysLockedWithBuiltin:(CGDirectDisplayID * _Nullable)outBuiltin
+                                      hasBuiltin:(BOOL * _Nullable)outHasBuiltin
+                                        external:(CGDirectDisplayID * _Nullable)outExternal
+                                   externalCount:(uint32_t * _Nullable)outExtCount
+                                   externalWidth:(size_t * _Nullable)outExtWidth
+                                  externalHeight:(size_t * _Nullable)outExtHeight {
     if (outBuiltin) *outBuiltin = kCGNullDirectDisplay;
     if (outHasBuiltin) *outHasBuiltin = NO;
     if (outExternal) *outExternal = kCGNullDirectDisplay;
@@ -314,16 +602,18 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
     if (CGGetOnlineDisplayList(16, displays, &count) != kCGErrorSuccess) {
-        return;
+        return NO;
     }
 
     uint32_t extCount = 0;
-    CGDirectDisplayID preferredExt = kCGNullDirectDisplay;
+    CGDirectDisplayID lockedExt = kCGNullDirectDisplay;
+    CGDirectDisplayID bestActivePhysExt = kCGNullDirectDisplay;
+    CGDirectDisplayID bestPhysExt = kCGNullDirectDisplay;
     CGDirectDisplayID firstExt = kCGNullDirectDisplay;
     CGDirectDisplayID foundBuiltin = kCGNullDirectDisplay;
     BOOL hasBuiltin = NO;
 
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && i < 16; i++) {
         CGDirectDisplayID did = displays[i];
         if (!CGDisplayIsOnline(did)) continue;
         if (CGDisplayIsBuiltin(did)) {
@@ -331,18 +621,29 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                 foundBuiltin = did;
                 hasBuiltin = YES;
             }
-        } else {
+        } else if ([self isPlausiblePhysicalExternalDisplay:did]) {
             extCount++;
             if (firstExt == kCGNullDirectDisplay) {
                 firstExt = did;
             }
             if (_externalDisplayID != kCGNullDirectDisplay && did == _externalDisplayID) {
-                preferredExt = did;
+                lockedExt = did;
+            }
+            BOOL hasVendor = (CGDisplayVendorNumber(did) != 0);
+            if (hasVendor && bestPhysExt == kCGNullDirectDisplay) {
+                bestPhysExt = did;
+            }
+            if (hasVendor && CGDisplayIsActive(did) && bestActivePhysExt == kCGNullDirectDisplay) {
+                bestActivePhysExt = did;
             }
         }
     }
 
-    CGDirectDisplayID chosenExt = (preferredExt != kCGNullDirectDisplay) ? preferredExt : firstExt;
+    CGDirectDisplayID chosenExt = lockedExt;
+    if (chosenExt == kCGNullDirectDisplay) chosenExt = bestActivePhysExt;
+    if (chosenExt == kCGNullDirectDisplay) chosenExt = bestPhysExt;
+    if (chosenExt == kCGNullDirectDisplay) chosenExt = firstExt;
+
     if (outBuiltin) *outBuiltin = foundBuiltin;
     if (outHasBuiltin) *outHasBuiltin = hasBuiltin;
     if (outExternal) *outExternal = chosenExt;
@@ -351,23 +652,73 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         if (outExtWidth) *outExtWidth = CGDisplayPixelsWide(chosenExt);
         if (outExtHeight) *outExtHeight = CGDisplayPixelsHigh(chosenExt);
     }
+    return (count > 0);
 }
 
-- (BaldurDisplayModeSnapshot)currentSnapshot {
+- (uint32_t)activeExternalDisplayCountLocked {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) {
+        return 0;
+    }
+    uint32_t extCount = 0;
+    for (uint32_t i = 0; i < count && i < 16; i++) {
+        if (!CGDisplayIsBuiltin(displays[i]) && CGDisplayIsOnline(displays[i])) {
+            extCount++;
+        }
+    }
+    return extCount;
+}
+
+- (CGDirectDisplayID)findBuiltinDisplayIDIncludingDisabledLocked:(CGDirectDisplayID)fallbackID {
+    if (_slsGetDisplayList != NULL) {
+        CGDirectDisplayID displays[16];
+        uint32_t count = 0;
+        if (_slsGetDisplayList(16, displays, &count) == kCGErrorSuccess) {
+            for (uint32_t i = 0; i < count && i < 16; i++) {
+                if (CGDisplayIsBuiltin(displays[i])) {
+                    return displays[i];
+                }
+            }
+        }
+    }
+    CGDirectDisplayID onlineBuiltin = kCGNullDirectDisplay;
+    BOOL hasOnlineBuiltin = NO;
+    (void)[self enumerateOnlineDisplaysLockedWithBuiltin:&onlineBuiltin
+                                              hasBuiltin:&hasOnlineBuiltin
+                                                external:NULL
+                                           externalCount:NULL
+                                           externalWidth:NULL
+                                          externalHeight:NULL];
+    if (hasOnlineBuiltin && onlineBuiltin != kCGNullDirectDisplay) {
+        return onlineBuiltin;
+    }
+    return fallbackID;
+}
+
+- (BaldurDisplayModeSnapshot)currentSnapshotLocked {
     BaldurDisplayModeSnapshot snap;
     memset(&snap, 0, sizeof(snap));
     snap.state = _state;
+    snap.engine = _activeEngine;
+    snap.kernelDecoupled = queryDisplayRecoverSeq(NULL);
+    BOOL btnReady = NO;
+    BOOL btnSysctlOk = queryButtonsRescueReady(&btnReady);
+    snap.buttonsRescueReady = (btnSysctlOk && btnReady);
+    snap.skyLightAvailable = [self isSkyLightReady];
+    snap.guardQueueReady = _guardQueueReady;
     snap.builtinDisplayID = kCGNullDirectDisplay;
     snap.externalDisplayID = kCGNullDirectDisplay;
     snap.displayServicesAvailable = [self isDisplayServicesReady];
     snap.confirmSecondsRemaining = _confirmSecondsRemaining;
+    snap.screenAsleep = _screenAsleep;
 
-    [self enumerateOnlineDisplaysWithBuiltin:&snap.builtinDisplayID
-                                  hasBuiltin:&snap.hasBuiltinDisplay
-                                    external:&snap.externalDisplayID
-                               externalCount:&snap.externalCount
-                               externalWidth:&snap.externalWidth
-                              externalHeight:&snap.externalHeight];
+    (void)[self enumerateOnlineDisplaysLockedWithBuiltin:&snap.builtinDisplayID
+                                              hasBuiltin:&snap.hasBuiltinDisplay
+                                                external:&snap.externalDisplayID
+                                           externalCount:&snap.externalCount
+                                           externalWidth:&snap.externalWidth
+                                          externalHeight:&snap.externalHeight];
     snap.hasExternalDisplay = (snap.externalCount > 0 && snap.externalDisplayID != kCGNullDirectDisplay);
 
     BOOL dpAvail = NO;
@@ -375,25 +726,41 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     BOOL dpHpdZero = NO;
     queryWujiDpStatus(&dpAvail, &dpHpd, &dpHpdZero);
     snap.dpSysctlAvailable = dpAvail;
-    snap.dpHpdHigh = dpHpd;
+    snap.dpHpdHigh = (dpHpd && !dpHpdZero);
     return snap;
 }
 
-- (void)notifyChangeWithNotice:(NSString * _Nullable)notice isError:(BOOL)isError {
-    if (self.onStateChange) {
-        BaldurDisplayModeSnapshot snap = [self currentSnapshot];
-        self.onStateChange(snap, notice, isError);
-    }
+- (BaldurDisplayModeSnapshot)currentSnapshot {
+    __block BaldurDisplayModeSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    [self runOnGuardQueueSync:^{
+        snap = [self currentSnapshotLocked];
+    }];
+    return snap;
 }
 
-- (BOOL)setBrightness:(float)value onDisplay:(CGDirectDisplayID)displayID {
+- (void)notifyChangeLockedWithNotice:(NSString * _Nullable)notice isError:(BOOL)isError {
+    BaldurDisplayModeSnapshot snap = [self currentSnapshotLocked];
+    NSString *noticeCopy = [notice copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        BaldurDisplayModeChangeBlock cb = strongSelf.onStateChange;
+        if (cb) {
+            cb(snap, noticeCopy, isError);
+        }
+    });
+}
+
+- (BOOL)setBrightnessLocked:(float)value onDisplay:(CGDirectDisplayID)displayID {
     if (!_dsSetBrightness || displayID == kCGNullDirectDisplay) {
         return NO;
     }
     return (_dsSetBrightness(displayID, value) == 0);
 }
 
-- (BOOL)readBrightness:(float *)outValue onDisplay:(CGDirectDisplayID)displayID {
+- (BOOL)readBrightnessLocked:(float *)outValue onDisplay:(CGDirectDisplayID)displayID {
     if (!_dsGetBrightness || !outValue || displayID == kCGNullDirectDisplay) {
         return NO;
     }
@@ -405,327 +772,1181 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     return YES;
 }
 
-- (void)unmirrorDisplayForSession:(CGDirectDisplayID)builtinID {
-    if (builtinID == kCGNullDirectDisplay) return;
+// P0-2: Brightness recovery verification strictly requires getter success AND readback >= 0.20f.
+- (BOOL)verifyBrightnessLitLockedOnDisplay:(CGDirectDisplayID)displayID {
+    float rb = 0.0f;
+    if (![self readBrightnessLocked:&rb onDisplay:displayID]) {
+        return NO;
+    }
+    return (isfinite(rb) && rb >= kMinVerifiedBrightness);
+}
+
+- (BOOL)enableDisplayForSessionLocked:(CGDirectDisplayID)displayID {
+    if (!_slsConfigureDisplayEnabled || displayID == kCGNullDirectDisplay) {
+        return NO;
+    }
     CGDisplayConfigRef cfg = NULL;
-    if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg != NULL) {
-        CGError err = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, kCGNullDirectDisplay);
-        if (err == kCGErrorSuccess) {
-            (void)CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        } else {
-            CGCancelDisplayConfiguration(cfg);
+    CGError err = CGBeginDisplayConfiguration(&cfg);
+    if (err != kCGErrorSuccess || cfg == NULL) {
+        return NO;
+    }
+    err = _slsConfigureDisplayEnabled(cfg, displayID, true);
+    if (err != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return NO;
+    }
+    err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    return (err == kCGErrorSuccess);
+}
+
+// P1-7: Strictly verifies the resulting directed mirror / extended-desktop topology.
+- (BOOL)verifyDirectedMirrorTopologyLockedForBuiltin:(CGDirectDisplayID)builtinID
+                                            external:(CGDirectDisplayID)externalID
+                                 builtinMirrorTarget:(CGDirectDisplayID)origBuiltinTarget
+                                externalMirrorTarget:(CGDirectDisplayID)origExternalTarget {
+    if (builtinID == kCGNullDirectDisplay || !CGDisplayIsOnline(builtinID)) {
+        return NO;
+    }
+
+    BOOL wantBuiltinMirror = (origBuiltinTarget != kCGNullDirectDisplay &&
+                              origBuiltinTarget != builtinID &&
+                              CGDisplayIsOnline(origBuiltinTarget));
+    BOOL wantExternalMirror = (!wantBuiltinMirror &&
+                               externalID != kCGNullDirectDisplay &&
+                               origExternalTarget != kCGNullDirectDisplay &&
+                               origExternalTarget != externalID &&
+                               CGDisplayIsOnline(externalID) &&
+                               CGDisplayIsOnline(origExternalTarget));
+
+    if (wantBuiltinMirror) {
+        // Target mirror master MUST be active and built-in MUST mirror it.
+        return (CGDisplayIsActive(origBuiltinTarget) &&
+                CGDisplayMirrorsDisplay(builtinID) == origBuiltinTarget);
+    }
+    if (wantExternalMirror) {
+        return (CGDisplayIsActive(builtinID) &&
+                CGDisplayMirrorsDisplay(builtinID) == kCGNullDirectDisplay &&
+                CGDisplayIsActive(origExternalTarget) &&
+                CGDisplayMirrorsDisplay(externalID) == origExternalTarget);
+    }
+
+    // Extended desktop: built-in must be active, unmirrored, AND no online external
+    // display may still mirror built-in.
+    if (!CGDisplayIsActive(builtinID) ||
+        CGDisplayMirrorsDisplay(builtinID) != kCGNullDirectDisplay) {
+        return NO;
+    }
+    if (externalID != kCGNullDirectDisplay && CGDisplayIsOnline(externalID) &&
+        CGDisplayMirrorsDisplay(externalID) == builtinID) {
+        return NO;
+    }
+    CGDirectDisplayID online[16];
+    uint32_t onlineCount = 0;
+    if (CGGetOnlineDisplayList(16, online, &onlineCount) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < onlineCount && i < 16; i++) {
+            CGDirectDisplayID did = online[i];
+            if (did != builtinID && CGDisplayIsOnline(did) &&
+                CGDisplayMirrorsDisplay(did) == builtinID) {
+                return NO;
+            }
         }
+    }
+    return YES;
+}
+
+// Restores the saved directed mirror relationship (P1-7) and verifies the resulting topology.
+- (BOOL)restoreDirectedMirrorTopologyLockedForBuiltin:(CGDirectDisplayID)builtinID
+                                             external:(CGDirectDisplayID)externalID
+                                  builtinMirrorTarget:(CGDirectDisplayID)origBuiltinTarget
+                                 externalMirrorTarget:(CGDirectDisplayID)origExternalTarget {
+    if (builtinID == kCGNullDirectDisplay) return NO;
+
+    BOOL wantBuiltinMirror = (origBuiltinTarget != kCGNullDirectDisplay &&
+                              origBuiltinTarget != builtinID &&
+                              CGDisplayIsOnline(origBuiltinTarget));
+    BOOL wantExternalMirror = (!wantBuiltinMirror &&
+                               externalID != kCGNullDirectDisplay &&
+                               origExternalTarget != kCGNullDirectDisplay &&
+                               origExternalTarget != externalID &&
+                               CGDisplayIsOnline(externalID) &&
+                               CGDisplayIsOnline(origExternalTarget));
+
+    CGDisplayConfigRef cfg = NULL;
+    CGError err = CGBeginDisplayConfiguration(&cfg);
+    if (err != kCGErrorSuccess || cfg == NULL) {
+        return NO;
+    }
+
+    if (wantBuiltinMirror) {
+        if (CGDisplayMirrorsDisplay(origBuiltinTarget) != kCGNullDirectDisplay) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, origBuiltinTarget, kCGNullDirectDisplay);
+        }
+        if (err == kCGErrorSuccess) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, origBuiltinTarget);
+        }
+    } else if (wantExternalMirror) {
+        if (CGDisplayMirrorsDisplay(builtinID) != kCGNullDirectDisplay) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, kCGNullDirectDisplay);
+        }
+        if (err == kCGErrorSuccess && origExternalTarget != builtinID &&
+            CGDisplayMirrorsDisplay(origExternalTarget) != kCGNullDirectDisplay) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, origExternalTarget, kCGNullDirectDisplay);
+        }
+        if (err == kCGErrorSuccess) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, externalID, origExternalTarget);
+        }
+    } else {
+        if (CGDisplayMirrorsDisplay(builtinID) != kCGNullDirectDisplay) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, kCGNullDirectDisplay);
+        }
+        if (err == kCGErrorSuccess && externalID != kCGNullDirectDisplay &&
+            CGDisplayIsOnline(externalID) && CGDisplayMirrorsDisplay(externalID) == builtinID) {
+            err = CGConfigureDisplayMirrorOfDisplay(cfg, externalID, kCGNullDirectDisplay);
+        }
+        if (err == kCGErrorSuccess) {
+            CGDirectDisplayID online[16];
+            uint32_t onlineCount = 0;
+            if (CGGetOnlineDisplayList(16, online, &onlineCount) == kCGErrorSuccess) {
+                for (uint32_t i = 0; i < onlineCount && i < 16 && err == kCGErrorSuccess; i++) {
+                    CGDirectDisplayID did = online[i];
+                    if (did != builtinID && did != externalID && CGDisplayIsOnline(did) &&
+                        CGDisplayMirrorsDisplay(did) == builtinID) {
+                        err = CGConfigureDisplayMirrorOfDisplay(cfg, did, kCGNullDirectDisplay);
+                    }
+                }
+            }
+        }
+    }
+
+    if (err != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(cfg);
+        return NO;
+    }
+    err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+    if (err != kCGErrorSuccess) {
+        return NO;
+    }
+
+    return [self verifyDirectedMirrorTopologyLockedForBuiltin:builtinID
+                                                     external:externalID
+                                          builtinMirrorTarget:origBuiltinTarget
+                                         externalMirrorTarget:origExternalTarget];
+}
+
+- (void)removeStateFileIfOwnedLockedWithDeadTakeover:(BOOL)allowDeadTakeover {
+    if (removeStateFileWithLock(_instanceUUID, allowDeadTakeover)) {
+        _ownsStateFile = NO;
     }
 }
 
-- (void)recoverFromCrashStateIfNeeded {
-    NSDictionary *saved = readStateFileIfOwned();
-    if (!saved) return;
+#pragma mark - L4 Crash & Orphan Recovery (_guardQueue)
 
-    NSNumber *activeNum = [saved[@"active"] isKindOfClass:[NSNumber class]] ? saved[@"active"] : nil;
-    NSNumber *builtinNum = [saved[@"builtinID"] isKindOfClass:[NSNumber class]] ? saved[@"builtinID"] : nil;
-    NSNumber *brtNum = [saved[@"savedBrightness"] isKindOfClass:[NSNumber class]] ? saved[@"savedBrightness"] : nil;
-    NSNumber *wasMirroredNum = [saved[@"wasMirrored"] isKindOfClass:[NSNumber class]] ? saved[@"wasMirrored"] : nil;
-    NSNumber *pidNum = [saved[@"pid"] isKindOfClass:[NSNumber class]] ? saved[@"pid"] : nil;
+- (void)stopStartupScanTimerLocked {
+    if (_startupScanTimer) {
+        dispatch_source_cancel(_startupScanTimer);
+        _startupScanTimer = nil;
+    }
+}
 
-    if (activeNum && !activeNum.boolValue) {
-        removeStateFile();
+- (void)scheduleStartupScanRetryLocked {
+    if (_startupScanAttemptCount >= kMaxStartupScanRetries) {
         return;
     }
+    [self stopStartupScanTimerLocked];
+    static const uint64_t kDelaysMs[4] = { 500u, 1000u, 2000u, 3000u };
+    uint32_t idx = (_startupScanAttemptCount < 4u) ? _startupScanAttemptCount : 3u;
+    uint64_t delayNs = kDelaysMs[idx] * NSEC_PER_MSEC;
+    _startupScanAttemptCount++;
 
-    BaldurDisplayModeSnapshot snap = [self currentSnapshot];
-    CGDirectDisplayID builtinID = snap.hasBuiltinDisplay
-        ? snap.builtinDisplayID
-        : (builtinNum ? (CGDirectDisplayID)builtinNum.unsignedIntValue : kCGNullDirectDisplay);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) return;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs),
+                              DISPATCH_TIME_FOREVER,
+                              (uint64_t)(50 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf stopStartupScanTimerLocked];
+        if (strongSelf->_state == BaldurDisplayModeStateNormal) {
+            [strongSelf recoverFromCrashStateIfNeededLocked];
+        }
+    });
+    _startupScanTimer = timer;
+    dispatch_resume(timer);
+}
 
+- (BOOL)scanForOrphanDisabledBuiltinLockedFromSource:(NSString *)source
+                                       slsEnumFailed:(BOOL * _Nullable)outSlsEnumFailed {
+    (void)source;
+    if (outSlsEnumFailed) *outSlsEnumFailed = NO;
+    if (_state != BaldurDisplayModeStateNormal || _transitioning || _screenAsleep) {
+        return NO;
+    }
+    if (_slsGetDisplayList == NULL || _slsConfigureDisplayEnabled == NULL) {
+        return NO;
+    }
+
+    uint32_t activeExtCount = [self activeExternalDisplayCountLocked];
     BOOL dpAvail = NO;
     BOOL dpHpd = NO;
     BOOL dpExplicitZero = NO;
     queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
-
-    pid_t prevPid = pidNum ? (pid_t)pidNum.intValue : 0;
-    BOOL prevPidAlive = (prevPid > 0 && prevPid != getpid() && kill(prevPid, 0) == 0);
-
-    float curBrt = 0.0f;
-    BOOL gotCurBrt = [self readBrightness:&curBrt onDisplay:builtinID];
-    BOOL builtinDark = (!gotCurBrt || curBrt < kDarkBrightnessThreshold);
-
-    BOOL noExternal = (!snap.hasExternalDisplay || dpExplicitZero || (dpAvail && !dpHpd));
-    BOOL shouldRecover = noExternal || (!prevPidAlive && builtinDark);
-
-    if (shouldRecover && builtinID != kCGNullDirectDisplay) {
-        BOOL wasMirrored = wasMirroredNum ? wasMirroredNum.boolValue : NO;
-        float restoreBrt = sanitizeRestoreBrightness(brtNum ? brtNum.floatValue : kDefaultSavedBrightness);
-
-        _suppressReconfigUntil = NSProcessInfo.processInfo.systemUptime + 0.6;
-        if (!wasMirrored) {
-            [self unmirrorDisplayForSession:builtinID];
-        }
-        (void)[self setBrightness:restoreBrt onDisplay:builtinID];
-
-        uint64_t gen = ++_generation;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf->_generation != gen ||
-                strongSelf->_state != BaldurDisplayModeStateNormal) {
-                return;
-            }
-            (void)[strongSelf setBrightness:restoreBrt onDisplay:builtinID];
-        });
-        removeStateFile();
-        [self notifyChangeWithNotice:@"检测到上次异常退出残留状态，已自动恢复平板内屏" isError:NO];
-    } else if (!prevPidAlive) {
-        // Stale state file from an exited instance where the internal display is already lit.
-        removeStateFile();
+    BOOL noActiveExternal = (activeExtCount == 0) || (dpAvail && (!dpHpd || dpExplicitZero));
+    if (!noActiveExternal) {
+        return NO;
     }
+
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (_slsGetDisplayList(16, displays, &count) != kCGErrorSuccess) {
+        if (outSlsEnumFailed) *outSlsEnumFailed = YES;
+        return NO;
+    }
+
+    for (uint32_t i = 0; i < count && i < 16; i++) {
+        CGDirectDisplayID did = displays[i];
+        if (CGDisplayIsBuiltin(did) && (!CGDisplayIsOnline(did) || !CGDisplayIsActive(did))) {
+            _activeEngine = BaldurDisplayModeEngineSkyLight;
+            _builtinDisplayID = did;
+            _externalDisplayID = kCGNullDirectDisplay;
+            _origBuiltinMirrorTarget = kCGNullDirectDisplay;
+            _origExternalMirrorTarget = kCGNullDirectDisplay;
+            _savedBrightness = kDefaultSavedBrightness;
+            _ownsStateFile = NO;
+            [self beginRecoveryLockedWithReason:@"检测到无活跃外屏且平板内屏处于禁用状态，已自动拉回内屏"
+                                    synchronous:NO
+                                allowFromNormal:YES];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)recoverFromCrashStateIfNeededLocked {
+    NSDictionary *saved = readStateFileIfOwned();
+    BOOL startedFileRecovery = NO;
+
+    if (saved) {
+        BOOL otherLiveOwner = stateFileOwnedByOtherLiveInstance(saved, _instanceUUID);
+        NSNumber *activeNum = [saved[@"active"] isKindOfClass:[NSNumber class]] ? saved[@"active"] : nil;
+        NSNumber *recoveringNum = [saved[@"recovering"] isKindOfClass:[NSNumber class]] ? saved[@"recovering"] : nil;
+        NSNumber *builtinNum = [saved[@"builtinID"] isKindOfClass:[NSNumber class]] ? saved[@"builtinID"] : nil;
+        NSNumber *externalNum = [saved[@"externalID"] isKindOfClass:[NSNumber class]] ? saved[@"externalID"] : nil;
+        NSNumber *brtNum = [saved[@"savedBrightness"] isKindOfClass:[NSNumber class]] ? saved[@"savedBrightness"] : nil;
+        NSNumber *wasMirroredNum = [saved[@"wasMirrored"] isKindOfClass:[NSNumber class]] ? saved[@"wasMirrored"] : nil;
+        NSNumber *bMirrorNum = [saved[@"builtinMirrorTarget"] isKindOfClass:[NSNumber class]] ? saved[@"builtinMirrorTarget"] : nil;
+        NSNumber *eMirrorNum = [saved[@"externalMirrorTarget"] isKindOfClass:[NSNumber class]] ? saved[@"externalMirrorTarget"] : nil;
+        NSString *engineStr = [saved[@"engine"] isKindOfClass:[NSString class]] ? saved[@"engine"] : nil;
+        BOOL isSkyLight = [engineStr isEqualToString:@"skylight"];
+
+        if (activeNum && !activeNum.boolValue) {
+            if (!otherLiveOwner) {
+                (void)removeStateFileWithLock(_instanceUUID, YES);
+            }
+        } else {
+            CGDirectDisplayID savedBuiltin = builtinNum
+                ? (CGDirectDisplayID)builtinNum.unsignedIntValue
+                : kCGNullDirectDisplay;
+            CGDirectDisplayID savedExternal = externalNum
+                ? (CGDirectDisplayID)externalNum.unsignedIntValue
+                : kCGNullDirectDisplay;
+            CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:savedBuiltin];
+            CGDirectDisplayID origBMirror = kCGNullDirectDisplay;
+            if (bMirrorNum != nil) {
+                origBMirror = (CGDirectDisplayID)bMirrorNum.unsignedIntValue;
+            } else if (wasMirroredNum && wasMirroredNum.boolValue) {
+                origBMirror = savedExternal;
+            }
+            CGDirectDisplayID origEMirror = eMirrorNum
+                ? (CGDirectDisplayID)eMirrorNum.unsignedIntValue
+                : kCGNullDirectDisplay;
+
+            BOOL dpAvail = NO;
+            BOOL dpHpd = NO;
+            BOOL dpExplicitZero = NO;
+            queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
+
+            uint32_t activeExtCount = [self activeExternalDisplayCountLocked];
+            BOOL lockedExtActive = (savedExternal != kCGNullDirectDisplay &&
+                                    CGDisplayIsOnline(savedExternal) &&
+                                    CGDisplayIsActive(savedExternal));
+            BOOL noUsableExternal = (activeExtCount == 0 ||
+                                     (savedExternal != kCGNullDirectDisplay && !lockedExtActive) ||
+                                     (dpAvail && (!dpHpd || dpExplicitZero)));
+
+            BOOL wasRecovering = (recoveringNum != nil && recoveringNum.boolValue);
+
+            // P0-2 / P1-7: Reuse full terminal verification (brightness >= 0.20f AND exact
+            // directed mirror/extended topology) — never clear state file on a loose >=0.05 check.
+            BOOL brtHealthy = [self verifyBrightnessLitLockedOnDisplay:builtinID];
+            BOOL topoHealthy = [self verifyDirectedMirrorTopologyLockedForBuiltin:builtinID
+                                                                         external:savedExternal
+                                                              builtinMirrorTarget:origBMirror
+                                                             externalMirrorTarget:origEMirror];
+            BOOL terminalStateVerified = (!wasRecovering && !noUsableExternal && brtHealthy && topoHealthy);
+
+            // Never interfere with another healthy live instance unless external output is gone;
+            // even then, never hijack/overwrite another live instance's state file UUID.
+            BOOL shouldRecover = noUsableExternal || (!otherLiveOwner && !terminalStateVerified);
+
+            if (shouldRecover) {
+                _activeEngine = isSkyLight
+                    ? BaldurDisplayModeEngineSkyLight
+                    : BaldurDisplayModeEngineMirrorFallback;
+                _builtinDisplayID = builtinID;
+                _externalDisplayID = savedExternal;
+                _origBuiltinMirrorTarget = origBMirror;
+                _origExternalMirrorTarget = origEMirror;
+                _savedBrightness = sanitizeRestoreBrightness(brtNum ? brtNum.floatValue : kDefaultSavedBrightness);
+                _ownsStateFile = !otherLiveOwner;
+                startedFileRecovery = YES;
+                [self beginRecoveryLockedWithReason:@"检测到上次异常退出残留状态，已自动恢复平板内屏"
+                                        synchronous:NO
+                                    allowFromNormal:YES];
+            } else if (!otherLiveOwner && terminalStateVerified) {
+                // Exited instance whose display topology AND brightness (>= 0.20f) are fully verified.
+                (void)removeStateFileWithLock(_instanceUUID, YES);
+            }
+        }
+    }
+
+    if (!startedFileRecovery) {
+        BOOL hasAnyOnline = [self enumerateOnlineDisplaysLockedWithBuiltin:NULL
+                                                                hasBuiltin:NULL
+                                                                  external:NULL
+                                                             externalCount:NULL
+                                                             externalWidth:NULL
+                                                            externalHeight:NULL];
+        BOOL slsEnumFailed = NO;
+        BOOL foundOrphan = [self scanForOrphanDisabledBuiltinLockedFromSource:@"startup"
+                                                                slsEnumFailed:&slsEnumFailed];
+        // P1-5: Also retry startup scan when SLS enumeration failed even if online displays exist.
+        if (!foundOrphan && !_screenAsleep && (!hasAnyOnline || slsEnumFailed)) {
+            [self scheduleStartupScanRetryLocked];
+        }
+    }
+}
+
+#pragma mark - Enter External-Only Mode
+
+- (BOOL)canSafelyAssertC2DarkLockedForGeneration:(uint64_t)expectedGen {
+    if (_generation != expectedGen) return NO;
+    if (_state != BaldurDisplayModeStatePendingConfirm &&
+        _state != BaldurDisplayModeStateExternalOnly) {
+        return NO;
+    }
+    if (_screenAsleep) return NO;
+    if (_externalDisplayID == kCGNullDirectDisplay ||
+        !CGDisplayIsOnline(_externalDisplayID) ||
+        !CGDisplayIsActive(_externalDisplayID)) {
+        return NO;
+    }
+    if (_builtinDisplayID == kCGNullDirectDisplay ||
+        CGDisplayMirrorsDisplay(_builtinDisplayID) != _externalDisplayID) {
+        return NO;
+    }
+
+    // P0-4: If kern.wuji_dp was previously readable and becomes unreadable (or reports link/HPD down),
+    // skip writing zero brightness so we never black out during transient/unverified DP loss.
+    BOOL curDpAvail = NO, curDpHpd = NO, curDpZero = NO;
+    queryWujiDpStatus(&curDpAvail, &curDpHpd, &curDpZero);
+    if (_startedWithDpSysctlAvailable && !curDpAvail) {
+        return NO;
+    }
+    if (curDpAvail && (!curDpHpd || curDpZero)) {
+        return NO;
+    }
+
+    // P0-4: If kern.baldur_display_recover_seq was previously readable and becomes unreadable
+    // or incremented, skip writing zero brightness.
+    if (_hasInitialRecoverSeq) {
+        uint32_t curSeq = 0;
+        if (!queryDisplayRecoverSeq(&curSeq) || curSeq != _initialRecoverSeq) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 - (BOOL)enableExternalOnlyModeWithError:(NSString * _Nullable * _Nullable)errorOut {
-    if (_transitioning) {
-        if (errorOut) *errorOut = @"显示模式切换正在进行中，请稍候";
-        return NO;
-    }
-    if (_state != BaldurDisplayModeStateNormal) {
-        return YES;
-    }
+    __block BOOL entryCommitted = NO;
+    __block NSString *localError = nil;
+    __block CGDirectDisplayID targetExternalID = kCGNullDirectDisplay;
+    __block uint64_t entryGeneration = 0;
 
-    if (![self isDisplayServicesReady]) {
-        if (errorOut) *errorOut = @"DisplayServices 背光接口不可用，无法关闭平板内屏 WLED";
-        return NO;
-    }
-
-    // (a) Pre-check: both built-in display and at least one online external display must exist.
-    CGDirectDisplayID builtinID = kCGNullDirectDisplay;
-    CGDirectDisplayID externalID = kCGNullDirectDisplay;
-    BOOL hasBuiltin = NO;
-    uint32_t extCount = 0;
-    size_t extW = 0;
-    size_t extH = 0;
-    [self enumerateOnlineDisplaysWithBuiltin:&builtinID
-                                  hasBuiltin:&hasBuiltin
-                                    external:&externalID
-                               externalCount:&extCount
-                               externalWidth:&extW
-                              externalHeight:&extH];
-    (void)extW;
-    (void)extH;
-
-    if (!hasBuiltin || builtinID == kCGNullDirectDisplay) {
-        if (errorOut) *errorOut = @"未检测到平板内屏，无法开启仅外屏模式";
-        return NO;
-    }
-    if (extCount == 0 || externalID == kCGNullDirectDisplay) {
-        if (errorOut) *errorOut = @"未检测到在线的外接显示器，无法开启仅外屏模式";
-        return NO;
-    }
-
-    BOOL dpAvail = NO;
-    BOOL dpHpd = NO;
-    BOOL dpExplicitZero = NO;
-    queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
-    if (dpExplicitZero) {
-        if (errorOut) *errorOut = @"检测到外接 DP HPD 为 0，拒绝开启仅外屏模式";
-        return NO;
-    }
-
-    _transitioning = YES;
-    _generation++;
-
-    // (b) Save current built-in brightness (fallback to 0.50f if read fails or < 0.15f)
-    //     and record original mirror topology.
-    float rawBrt = 0.0f;
-    float savedBrt = kDefaultSavedBrightness;
-    if ([self readBrightness:&rawBrt onDisplay:builtinID] &&
-        rawBrt >= kMinSavedBrightness && rawBrt <= 1.0f) {
-        savedBrt = rawBrt;
-    }
-    BOOL wasBuiltinMirrored = (CGDisplayMirrorsDisplay(builtinID) != kCGNullDirectDisplay);
-    BOOL wasExternalMirrored = (CGDisplayMirrorsDisplay(externalID) != kCGNullDirectDisplay);
-
-    // (c) Atomically write /tmp/org.baldur.control.extonly.json before mutating display state.
-    if (!writeStateFileAtomically(builtinID, externalID, savedBrt, wasBuiltinMirrored)) {
-        _transitioning = NO;
-        if (errorOut) *errorOut = @"无法写入恢复状态文件 /tmp/org.baldur.control.extonly.json";
-        return NO;
-    }
-
-    // (d) Cut built-in WLED hardware backlight first (DisplayServicesSetBrightness -> 0.0f).
-    if (![self setBrightness:0.0f onDisplay:builtinID]) {
-        removeStateFile();
-        _transitioning = NO;
-        if (errorOut) *errorOut = @"关闭平板内屏背光失败，已中止切换";
-        return NO;
-    }
-
-    // (e) Session-scoped CoreGraphics mirroring: externalID becomes mirror master.
-    //     Strictly uses kCGConfigureForSession (never persisted across reboot/WS restart).
-    _suppressReconfigUntil = NSProcessInfo.processInfo.systemUptime + 0.8;
-    CGDisplayConfigRef cfg = NULL;
-    CGError cgErr = CGBeginDisplayConfiguration(&cfg);
-    if (cgErr == kCGErrorSuccess && cfg != NULL) {
-        if (wasExternalMirrored) {
-            (void)CGConfigureDisplayMirrorOfDisplay(cfg, externalID, kCGNullDirectDisplay);
-        }
-        cgErr = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, externalID);
-        if (cgErr == kCGErrorSuccess) {
-            cgErr = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-        } else {
-            CGCancelDisplayConfiguration(cfg);
-        }
-    }
-
-    if (cgErr != kCGErrorSuccess) {
-        // Immediate rollback: restore built-in backlight + 250ms retry.
-        float rollbackBrt = sanitizeRestoreBrightness(savedBrt);
-        (void)[self setBrightness:rollbackBrt onDisplay:builtinID];
-        uint64_t gen = ++_generation;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf->_generation != gen ||
-                strongSelf->_state != BaldurDisplayModeStateNormal) {
-                return;
-            }
-            (void)[strongSelf setBrightness:rollbackBrt onDisplay:builtinID];
-        });
-        removeStateFile();
-        _transitioning = NO;
-        if (errorOut) {
-            *errorOut = [NSString stringWithFormat:@"配置外屏镜像失败（CGError=%d），已自动恢复内屏",
-                         (int)cgErr];
-        }
-        return NO;
-    }
-
-    _builtinDisplayID = builtinID;
-    _externalDisplayID = externalID;
-    _savedBrightness = savedBrt;
-    _wasMirrored = wasBuiltinMirrored;
-    _startedWithDpHpdHigh = (dpAvail && dpHpd);
-    _state = BaldurDisplayModeStatePendingConfirm;
-    _confirmSecondsRemaining = kConfirmTimeoutSeconds;
-    _transitioning = NO;
-
-    // Re-assert 0.0f WLED brightness after mirror reconfiguration (plus 250ms follow-up)
-    // in case CoreBrightness re-applies cached brightness when the mirror set forms.
-    (void)[self setBrightness:0.0f onDisplay:builtinID];
-    uint64_t darkGen = _generation;
-    __weak typeof(self) weakDarkSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        typeof(self) strongSelf = weakDarkSelf;
-        if (!strongSelf || strongSelf->_generation != darkGen ||
-            strongSelf->_state == BaldurDisplayModeStateNormal) {
+    [self runOnGuardQueueSync:^{
+        if (self->_transitioning) {
+            localError = @"显示模式切换正在进行中，请稍候";
             return;
         }
-        (void)[strongSelf setBrightness:0.0f onDisplay:builtinID];
-    });
+        if (self->_state == BaldurDisplayModeStateRecovering) {
+            localError = @"正在恢复平板内屏，请等待恢复完成";
+            return;
+        }
+        if (self->_state != BaldurDisplayModeStateNormal) {
+            entryCommitted = YES;
+            return;
+        }
+        if (![self isDisplayServicesReady]) {
+            localError = @"DisplayServices 背光接口不可用，无法关闭平板内屏背光";
+            return;
+        }
+        if (!self->_guardQueueReady || self->_guardQueue == NULL) {
+            localError = @"独立守护队列未就绪，拒绝开启仅外屏模式";
+            return;
+        }
 
-    // (f) Start 15s non-blocking confirmation countdown panel on Display 2.
-    [self showConfirmationPanelOnDisplay:externalID];
-    // (g) Start 1s watchdog polling CG online displays & kern.wuji_dp HPD.
-    [self startWatchdogTimer];
+        // P0-1: Verify reconfiguration callback registration BEFORE modifying display state.
+        if (!self->_monitoringStarted) {
+            CGError regErr = CGDisplayRegisterReconfigurationCallback(baldurDisplayReconfigCallback,
+                                                                      (__bridge void *)self);
+            if (regErr != kCGErrorSuccess) {
+                localError = @"无法注册显示器重配置回调，保护未就绪，拒绝开启仅外屏模式";
+                return;
+            }
+            self->_monitoringStarted = YES;
+        }
 
-    [self notifyChangeWithNotice:nil isError:NO];
+        // Check for another live instance holding the external-only state file.
+        NSDictionary *existingState = readStateFileIfOwned();
+        if (stateFileOwnedByOtherLiveInstance(existingState, self->_instanceUUID)) {
+            localError = @"检测到另一个 BaldurControl 实例正在管理仅外屏模式，拒绝重复切换";
+            return;
+        }
+
+        // (a) Pre-check: built-in display and a stable physical external display must be online.
+        CGDirectDisplayID builtinID = kCGNullDirectDisplay;
+        CGDirectDisplayID externalID = kCGNullDirectDisplay;
+        BOOL hasBuiltin = NO;
+        uint32_t extCount = 0;
+        (void)[self enumerateOnlineDisplaysLockedWithBuiltin:&builtinID
+                                                  hasBuiltin:&hasBuiltin
+                                                    external:&externalID
+                                               externalCount:&extCount
+                                               externalWidth:NULL
+                                              externalHeight:NULL];
+        if (!hasBuiltin || builtinID == kCGNullDirectDisplay) {
+            localError = @"未检测到平板内屏，无法开启仅外屏模式";
+            return;
+        }
+        if (extCount == 0 || externalID == kCGNullDirectDisplay) {
+            localError = @"未检测到可用的外接显示器，无法开启仅外屏模式";
+            return;
+        }
+        if (!CGDisplayIsActive(externalID) && CGDisplayMirrorsDisplay(externalID) != builtinID) {
+            localError = @"目标外接显示器未处于活跃输出或已知镜像状态，拒绝开启仅外屏模式";
+            return;
+        }
+
+        // P1-4: Whenever kern.wuji_dp is present, refuse entry unless DP link is valid & HPD high.
+        BOOL dpAvail = NO;
+        BOOL dpHpd = NO;
+        BOOL dpExplicitZero = NO;
+        queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
+        if (dpAvail && (!dpHpd || dpExplicitZero)) {
+            localError = @"检测到外接 DP 链路无效或 HPD 为 0，拒绝开启仅外屏模式";
+            return;
+        }
+
+        self->_transitioning = YES;
+
+        // P0-1: Pre-create and validate BOTH monotonic confirm timer AND 1s watchdog timer
+        // BEFORE touching brightness or display topology; refuse entry if either fails.
+        BOOL confirmArmed = [self startConfirmDeadlineTimerLocked];
+        BOOL watchdogArmed = confirmArmed && [self startWatchdogTimerLocked];
+        if (!confirmArmed || !watchdogArmed) {
+            [self stopConfirmTimerLocked];
+            [self stopWatchdogTimerLocked];
+            self->_transitioning = NO;
+            localError = @"无法初始化确认超时定时器或看门狗，保护未就绪，拒绝开启仅外屏模式";
+            return;
+        }
+
+        self->_generation++;
+        entryGeneration = self->_generation;
+
+        // (b) Probe M13.8+ kernel decoupling, physical button rescue readiness,
+        // independent _guardQueue, and full SkyLight APIs (P0-3 / P1-5).
+        uint32_t startRecoverSeq = 0;
+        BOOL kernelDecoupled = queryDisplayRecoverSeq(&startRecoverSeq);
+        BOOL buttonsRescueReady = NO;
+        BOOL buttonsRescueSysctlOk = queryButtonsRescueReady(&buttonsRescueReady);
+        if (kernelDecoupled && !(buttonsRescueSysctlOk && buttonsRescueReady)) {
+            NSLog(@"BaldurDisplayMode: Route A gated off (kern.baldur_buttons_rescue_ready sysctl=%d ready=%d); falling back to Route C2",
+                  buttonsRescueSysctlOk ? 1 : 0, buttonsRescueReady ? 1 : 0);
+        }
+        BOOL tryRouteA = kernelDecoupled && buttonsRescueSysctlOk && buttonsRescueReady &&
+                         self->_guardQueueReady && [self isSkyLightReady];
+
+        float rawBrt = 0.0f;
+        float savedBrt = kDefaultSavedBrightness;
+        if ([self readBrightnessLocked:&rawBrt onDisplay:builtinID] &&
+            rawBrt >= kMinSavedBrightness && rawBrt <= 1.0f) {
+            savedBrt = rawBrt;
+        }
+
+        // P1-7: Capture complete directed original mirror topology for both displays.
+        CGDirectDisplayID origBuiltinMirror = CGDisplayMirrorsDisplay(builtinID);
+        CGDirectDisplayID origExternalMirror = CGDisplayMirrorsDisplay(externalID);
+
+        // (c) Atomically write /tmp state file under flock with instanceUUID and directed mirror targets.
+        BOOL blockedByOtherLive = NO;
+        if (!writeStateFileAtomically(builtinID, externalID, savedBrt,
+                                      origBuiltinMirror, origExternalMirror,
+                                      tryRouteA ? @"skylight" : @"mirror",
+                                      self->_instanceUUID, NO, &blockedByOtherLive)) {
+            [self stopConfirmTimerLocked];
+            [self stopWatchdogTimerLocked];
+            self->_transitioning = NO;
+            localError = blockedByOtherLive
+                ? @"检测到另一个 BaldurControl 实例正在管理仅外屏模式，拒绝重复切换"
+                : @"无法写入恢复状态文件 /tmp/org.baldur.control.extonly.json";
+            return;
+        }
+        self->_ownsStateFile = YES;
+
+        // (d) Cut built-in WLED hardware backlight while Display 1 is still online.
+        if (![self setBrightnessLocked:0.0f onDisplay:builtinID]) {
+            [self stopConfirmTimerLocked];
+            [self stopWatchdogTimerLocked];
+            [self removeStateFileIfOwnedLockedWithDeadTakeover:NO];
+            self->_transitioning = NO;
+            localError = @"关闭平板内屏背光失败，已中止切换";
+            return;
+        }
+
+        // (e) Session-scoped display topology transition (strictly kCGConfigureForSession).
+        self->_suppressReconfigUntilMono = monotonicNowSeconds() + 0.8;
+        BaldurDisplayModeEngine activeEngine = BaldurDisplayModeEngineNone;
+        CGError cgErr = kCGErrorFailure;
+        BOOL allowC2Fallback = YES;
+
+        if (tryRouteA) {
+            CGDisplayConfigRef cfg = NULL;
+            BOOL committed = NO;
+            cgErr = CGBeginDisplayConfiguration(&cfg);
+            if (cgErr == kCGErrorSuccess && cfg != NULL) {
+                if (origBuiltinMirror != kCGNullDirectDisplay) {
+                    cgErr = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, kCGNullDirectDisplay);
+                }
+                if (cgErr == kCGErrorSuccess && origExternalMirror != kCGNullDirectDisplay) {
+                    cgErr = CGConfigureDisplayMirrorOfDisplay(cfg, externalID, kCGNullDirectDisplay);
+                }
+                if (cgErr == kCGErrorSuccess) {
+                    cgErr = self->_slsConfigureDisplayEnabled(cfg, builtinID, false);
+                }
+                if (cgErr == kCGErrorSuccess) {
+                    cgErr = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                    committed = (cgErr == kCGErrorSuccess);
+                } else {
+                    CGCancelDisplayConfiguration(cfg);
+                }
+            }
+            if (committed) {
+                // P1-4: Verify locked external is online+active and built-in is actually inactive.
+                BOOL extAlive = CGDisplayIsOnline(externalID) && CGDisplayIsActive(externalID);
+                BOOL builtinInactive = !CGDisplayIsActive(builtinID);
+                if (extAlive && builtinInactive) {
+                    activeEngine = BaldurDisplayModeEngineSkyLight;
+                } else {
+                    // P1-4: Route A committed with unexpected topology — MUST confirm safe baseline
+                    // rollback succeeds before considering fallback to Route C2.
+                    BOOL reEnabled = [self enableDisplayForSessionLocked:builtinID];
+                    BOOL topoRestored = reEnabled &&
+                                        [self restoreDirectedMirrorTopologyLockedForBuiltin:builtinID
+                                                                                   external:externalID
+                                                                        builtinMirrorTarget:origBuiltinMirror
+                                                                       externalMirrorTarget:origExternalMirror];
+                    BOOL baselineSafe = topoRestored && CGDisplayIsOnline(builtinID);
+                    allowC2Fallback = baselineSafe;
+                    cgErr = kCGErrorFailure;
+                }
+            }
+        }
+
+        if (activeEngine == BaldurDisplayModeEngineNone && allowC2Fallback) {
+            // Fallback to Route C2 (session-scoped mirror onto locked external master).
+            BOOL stateUpdated = YES;
+            if (tryRouteA) {
+                stateUpdated = writeStateFileAtomically(builtinID, externalID, savedBrt,
+                                                        origBuiltinMirror, origExternalMirror,
+                                                        @"mirror", self->_instanceUUID, NO, NULL);
+                if (!stateUpdated) {
+                    cgErr = kCGErrorFailure;
+                }
+            }
+            BOOL extStillOnline = CGDisplayIsOnline(externalID);
+            if (stateUpdated && extStillOnline) {
+                CGDisplayConfigRef cfg = NULL;
+                BOOL committed = NO;
+                cgErr = CGBeginDisplayConfiguration(&cfg);
+                if (cgErr == kCGErrorSuccess && cfg != NULL) {
+                    if (origExternalMirror != kCGNullDirectDisplay) {
+                        cgErr = CGConfigureDisplayMirrorOfDisplay(cfg, externalID, kCGNullDirectDisplay);
+                    }
+                    if (cgErr == kCGErrorSuccess) {
+                        cgErr = CGConfigureDisplayMirrorOfDisplay(cfg, builtinID, externalID);
+                    }
+                    if (cgErr == kCGErrorSuccess) {
+                        cgErr = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                        committed = (cgErr == kCGErrorSuccess);
+                    } else {
+                        CGCancelDisplayConfiguration(cfg);
+                    }
+                }
+                if (committed) {
+                    BOOL extAlive = CGDisplayIsOnline(externalID) && CGDisplayIsActive(externalID);
+                    BOOL builtinMirroredToExt = (CGDisplayMirrorsDisplay(builtinID) == externalID);
+                    if (extAlive && builtinMirroredToExt) {
+                        activeEngine = BaldurDisplayModeEngineMirrorFallback;
+                    } else {
+                        cgErr = kCGErrorFailure;
+                    }
+                }
+            }
+        }
+
+        if (activeEngine == BaldurDisplayModeEngineNone) {
+            // Both routes failed (or Route A baseline rollback unconfirmed): run verified rollback pipeline!
+            [self stopConfirmTimerLocked];
+            [self stopWatchdogTimerLocked];
+            self->_activeEngine = tryRouteA
+                ? BaldurDisplayModeEngineSkyLight
+                : BaldurDisplayModeEngineMirrorFallback;
+            self->_builtinDisplayID = builtinID;
+            self->_externalDisplayID = externalID;
+            self->_origBuiltinMirrorTarget = origBuiltinMirror;
+            self->_origExternalMirrorTarget = origExternalMirror;
+            self->_savedBrightness = savedBrt;
+            self->_transitioning = NO;
+            [self beginRecoveryLockedWithReason:
+                [NSString stringWithFormat:@"配置仅外屏显示失败（CGError=%d），正在恢复平板内屏", (int)cgErr]
+                                    synchronous:NO
+                                allowFromNormal:YES];
+            localError = [NSString stringWithFormat:@"配置仅外屏显示失败（CGError=%d），已触发恢复内屏", (int)cgErr];
+            return;
+        }
+
+        self->_activeEngine = activeEngine;
+        self->_builtinDisplayID = builtinID;
+        self->_externalDisplayID = externalID;
+        self->_origBuiltinMirrorTarget = origBuiltinMirror;
+        self->_origExternalMirrorTarget = origExternalMirror;
+        self->_savedBrightness = savedBrt;
+        self->_startedWithDpSysctlAvailable = dpAvail;
+        self->_startedWithDpHpdHigh = (dpAvail && dpHpd);
+        self->_hasInitialRecoverSeq = kernelDecoupled;
+        self->_initialRecoverSeq = startRecoverSeq;
+        self->_state = BaldurDisplayModeStatePendingConfirm;
+        self->_confirmDeadlineMono = monotonicNowSeconds() + (double)kConfirmTimeoutSeconds;
+        self->_confirmSecondsRemaining = kConfirmTimeoutSeconds;
+        self->_transitioning = NO;
+
+        // Route C2 immediate + 250ms dark re-assert both run full safety re-verification
+        // (including skipping write-zero if previously readable DP or recover_seq sysctl becomes unreadable).
+        if (activeEngine == BaldurDisplayModeEngineMirrorFallback) {
+            uint64_t darkGen = self->_generation;
+            if ([self canSafelyAssertC2DarkLockedForGeneration:darkGen]) {
+                (void)[self setBrightnessLocked:0.0f onDisplay:builtinID];
+            }
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                           self->_guardQueue, ^{
+                typeof(self) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (![strongSelf canSafelyAssertC2DarkLockedForGeneration:darkGen]) {
+                    return;
+                }
+                (void)[strongSelf setBrightnessLocked:0.0f onDisplay:builtinID];
+            });
+        }
+
+        targetExternalID = externalID;
+        entryCommitted = YES;
+    }];
+
+    if (!entryCommitted) {
+        if (errorOut) *errorOut = localError ?: @"无法开启仅外屏模式";
+        return NO;
+    }
+
+    // (f) Show confirmation panel on main thread inside @try/@catch; any exception or failure
+    //     immediately rolls back on _guardQueue (P0-1).
+    BOOL panelShown = NO;
+    @try {
+        panelShown = [self showConfirmationPanelOnDisplay:targetExternalID expectedGeneration:entryGeneration];
+    } @catch (NSException *ex) {
+        NSLog(@"BaldurDisplayMode: confirmation panel exception %@: %@", ex.name, ex.reason);
+        panelShown = NO;
+    }
+
+    if (!panelShown) {
+        [self restoreInternalDisplayWithReason:@"确认面板显示异常，已发起恢复平板内屏"];
+        if (errorOut) *errorOut = @"确认面板显示异常，已发起恢复平板内屏";
+        return NO;
+    }
+
+    [self runOnGuardQueueAsync:^{
+        [self notifyChangeLockedWithNotice:nil isError:NO];
+    }];
     return YES;
 }
 
 - (void)confirmExternalOnlyMode {
-    if (_state != BaldurDisplayModeStatePendingConfirm) return;
-    [self stopConfirmTimer];
-    [self closeConfirmPanel];
-    _confirmSecondsRemaining = 0;
-    _state = BaldurDisplayModeStateExternalOnly;
-    [self notifyChangeWithNotice:nil isError:NO];
+    __block BOOL confirmed = NO;
+    [self runOnGuardQueueSync:^{
+        if (self->_state != BaldurDisplayModeStatePendingConfirm) return;
+        // P1-6: Always re-verify monotonic deadline before accepting Keep!
+        if (monotonicNowSeconds() >= self->_confirmDeadlineMono) {
+            [self beginRecoveryLockedWithReason:@"15 秒确认窗口已过期，已自动恢复平板内屏"
+                                    synchronous:NO];
+            return;
+        }
+        [self stopConfirmTimerLocked];
+        self->_confirmSecondsRemaining = 0;
+        self->_state = BaldurDisplayModeStateExternalOnly;
+        confirmed = YES;
+        [self notifyChangeLockedWithNotice:nil isError:NO];
+    }];
+
+    if (confirmed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self closeConfirmPanelOnMain];
+        });
+    }
 }
 
+#pragma mark - Verified Recovery State Machine (_guardQueue, P0-2 & P0-3)
+
 - (void)restoreInternalDisplayWithReason:(NSString * _Nullable)reason {
-    [self performRestoreSynchronous:NO reason:reason];
+    NSString *reasonCopy = [reason copy];
+    [self runOnGuardQueueAsync:^{
+        [self beginRecoveryLockedWithReason:reasonCopy synchronous:NO allowFromNormal:NO];
+    }];
 }
 
 - (void)restoreSynchronouslyForTerminationWithReason:(NSString * _Nullable)reason {
-    [self performRestoreSynchronous:YES reason:reason];
+    NSString *reasonCopy = [reason copy];
+    [self runOnGuardQueueSync:^{
+        [self beginRecoveryLockedWithReason:reasonCopy synchronous:YES allowFromNormal:NO];
+    }];
 }
 
-- (void)performRestoreSynchronous:(BOOL)synchronous reason:(NSString * _Nullable)reason {
+- (void)beginRecoveryLockedWithReason:(NSString * _Nullable)reason
+                          synchronous:(BOOL)synchronous {
+    [self beginRecoveryLockedWithReason:reason synchronous:synchronous allowFromNormal:NO];
+}
+
+- (void)beginRecoveryLockedWithReason:(NSString * _Nullable)reason
+                          synchronous:(BOOL)synchronous
+                      allowFromNormal:(BOOL)allowFromNormal {
     if (_transitioning) return;
-    if (_state == BaldurDisplayModeStateNormal) {
-        // Ensure no stale state file remains.
-        removeStateFile();
+
+    if (_state == BaldurDisplayModeStateNormal && !allowFromNormal) {
+        // Only remove our own stale file under flock, never touch another live instance's state file (P1-5).
+        [self removeStateFileIfOwnedLockedWithDeadTakeover:NO];
         return;
     }
 
-    _transitioning = YES;
-    uint64_t gen = ++_generation;
+    [self stopWatchdogTimerLocked];
+    [self stopConfirmTimerLocked];
+    [self stopRecoveryRetryTimerLocked];
+    [self stopRecoveryMonitorTimerLocked];
+    [self stopPostRecoveryVerifyTimerLocked];
 
-    CGDirectDisplayID builtinID = _builtinDisplayID;
-    if (builtinID == kCGNullDirectDisplay) {
-        BOOL hasBuiltin = NO;
-        [self enumerateOnlineDisplaysWithBuiltin:&builtinID
-                                      hasBuiltin:&hasBuiltin
-                                        external:NULL
-                                   externalCount:NULL
-                                   externalWidth:NULL
-                                  externalHeight:NULL];
-        (void)hasBuiltin;
-    }
-    BOOL wasMirrored = _wasMirrored;
-    float restoreBrt = sanitizeRestoreBrightness(_savedBrightness);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self closeConfirmPanelOnMain];
+    });
 
-    [self stopWatchdogTimer];
-    [self stopConfirmTimer];
-    [self closeConfirmPanel];
-
-    // (a) Restore display topology FIRST (unmirror built-in display if originally unmirrored).
-    _suppressReconfigUntil = NSProcessInfo.processInfo.systemUptime + 0.8;
-    if (!wasMirrored && builtinID != kCGNullDirectDisplay) {
-        [self unmirrorDisplayForSession:builtinID];
+    if (reason.length > 0) {
+        _pendingRecoveryReason = [reason copy];
     }
 
-    // (b) Restore backlight brightness (>= 0.25f) and schedule a 250ms confirmation write
-    //     so CoreBrightness re-attach cannot overwrite brightness back to 0.
-    if (builtinID != kCGNullDirectDisplay) {
-        (void)[self setBrightness:restoreBrt onDisplay:builtinID];
-        if (synchronous) {
-            usleep(150000);
-            (void)[self setBrightness:restoreBrt onDisplay:builtinID];
-        } else {
-            __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                           dispatch_get_main_queue(), ^{
-                typeof(self) strongSelf = weakSelf;
-                if (!strongSelf || strongSelf->_generation != gen ||
-                    strongSelf->_state != BaldurDisplayModeStateNormal) {
-                    return;
-                }
-                (void)[strongSelf setBrightness:restoreBrt onDisplay:builtinID];
-            });
+    if (_state != BaldurDisplayModeStateRecovering) {
+        _state = BaldurDisplayModeStateRecovering;
+        _confirmSecondsRemaining = 0;
+        _recoveryAttemptCount = 0;
+        _generation++;
+        if (_ownsStateFile) {
+            (void)writeStateFileAtomically(_builtinDisplayID, _externalDisplayID, _savedBrightness,
+                                           _origBuiltinMirrorTarget, _origExternalMirrorTarget,
+                                           (_activeEngine == BaldurDisplayModeEngineSkyLight) ? @"skylight" : @"mirror",
+                                           _instanceUUID, YES, NULL);
         }
     }
 
-    // (c) Remove /tmp state file and reset runtime state.
-    removeStateFile();
-    _state = BaldurDisplayModeStateNormal;
-    _confirmSecondsRemaining = 0;
-    _builtinDisplayID = kCGNullDirectDisplay;
-    _externalDisplayID = kCGNullDirectDisplay;
-    _wasMirrored = NO;
-    _startedWithDpHpdHigh = NO;
-    _transitioning = NO;
+    if (synchronous) {
+        // Termination path: try up to 3 verified attempts WITHOUT deleting /tmp state yet;
+        // perform the 150ms brightness confirmation write & verification BEFORE removing /tmp state.
+        // If any verification fails, KEEP /tmp state file intact so L4 recovers on next launch (P0-2).
+        BOOL verified = NO;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if ([self attemptRecoveryLockedWithReason:_pendingRecoveryReason
+                                       clearStateFile:NO
+                                          synchronous:YES]) {
+                verified = YES;
+                break;
+            }
+            if (attempt < 2) {
+                usleep(150000);
+            }
+        }
+        if (verified) {
+            CGDirectDisplayID curBuiltin = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+            float restoreBrt = sanitizeRestoreBrightness(_savedBrightness);
+            usleep(150000);
+            BOOL postOk = (curBuiltin != kCGNullDirectDisplay &&
+                           CGDisplayIsOnline(curBuiltin) &&
+                           [self setBrightnessLocked:restoreBrt onDisplay:curBuiltin] &&
+                           [self verifyBrightnessLitLockedOnDisplay:curBuiltin] &&
+                           [self verifyDirectedMirrorTopologyLockedForBuiltin:curBuiltin
+                                                                     external:_externalDisplayID
+                                                          builtinMirrorTarget:_origBuiltinMirrorTarget
+                                                         externalMirrorTarget:_origExternalMirrorTarget]);
+            if (postOk) {
+                [self finalizeRecoverySuccessLockedWithReason:_pendingRecoveryReason];
+            }
+        }
+        return;
+    }
 
-    if (!synchronous) {
-        [self notifyChangeWithNotice:reason isError:NO];
+    if (![self attemptRecoveryLockedWithReason:_pendingRecoveryReason
+                                clearStateFile:YES
+                                   synchronous:NO]) {
+        [self scheduleRecoveryRetryLocked];
+        [self notifyChangeLockedWithNotice:@"正在恢复平板内屏并复核状态，失败将自动重试..." isError:YES];
     }
 }
 
-#pragma mark - Watchdog & Reconfiguration Monitoring
+- (void)stopPostRecoveryVerifyTimerLocked {
+    _postRecoveryVerifyPending = NO;
+    if (_postRecoveryVerifyTimer) {
+        dispatch_source_cancel(_postRecoveryVerifyTimer);
+        _postRecoveryVerifyTimer = nil;
+    }
+}
 
-- (void)startWatchdogTimer {
-    [self stopWatchdogTimer];
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+// P0-2: Keep _state == BaldurDisplayModeStateRecovering and /tmp state file intact across the
+// 250ms delayed brightness + topology re-verification window so any exit during that window
+// runs full synchronous post-verification instead of skipping it!
+- (void)schedulePostRecoveryVerifyLockedWithReason:(NSString * _Nullable)reason {
+    if (reason.length > 0) {
+        _pendingRecoveryReason = [reason copy];
+    }
+    [self stopRecoveryRetryTimerLocked];
+    [self stopRecoveryMonitorTimerLocked];
+    [self stopPostRecoveryVerifyTimerLocked];
+
+    if (_state != BaldurDisplayModeStateRecovering || _guardQueue == NULL) {
+        return;
+    }
+
+    uint64_t verifyGen = ++_generation;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) {
+        // Never clear /tmp state file without delayed verification; retry via backoff.
+        [self scheduleRecoveryRetryLocked];
+        return;
+    }
+    _postRecoveryVerifyPending = YES;
+    _postRecoveryVerifyTimer = timer;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                              DISPATCH_TIME_FOREVER,
+                              (uint64_t)(25 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf stopPostRecoveryVerifyTimerLocked];
+        if (strongSelf->_generation != verifyGen ||
+            strongSelf->_state != BaldurDisplayModeStateRecovering ||
+            strongSelf->_transitioning) {
+            return;
+        }
+        if (strongSelf->_screenAsleep) {
+            // Keep Recovering + /tmp intact; setScreenAsleep:NO will re-verify on wake.
+            return;
+        }
+        CGDirectDisplayID curBuiltin =
+            [strongSelf findBuiltinDisplayIDIncludingDisabledLocked:strongSelf->_builtinDisplayID];
+        float restoreBrt = sanitizeRestoreBrightness(strongSelf->_savedBrightness);
+        BOOL postOk = (curBuiltin != kCGNullDirectDisplay &&
+                       CGDisplayIsOnline(curBuiltin) &&
+                       [strongSelf setBrightnessLocked:restoreBrt onDisplay:curBuiltin] &&
+                       [strongSelf verifyBrightnessLitLockedOnDisplay:curBuiltin] &&
+                       [strongSelf verifyDirectedMirrorTopologyLockedForBuiltin:curBuiltin
+                                                                       external:strongSelf->_externalDisplayID
+                                                            builtinMirrorTarget:strongSelf->_origBuiltinMirrorTarget
+                                                           externalMirrorTarget:strongSelf->_origExternalMirrorTarget]);
+        if (postOk) {
+            [strongSelf finalizeRecoverySuccessLockedWithReason:strongSelf->_pendingRecoveryReason];
+        } else {
+            [strongSelf scheduleRecoveryRetryLocked];
+            [strongSelf notifyChangeLockedWithNotice:@"恢复后 250ms 复核未通过，正在继续恢复平板内屏..." isError:YES];
+        }
+    });
+    dispatch_resume(timer);
+    [self notifyChangeLockedWithNotice:@"已恢复平板内屏，正在进行 250ms 稳定性复核..." isError:NO];
+}
+
+- (void)finalizeRecoverySuccessLockedWithReason:(NSString * _Nullable)reason {
+    BOOL hadOwnedFile = _ownsStateFile;
+    NSString *doneReason = reason ?: _pendingRecoveryReason;
+
+    [self stopRecoveryRetryTimerLocked];
+    [self stopRecoveryMonitorTimerLocked];
+    [self stopPostRecoveryVerifyTimerLocked];
+    [self removeStateFileIfOwnedLockedWithDeadTakeover:hadOwnedFile];
+
+    _state = BaldurDisplayModeStateNormal;
+    _activeEngine = BaldurDisplayModeEngineNone;
+    _confirmSecondsRemaining = 0;
+    _builtinDisplayID = kCGNullDirectDisplay;
+    _externalDisplayID = kCGNullDirectDisplay;
+    _origBuiltinMirrorTarget = kCGNullDirectDisplay;
+    _origExternalMirrorTarget = kCGNullDirectDisplay;
+    _startedWithDpSysctlAvailable = NO;
+    _startedWithDpHpdHigh = NO;
+    _hasInitialRecoverSeq = NO;
+    _initialRecoverSeq = 0;
+    _recoveryAttemptCount = 0;
+    _pendingRecoveryReason = nil;
+    _generation++;
+
+    [self notifyChangeLockedWithNotice:doneReason isError:NO];
+}
+
+- (BOOL)attemptRecoveryLockedWithReason:(NSString * _Nullable)reason
+                         clearStateFile:(BOOL)clearStateFile
+                            synchronous:(BOOL)synchronous {
+    if (_state != BaldurDisplayModeStateRecovering || _transitioning) {
+        return (_state == BaldurDisplayModeStateNormal);
+    }
+    // P1-6: Skip non-synchronous recovery attempts while screen is asleep; wake re-checks immediately.
+    if (!synchronous && _screenAsleep) {
+        return NO;
+    }
+
+    _transitioning = YES;
+    _lastRecoveryAttemptMono = monotonicNowSeconds();
+
+    CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+    CGDirectDisplayID externalID = _externalDisplayID;
+    float restoreBrt = sanitizeRestoreBrightness(_savedBrightness);
+    BOOL builtinOnline = NO;
+    BOOL visibleOk = NO;
+    BOOL topologyOk = NO;
+
+    _suppressReconfigUntilMono = monotonicNowSeconds() + 0.8;
+
+    // Step 1: Re-enable built-in display if Route A or offline/inactive (and not a mirror slave).
+    if (builtinID != kCGNullDirectDisplay) {
+        BOOL needEnable = !CGDisplayIsOnline(builtinID) ||
+                          (!CGDisplayIsActive(builtinID) &&
+                           (_activeEngine == BaldurDisplayModeEngineSkyLight || !CGDisplayIsInMirrorSet(builtinID)));
+        if (needEnable) {
+            (void)[self enableDisplayForSessionLocked:builtinID];
+        }
+        builtinOnline = CGDisplayIsOnline(builtinID);
+    }
+
+    // Step 2 (Visibility First, P0-2 / P1-7): Always attempt to restore built-in brightness
+    // >= 0.25f BEFORE topology restoration so the user gets a visible screen even if mirror restore fails.
+    if (builtinOnline) {
+        BOOL setOk = [self setBrightnessLocked:restoreBrt onDisplay:builtinID];
+        visibleOk = setOk && [self verifyBrightnessLitLockedOnDisplay:builtinID];
+    }
+
+    // Step 3: Restore directed original mirror / extended topology and verify result (P1-7).
+    if (builtinOnline) {
+        topologyOk = [self restoreDirectedMirrorTopologyLockedForBuiltin:builtinID
+                                                                external:externalID
+                                                     builtinMirrorTarget:_origBuiltinMirrorTarget
+                                                    externalMirrorTarget:_origExternalMirrorTarget];
+    }
+
+    // Step 4: Re-assert and verify built-in brightness >= 0.20f AFTER topology configuration
+    // (regardless of whether topology restore succeeded, prioritizing a lit screen).
+    if (builtinOnline && CGDisplayIsOnline(builtinID)) {
+        BOOL setOk = [self setBrightnessLocked:restoreBrt onDisplay:builtinID];
+        visibleOk = setOk && [self verifyBrightnessLitLockedOnDisplay:builtinID];
+    } else {
+        visibleOk = NO;
+    }
+
+    // Both visibility (>= 0.20f verified readback) AND complete topology restoration MUST pass
+    // before state file cleanup is allowed!
+    if (!(builtinOnline && visibleOk && topologyOk)) {
+        _transitioning = NO;
+        return NO;
+    }
+
+    _transitioning = NO;
+    if (clearStateFile) {
+        if (synchronous) {
+            [self finalizeRecoverySuccessLockedWithReason:reason];
+        } else {
+            [self schedulePostRecoveryVerifyLockedWithReason:reason];
+        }
+    }
+    return YES;
+}
+
+- (void)stopRecoveryRetryTimerLocked {
+    if (_recoveryRetryTimer) {
+        dispatch_source_cancel(_recoveryRetryTimer);
+        _recoveryRetryTimer = nil;
+    }
+}
+
+- (void)stopRecoveryMonitorTimerLocked {
+    if (_recoveryMonitorTimer) {
+        dispatch_source_cancel(_recoveryMonitorTimer);
+        _recoveryMonitorTimer = nil;
+    }
+}
+
+// P0-2: After auto-retry budget is exhausted, keep a low-frequency (2s) monitor listening for
+// hardware rescue combo (kern.baldur_display_recover_seq) so recovery remains reachable.
+- (void)startRecoveryMonitorTimerLocked {
+    [self stopRecoveryMonitorTimerLocked];
+    if (_state != BaldurDisplayModeStateRecovering) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) return;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRecoveryMonitorIntervalSec * NSEC_PER_SEC)),
+                              (uint64_t)(kRecoveryMonitorIntervalSec * NSEC_PER_SEC),
+                              (uint64_t)(200 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_state != BaldurDisplayModeStateRecovering) {
+            if (strongSelf) [strongSelf stopRecoveryMonitorTimerLocked];
+            return;
+        }
+        if (strongSelf->_screenAsleep || strongSelf->_transitioning) {
+            return;
+        }
+        uint32_t curSeq = 0;
+        if (queryDisplayRecoverSeq(&curSeq)) {
+            if (!strongSelf->_hasInitialRecoverSeq) {
+                strongSelf->_hasInitialRecoverSeq = YES;
+                strongSelf->_initialRecoverSeq = curSeq;
+            } else if (curSeq != strongSelf->_initialRecoverSeq) {
+                strongSelf->_initialRecoverSeq = curSeq;
+                strongSelf->_recoveryAttemptCount = 0;
+                if (![strongSelf attemptRecoveryLockedWithReason:@"检测到硬件紧急恢复组合键，正在重新恢复平板内屏"
+                                                  clearStateFile:YES
+                                                     synchronous:NO]) {
+                    [strongSelf scheduleRecoveryRetryLocked];
+                }
+            }
+        }
+    });
+    _recoveryMonitorTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)scheduleRecoveryRetryLocked {
+    if (_state != BaldurDisplayModeStateRecovering) return;
+    if (_recoveryAttemptCount >= kMaxAutoRecoveryRetries) {
+        [self stopRecoveryRetryTimerLocked];
+        [self startRecoveryMonitorTimerLocked];
+        [self notifyChangeLockedWithNotice:@"内屏恢复多次重试未确认，请点击「恢复平板内屏」手动重试或按音量加减组合键" isError:YES];
+        return;
+    }
+    [self stopRecoveryRetryTimerLocked];
+    static const uint64_t kBackoffMs[4] = { 200u, 500u, 1000u, 2000u };
+    uint32_t idx = (_recoveryAttemptCount < 4u) ? _recoveryAttemptCount : 3u;
+    uint64_t delayNs = kBackoffMs[idx] * NSEC_PER_MSEC;
+    _recoveryAttemptCount++;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) {
+        [self startRecoveryMonitorTimerLocked];
+        return;
+    }
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs),
+                              DISPATCH_TIME_FOREVER,
+                              (uint64_t)(25 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf stopRecoveryRetryTimerLocked];
+        if (strongSelf->_state != BaldurDisplayModeStateRecovering) return;
+        if (strongSelf->_screenAsleep) {
+            // Do not burn retries while screen is asleep; setScreenAsleep:NO will retry on wake.
+            return;
+        }
+        if (![strongSelf attemptRecoveryLockedWithReason:strongSelf->_pendingRecoveryReason
+                                          clearStateFile:YES
+                                             synchronous:NO]) {
+            [strongSelf scheduleRecoveryRetryLocked];
+        }
+    });
+    _recoveryRetryTimer = timer;
+    dispatch_resume(timer);
+}
+
+#pragma mark - Watchdog, Monotonic Confirm Timer & Reconfiguration (_guardQueue)
+
+- (BOOL)startConfirmDeadlineTimerLocked {
+    [self stopConfirmTimerLocked];
+    if (_guardQueue == NULL) return NO;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) return NO;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                              (uint64_t)(250 * NSEC_PER_MSEC),
+                              (uint64_t)(50 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_transitioning ||
+            strongSelf->_state != BaldurDisplayModeStatePendingConfirm) {
+            return;
+        }
+        double remaining = strongSelf->_confirmDeadlineMono - monotonicNowSeconds();
+        if (remaining <= 0.0) {
+            [strongSelf beginRecoveryLockedWithReason:@"15 秒未确认，已自动恢复平板内屏"
+                                          synchronous:NO];
+            return;
+        }
+        int secs = (int)ceil(remaining);
+        if (secs != strongSelf->_confirmSecondsRemaining) {
+            strongSelf->_confirmSecondsRemaining = secs;
+            NSString *bodyText = [strongSelf confirmBodyTextForEngine:strongSelf->_activeEngine seconds:secs];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                typeof(self) uiSelf = weakSelf;
+                if (uiSelf && uiSelf->_confirmBodyLabel) {
+                    uiSelf->_confirmBodyLabel.stringValue = bodyText;
+                }
+            });
+            [strongSelf notifyChangeLockedWithNotice:nil isError:NO];
+        }
+    });
+    _confirmTimer = timer;
+    dispatch_resume(timer);
+    return YES;
+}
+
+- (void)stopConfirmTimerLocked {
+    if (_confirmTimer) {
+        dispatch_source_cancel(_confirmTimer);
+        _confirmTimer = nil;
+    }
+}
+
+- (BOOL)startWatchdogTimerLocked {
+    [self stopWatchdogTimerLocked];
+    if (_guardQueue == NULL) return NO;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) return NO;
     dispatch_source_set_timer(timer,
                               dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
                               (uint64_t)(1 * NSEC_PER_SEC),
@@ -734,38 +1955,89 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     dispatch_source_set_event_handler(timer, ^{
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf evaluateActiveModeHealthFromSource:@"watchdog"];
+        [strongSelf evaluateActiveModeHealthLockedFromSource:@"watchdog"];
     });
     _watchdogTimer = timer;
     dispatch_resume(timer);
+    return YES;
 }
 
-- (void)stopWatchdogTimer {
+- (void)stopWatchdogTimerLocked {
     if (_watchdogTimer) {
         dispatch_source_cancel(_watchdogTimer);
         _watchdogTimer = nil;
     }
 }
 
-- (void)handleDisplayReconfiguration {
+- (void)handleDisplayReconfigurationOnGuardQueue {
     if (_state == BaldurDisplayModeStateNormal) {
-        // Still notify UI so external display connection status refreshes promptly.
-        [self notifyChangeWithNotice:nil isError:NO];
+        // P1-5 / P1-6: Scan for orphaned disabled built-in displays on reconfiguration (skipped during sleep).
+        if (![self scanForOrphanDisabledBuiltinLockedFromSource:@"reconfig" slsEnumFailed:NULL]) {
+            [self notifyChangeLockedWithNotice:nil isError:NO];
+        }
         return;
     }
 
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (_transitioning || now < _suppressReconfigUntil) {
+    if (_state == BaldurDisplayModeStateRecovering) {
+        // P0-2 / P1-6: Coalesce reconfiguration callbacks during Recovering so self-induced
+        // config commits never bypass backoff or retry caps, while still honoring genuine
+        // external changes (rate-limited to 2s after retry budget exhaustion).
+        if (_screenAsleep || _reconfigDebounceScheduled) {
+            return;
+        }
+        double now = monotonicNowSeconds();
+        double delay = (_transitioning || now < _suppressReconfigUntilMono)
+            ? fmax(0.25, (_suppressReconfigUntilMono - now) + 0.05)
+            : 0.25;
+        _reconfigDebounceScheduled = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * (double)NSEC_PER_SEC)),
+                       _guardQueue, ^{
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_reconfigDebounceScheduled = NO;
+            if (strongSelf->_state != BaldurDisplayModeStateRecovering ||
+                strongSelf->_screenAsleep || strongSelf->_transitioning) {
+                return;
+            }
+            if (strongSelf->_recoveryRetryTimer != nil ||
+                strongSelf->_postRecoveryVerifyTimer != nil ||
+                strongSelf->_postRecoveryVerifyPending) {
+                // Backoff or 250ms post-recovery verification already armed; do not bypass.
+                return;
+            }
+            if (strongSelf->_recoveryAttemptCount < kMaxAutoRecoveryRetries) {
+                strongSelf->_recoveryAttemptCount++;
+                if (![strongSelf attemptRecoveryLockedWithReason:strongSelf->_pendingRecoveryReason
+                                                  clearStateFile:YES
+                                                     synchronous:NO]) {
+                    [strongSelf scheduleRecoveryRetryLocked];
+                }
+            } else {
+                // Auto-retry budget exhausted: allow rate-limited (2s) reconfig-triggered rescue.
+                if ((monotonicNowSeconds() - strongSelf->_lastRecoveryAttemptMono) >=
+                    (double)kRecoveryMonitorIntervalSec) {
+                    (void)[strongSelf attemptRecoveryLockedWithReason:strongSelf->_pendingRecoveryReason
+                                                       clearStateFile:YES
+                                                          synchronous:NO];
+                }
+            }
+        });
+        return;
+    }
+
+    double now = monotonicNowSeconds();
+    if (_transitioning || now < _suppressReconfigUntilMono) {
         if (!_reconfigDebounceScheduled) {
             _reconfigDebounceScheduled = YES;
-            NSTimeInterval delay = fmax(0.2, (_suppressReconfigUntil - now) + 0.05);
+            double delay = fmax(0.2, (_suppressReconfigUntilMono - now) + 0.05);
             __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * (double)NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
+                           _guardQueue, ^{
                 typeof(self) strongSelf = weakSelf;
                 if (!strongSelf) return;
                 strongSelf->_reconfigDebounceScheduled = NO;
-                [strongSelf evaluateActiveModeHealthFromSource:@"reconfig-debounced"];
+                [strongSelf evaluateActiveModeHealthLockedFromSource:@"reconfig-debounced"];
             });
         }
         return;
@@ -777,61 +2049,88 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     _reconfigDebounceScheduled = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
+                   _guardQueue, ^{
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf->_reconfigDebounceScheduled = NO;
-        [strongSelf evaluateActiveModeHealthFromSource:@"reconfig"];
+        [strongSelf evaluateActiveModeHealthLockedFromSource:@"reconfig"];
     });
 }
 
-- (void)evaluateActiveModeHealthFromSource:(NSString *)source {
+- (void)evaluateActiveModeHealthLockedFromSource:(NSString *)source {
     (void)source;
-    if (_state == BaldurDisplayModeStateNormal || _transitioning) {
+    if (_state == BaldurDisplayModeStateNormal ||
+        _state == BaldurDisplayModeStateRecovering ||
+        _transitioning) {
         return;
     }
 
-    CGDirectDisplayID curBuiltin = kCGNullDirectDisplay;
-    CGDirectDisplayID curExt = kCGNullDirectDisplay;
-    BOOL hasBuiltin = NO;
-    uint32_t extCount = 0;
-    [self enumerateOnlineDisplaysWithBuiltin:&curBuiltin
-                                  hasBuiltin:&hasBuiltin
-                                    external:&curExt
-                               externalCount:&extCount
-                               externalWidth:NULL
-                              externalHeight:NULL];
-    (void)curExt;
+    // 1. Monotonic confirmation timeout check (redundant safety alongside _confirmTimer).
+    if (_state == BaldurDisplayModeStatePendingConfirm &&
+        monotonicNowSeconds() >= _confirmDeadlineMono) {
+        [self beginRecoveryLockedWithReason:@"15 秒未确认，已自动恢复平板内屏" synchronous:NO];
+        return;
+    }
 
+    // 2. L5 hardware combo-key escape hatch (Vol+ & Vol- held >= 1.5s increments recover_seq).
+    if (_hasInitialRecoverSeq) {
+        uint32_t curSeq = 0;
+        if (queryDisplayRecoverSeq(&curSeq) && curSeq != _initialRecoverSeq) {
+            [self beginRecoveryLockedWithReason:@"检测到音量加减紧急恢复组合键，已自动恢复平板内屏"
+                                    synchronous:NO];
+            return;
+        }
+    }
+
+    // 3. P1-6: While macOS screens are asleep, do not treat external display sleep/inactive as unplug.
+    if (_screenAsleep) {
+        return;
+    }
+
+    // 4. P1-4: Check kern.wuji_dp HPD / link validity whenever sysctl is available (or was previously available).
     BOOL dpAvail = NO;
     BOOL dpHpd = NO;
     BOOL dpExplicitZero = NO;
     queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
-
-    if (dpExplicitZero || (_startedWithDpHpdHigh && dpAvail && !dpHpd)) {
-        [self restoreInternalDisplayWithReason:@"检测到外接显示器 DP HPD 断开，已自动恢复平板内屏"];
+    if ((dpAvail && (!dpHpd || dpExplicitZero)) ||
+        (_startedWithDpSysctlAvailable && !dpAvail)) {
+        [self beginRecoveryLockedWithReason:@"检测到外接显示器 DP 链路断开或状态不可读，已自动恢复平板内屏"
+                                synchronous:NO];
         return;
     }
 
-    if (extCount == 0) {
-        [self restoreInternalDisplayWithReason:@"外接显示器已断开，已自动恢复平板内屏"];
+    // 5. P1-4: Strictly track the locked _externalDisplayID (never masked by virtual/other displays).
+    if (_externalDisplayID == kCGNullDirectDisplay ||
+        !CGDisplayIsOnline(_externalDisplayID) ||
+        !CGDisplayIsActive(_externalDisplayID)) {
+        [self beginRecoveryLockedWithReason:@"锁定外接显示器已离线或无活跃输出，已自动恢复平板内屏"
+                                synchronous:NO];
         return;
     }
 
-    CGDirectDisplayID checkBuiltin = hasBuiltin ? curBuiltin : _builtinDisplayID;
-    if (checkBuiltin != kCGNullDirectDisplay && !CGDisplayIsInMirrorSet(checkBuiltin)) {
-        if (_externalDisplayID == kCGNullDirectDisplay || !CGDisplayIsOnline(_externalDisplayID)) {
-            [self restoreInternalDisplayWithReason:@"外接主镜像屏已离线且内屏退出镜像，已自动恢复平板内屏"];
+    // 6. Detect external topology drift after initial transition grace period.
+    double now = monotonicNowSeconds();
+    if (_activeEngine == BaldurDisplayModeEngineSkyLight) {
+        CGDirectDisplayID curBuiltin = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+        if (curBuiltin != kCGNullDirectDisplay && CGDisplayIsOnline(curBuiltin) &&
+            CGDisplayIsActive(curBuiltin) && now > _suppressReconfigUntilMono + 1.0) {
+            [self beginRecoveryLockedWithReason:@"检测到平板内屏已被系统重新启用，已自动恢复亮度"
+                                    synchronous:NO];
             return;
         }
-        if (NSProcessInfo.processInfo.systemUptime > _suppressReconfigUntil + 1.0) {
-            [self restoreInternalDisplayWithReason:@"内屏已退出镜像状态，已自动恢复平板内屏"];
+    } else {
+        CGDirectDisplayID checkBuiltin = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+        if (checkBuiltin != kCGNullDirectDisplay &&
+            CGDisplayMirrorsDisplay(checkBuiltin) != _externalDisplayID &&
+            now > _suppressReconfigUntilMono + 1.0) {
+            [self beginRecoveryLockedWithReason:@"内屏已退出目标镜像关系，已自动恢复平板内屏"
+                                    synchronous:NO];
             return;
         }
     }
 }
 
-#pragma mark - 15-Second Non-Blocking Confirmation Panel
+#pragma mark - 15-Second Non-Blocking Confirmation Panel (Main Queue Only)
 
 - (NSScreen * _Nullable)screenForDisplayID:(CGDirectDisplayID)displayID {
     NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -844,9 +2143,35 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     return [NSScreen mainScreen] ?: screens.firstObject;
 }
 
-- (void)showConfirmationPanelOnDisplay:(CGDirectDisplayID)externalID {
-    [self closeConfirmPanel];
-    [self stopConfirmTimer];
+- (NSString *)confirmBodyTextForEngine:(BaldurDisplayModeEngine)engine seconds:(int)seconds {
+    if (engine == BaldurDisplayModeEngineSkyLight) {
+        return [NSString stringWithFormat:
+                @"已请求逻辑关闭平板内屏并关闭内屏背光（自动触控静音受内核设置控制）。\n"
+                @"若未点击保留，将在 %d 秒后自动恢复平板内屏（按 Enter/Esc 立即恢复）。",
+                seconds];
+    }
+    return [NSString stringWithFormat:
+            @"已请求镜像熄屏兼容模式并关闭内屏背光（拔线或超时自动恢复）。\n"
+            @"若未点击保留，将在 %d 秒后自动恢复平板内屏（按 Enter/Esc 立即恢复）。",
+            seconds];
+}
+
+- (BOOL)showConfirmationPanelOnDisplay:(CGDirectDisplayID)externalID
+                    expectedGeneration:(uint64_t)expectedGen {
+    [self closeConfirmPanelOnMain];
+
+    __block BaldurDisplayModeEngine engine = BaldurDisplayModeEngineNone;
+    __block int remainingSecs = kConfirmTimeoutSeconds;
+    __block BOOL stillPending = NO;
+    [self runOnGuardQueueSync:^{
+        stillPending = (self->_generation == expectedGen &&
+                        self->_state == BaldurDisplayModeStatePendingConfirm);
+        engine = self->_activeEngine;
+        remainingSecs = self->_confirmSecondsRemaining;
+    }];
+    if (!stillPending) {
+        return NO;
+    }
 
     NSRect frame = NSMakeRect(0, 0, 390, 152);
     BaldurConfirmPanel *panel = [[BaldurConfirmPanel alloc]
@@ -854,13 +2179,17 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                   styleMask:NSWindowStyleMaskTitled
                     backing:NSBackingStoreBuffered
                       defer:NO];
+    if (!panel) {
+        return NO;
+    }
     panel.title = @"仅在外接显示器显示";
     panel.level = NSFloatingWindowLevel;
     panel.hidesOnDeactivate = NO;
     panel.releasedWhenClosed = NO;
+    // P0-1: CanJoinAllSpaces and MoveToActiveSpace are mutually exclusive in AppKit;
+    // keep only CanJoinAllSpaces | FullScreenAuxiliary.
     panel.collectionBehavior =
         (NSWindowCollectionBehaviorCanJoinAllSpaces |
-         NSWindowCollectionBehaviorMoveToActiveSpace |
          NSWindowCollectionBehaviorFullScreenAuxiliary);
 
     __weak typeof(self) weakSelf = self;
@@ -881,7 +2210,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     heading.textColor = [NSColor labelColor];
     heading.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSTextField *body = [NSTextField labelWithString:[self confirmBodyText]];
+    NSTextField *body = [NSTextField labelWithString:[self confirmBodyTextForEngine:engine seconds:remainingSecs]];
     body.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
     body.textColor = [NSColor secondaryLabelColor];
     body.usesSingleLineMode = NO;
@@ -956,32 +2285,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     _confirmPanel = panel;
     [panel makeKeyAndOrderFront:nil];
     [NSApp activate];
-
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
-                              (uint64_t)(1 * NSEC_PER_SEC),
-                              (uint64_t)(50 * NSEC_PER_MSEC));
-    dispatch_source_set_event_handler(timer, ^{
-        typeof(self) strongSelf = weakSelf;
-        if (!strongSelf || strongSelf->_state != BaldurDisplayModeStatePendingConfirm) return;
-        strongSelf->_confirmSecondsRemaining--;
-        if (strongSelf->_confirmSecondsRemaining <= 0) {
-            [strongSelf restoreInternalDisplayWithReason:@"15 秒未确认，已自动恢复平板内屏"];
-            return;
-        }
-        strongSelf->_confirmBodyLabel.stringValue = [strongSelf confirmBodyText];
-        [strongSelf notifyChangeWithNotice:nil isError:NO];
-    });
-    _confirmTimer = timer;
-    dispatch_resume(timer);
-}
-
-- (NSString *)confirmBodyText {
-    return [NSString stringWithFormat:
-            @"平板内屏 WLED 背光已关闭并镜像至外接显示器。\n"
-            @"若未点击保留，将在 %d 秒后自动恢复平板内屏（按 Enter/Esc 立即恢复）。",
-            _confirmSecondsRemaining];
+    return YES;
 }
 
 - (void)onConfirmKeepClicked:(id)sender {
@@ -994,14 +2298,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     [self restoreInternalDisplayWithReason:@"已取消并恢复平板内屏"];
 }
 
-- (void)stopConfirmTimer {
-    if (_confirmTimer) {
-        dispatch_source_cancel(_confirmTimer);
-        _confirmTimer = nil;
-    }
-}
-
-- (void)closeConfirmPanel {
+- (void)closeConfirmPanelOnMain {
     if (_confirmPanel) {
         _confirmPanel.onCancelAction = nil;
         [_confirmPanel orderOut:nil];

@@ -31,6 +31,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
+#include <sys/errno.h>
 #include "GopDisplayTraits.h"
 #include "BaldurDpu.h"
 
@@ -643,22 +644,210 @@ extern "C" uint32_t native_legacy_surface_planes(OSObject *surface)
     return (uint32_t)surfaceField(surface, BALDUR_GOP_SURFACE_PLANES, BALDUR_GOP_SURFACE_PLANES_WIDTH);
 }
 
+#include "WujiSleep.h"
+
 extern "C" __attribute__((weak)) bool baldur_backlight_power(bool on)
 {
     (void)on;
     return false;
 }
+extern "C" __attribute__((weak)) uint32_t baldur_backlight_rescue_gen(void)
+{
+    return 0u;
+}
+extern "C" __attribute__((weak)) bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen)
+{
+    (void)expectedRescueGen;
+    return baldur_backlight_power(on);
+}
+extern "C" void baldur_backlight_ensure_lit(void) __attribute__((weak_import));
+extern "C" void baldur_touch_force_enable(void) __attribute__((weak_import));
+extern "C" bool wuji_extdisp_plugged(void);
+extern "C" bool wuji_extdisp_mode_switching(void);
+extern "C" void wuji_extdisp_clear_mode_switch(void);
 extern "C" void baldur_dpu_power(bool on);
 extern "C" int wuji_dpout_quiesce(uint32_t ms);
-extern "C" void wuji_dpout_resume(void);
+extern "C" void wuji_dpout_resume(void) __attribute__((weak_import));
 
 namespace {
-volatile uint32_t gDisplayPowerOn = 1u;
+bool extConnectedNow()
+{
+    return wuji_extdisp_plugged() || wuji_extdisp_mode_switching();
+}
+
+volatile uint32_t gInternalDisplayOn = 1u;
+volatile uint32_t gExtDisplayOn = 1u;
+
+struct PmCoordinatorState {
+    IOLock *lock = nullptr;
+    bool workerStarted = false;
+    bool internalOn = true;
+    bool internalAppliedOn = true;
+    uint64_t internalGen = 0;
+    uint64_t internalAppliedGen = 0;
+    uint32_t internalRescueGen = 0;
+    bool extOn = true;
+    bool extPlugged = false;
+    bool extModeSwitching = false;
+    bool dpQuietApplied = false;
+    uint32_t quiesceRetries = 0;
+    uint64_t gen = 0;
+};
+
+constexpr uint32_t kDpQuiesceWaitMs = 150u;
+constexpr uint32_t kMaxDpQuiesceRetries = 12u;
+PmCoordinatorState gPm;
+
+IOLock *pmLock()
+{
+    IOLock *lock = __atomic_load_n(&gPm.lock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *cand = IOLockAlloc();
+        if (!cand) return nullptr;
+        if (__atomic_compare_exchange_n(&gPm.lock, &lock, cand,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lock = cand;
+        } else {
+            IOLockFree(cand);
+        }
+    }
+    return lock;
+}
+
+void pmCoordinatorWorker(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "baldur pm coord");
+    IOLock *lock = pmLock();
+    if (!lock) {
+        thread_terminate(current_thread());
+        return;
+    }
+
+    static constexpr uint32_t kBackoffMs[5] = { 50u, 100u, 200u, 400u, 500u };
+
+    IOLockLock(lock);
+    for (;;) {
+        /* 1. Strictly serialize internal DPU + backlight power transitions in generation order,
+         * skipping stale OFF requests whenever a newer ON or rescue has arrived. */
+        if (gPm.internalAppliedGen != gPm.internalGen) {
+            const uint64_t snapInternalGen = gPm.internalGen;
+            const bool wantInternalOn = gPm.internalOn;
+            const uint32_t snapRescueGen = gPm.internalRescueGen;
+            IOLockUnlock(lock);
+            baldur_dpu_power(wantInternalOn);
+            (void)baldur_backlight_power_for_rescue_gen(wantInternalOn, snapRescueGen);
+            IOLockLock(lock);
+            gPm.internalAppliedGen = snapInternalGen;
+            gPm.internalAppliedOn = wantInternalOn;
+            continue;
+        }
+
+        /* 2. Always re-read the single authoritative atomic plugged / mode-switch state under gPm.lock. */
+        const uint64_t snapGen = gPm.gen;
+        const bool realPlugged = wuji_extdisp_plugged();
+        const bool modeSwitching = !realPlugged && wuji_extdisp_mode_switching();
+        const bool extPlugged = realPlugged || modeSwitching;
+        const bool modeSwitchExpiredWithoutPlug =
+            (gPm.extModeSwitching && !realPlugged && !modeSwitching);
+        gPm.extPlugged = extPlugged;
+        gPm.extModeSwitching = modeSwitching;
+        const bool extActive = gPm.extOn && extPlugged;
+        const bool wantDpQuiet = (!gPm.internalOn && !extActive);
+
+        if (modeSwitchExpiredWithoutPlug && !gPm.internalOn && wuji_sleep_holds() == 0) {
+            IOLockUnlock(lock);
+            if (baldur_touch_force_enable) {
+                baldur_touch_force_enable();
+            }
+            if (baldur_backlight_ensure_lit) {
+                baldur_backlight_ensure_lit();
+            }
+            IOLockLock(lock);
+            continue;
+        }
+
+        if (wantDpQuiet == gPm.dpQuietApplied) {
+            gPm.quiesceRetries = 0u;
+            if (modeSwitching && !gPm.internalOn) {
+                /* Poll at 500ms while holding mode-switch so deadline expiry is observed promptly. */
+                uint64_t pollDeadline = 0;
+                clock_interval_to_deadline(500u, NSEC_PER_MSEC, &pollDeadline);
+                (void)IOLockSleepDeadline(lock, &gPm.gen, pollDeadline, THREAD_UNINT);
+            } else {
+                IOLockSleep(lock, &gPm.gen, THREAD_UNINT);
+            }
+            continue;
+        }
+
+        if (!wantDpQuiet) {
+            gPm.quiesceRetries = 0u;
+            IOLockUnlock(lock);
+            if (wuji_dpout_resume) {
+                wuji_dpout_resume();
+            }
+            IOLockLock(lock);
+            gPm.dpQuietApplied = false;
+            continue;
+        }
+
+        IOLockUnlock(lock);
+        const int rc = wuji_dpout_quiesce(kDpQuiesceWaitMs);
+        IOLockLock(lock);
+        if (rc == 0) {
+            gPm.dpQuietApplied = true;
+            gPm.quiesceRetries = 0u;
+            continue;
+        }
+
+        if (gPm.gen != snapGen || gPm.internalAppliedGen != gPm.internalGen) {
+            gPm.quiesceRetries = 0u;
+            continue;
+        }
+
+        if ((rc == ETIMEDOUT || rc == EBUSY) && gPm.quiesceRetries < kMaxDpQuiesceRetries) {
+            const uint32_t idx = (gPm.quiesceRetries < 5u) ? gPm.quiesceRetries : 4u;
+            const uint32_t delayMs = kBackoffMs[idx];
+            gPm.quiesceRetries++;
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &deadline);
+            (void)IOLockSleepDeadline(lock, &gPm.gen, deadline, THREAD_UNINT);
+            continue;
+        }
+
+        printf("BALDUR GopDisplay: DP quiesce stopped retrying rc=%d attempts=%u (gen=%llu)\n",
+               rc, gPm.quiesceRetries, (unsigned long long)gPm.gen);
+        gPm.quiesceRetries = 0u;
+        IOLockSleep(lock, &gPm.gen, THREAD_UNINT);
+    }
+}
+
+void ensurePmWorkerLocked()
+{
+    if (gPm.workerStarted) return;
+    gPm.workerStarted = true;
+    thread_t th = nullptr;
+    if (kernel_thread_start(pmCoordinatorWorker, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    } else {
+        gPm.workerStarted = false;
+    }
+}
+}  // namespace
+
+extern "C" bool baldur_internal_display_is_on(void)
+{
+    return __atomic_load_n(&gInternalDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool baldur_ext_display_active(void)
+{
+    return (__atomic_load_n(&gExtDisplayOn, __ATOMIC_ACQUIRE) != 0u) &&
+           extConnectedNow();
 }
 
 extern "C" bool baldur_display_is_on(void)
 {
-    return __atomic_load_n(&gDisplayPowerOn, __ATOMIC_ACQUIRE) != 0u;
+    return baldur_internal_display_is_on() || baldur_ext_display_active();
 }
 
 namespace {
@@ -697,20 +886,128 @@ extern "C" void baldur_gop_blank_now(void)
 
 extern "C" void native_legacy_power_transition(bool on)
 {
-    const uint32_t next = on ? 1u : 0u;
-    const uint32_t prev = __atomic_exchange_n(&gDisplayPowerOn, next, __ATOMIC_ACQ_REL);
-    if (prev == next) {
+    IOLock *lock = pmLock();
+    bool changed = false;
+    bool extActive = false;
+    uint32_t rescueGen = baldur_backlight_rescue_gen();
+    if (lock) {
+        IOLockLock(lock);
+        gPm.extPlugged = extConnectedNow();
+        changed = (gPm.internalOn != on);
+        if (changed) {
+            gPm.internalOn = on;
+            __atomic_store_n(&gInternalDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+            gPm.internalRescueGen = baldur_backlight_rescue_gen();
+            gPm.internalGen++;
+            gPm.gen++;
+            ensurePmWorkerLocked();
+            IOLockWakeup(lock, &gPm.gen, true);
+        }
+        extActive = gPm.extOn && gPm.extPlugged;
+        IOLockUnlock(lock);
+    } else {
+        const uint32_t next = on ? 1u : 0u;
+        changed = (__atomic_exchange_n(&gInternalDisplayOn, next, __ATOMIC_ACQ_REL) != next);
+        extActive = baldur_ext_display_active();
+        if (changed) {
+            baldur_dpu_power(on);
+            (void)baldur_backlight_power_for_rescue_gen(on, rescueGen);
+        }
+    }
+    if (!changed) {
         return;
     }
-    printf("BALDUR GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
-    if (!on) {
-        (void)wuji_dpout_quiesce(0u);
-        baldur_dpu_power(false);
-        (void)baldur_backlight_power(false);
+    printf("BALDUR GopDisplay: internal pm -> %s (extActive=%u)\n",
+           on ? "ON" : "OFF", extActive ? 1u : 0u);
+}
+
+extern "C" void baldur_ext_power_transition(bool on)
+{
+    IOLock *lock = pmLock();
+    bool changed = false;
+    bool internalOn = true;
+    if (lock) {
+        IOLockLock(lock);
+        gPm.extPlugged = extConnectedNow();
+        changed = (gPm.extOn != on);
+        if (changed) {
+            gPm.extOn = on;
+            __atomic_store_n(&gExtDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+            gPm.gen++;
+            ensurePmWorkerLocked();
+            IOLockWakeup(lock, &gPm.gen, true);
+        }
+        internalOn = gPm.internalOn;
+        IOLockUnlock(lock);
     } else {
-        baldur_dpu_power(true);
-        (void)baldur_backlight_power(true);
-        wuji_dpout_resume();
+        const uint32_t next = on ? 1u : 0u;
+        changed = (__atomic_exchange_n(&gExtDisplayOn, next, __ATOMIC_ACQ_REL) != next);
+        internalOn = baldur_internal_display_is_on();
+    }
+    if (!changed) {
+        return;
+    }
+    printf("BALDUR ExtDisplay: ext pm -> %s (internalOn=%u)\n",
+           on ? "ON" : "OFF", internalOn ? 1u : 0u);
+}
+
+extern "C" void baldur_ext_plugged_notify(void)
+{
+    IOLock *lock = pmLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const bool realPlugged = wuji_extdisp_plugged();
+    const bool modeSwitching = !realPlugged && wuji_extdisp_mode_switching();
+    const bool plugged = realPlugged || modeSwitching;
+    const bool changed = (gPm.extPlugged != plugged) ||
+                         (gPm.extModeSwitching != modeSwitching) ||
+                         (plugged && gPm.dpQuietApplied);
+    gPm.extPlugged = plugged;
+    gPm.extModeSwitching = modeSwitching;
+    if (changed) {
+        gPm.gen++;
+        ensurePmWorkerLocked();
+        IOLockWakeup(lock, &gPm.gen, true);
+    }
+    IOLockUnlock(lock);
+}
+
+extern "C" void baldur_on_extdisp_gone(void)
+{
+    wuji_extdisp_clear_mode_switch();
+    const bool systemSleeping = (wuji_sleep_holds() != 0);
+    IOLock *lock = pmLock();
+    bool internalOn = baldur_internal_display_is_on();
+    if (lock) {
+        IOLockLock(lock);
+        gPm.extPlugged = extConnectedNow();
+        gPm.extModeSwitching = false;
+        if (!systemSleeping) {
+            gPm.extOn = true;
+            __atomic_store_n(&gExtDisplayOn, 1u, __ATOMIC_RELEASE);
+        }
+        gPm.gen++;
+        ensurePmWorkerLocked();
+        IOLockWakeup(lock, &gPm.gen, true);
+        internalOn = gPm.internalOn;
+        IOLockUnlock(lock);
+    } else {
+        if (!systemSleeping) {
+            __atomic_store_n(&gExtDisplayOn, 1u, __ATOMIC_RELEASE);
+        }
+    }
+
+    if (systemSleeping) {
+        printf("BALDUR ExtDisplay: gone during whole-system sleep (skipping backlight/touch rescue)\n");
+        return;
+    }
+
+    printf("BALDUR ExtDisplay: gone -> L5 failsafe (internalOn=%u)\n", internalOn ? 1u : 0u);
+    if (baldur_touch_force_enable) {
+        baldur_touch_force_enable();
+    }
+    if (baldur_backlight_ensure_lit) {
+        baldur_backlight_ensure_lit();
     }
 }
 
