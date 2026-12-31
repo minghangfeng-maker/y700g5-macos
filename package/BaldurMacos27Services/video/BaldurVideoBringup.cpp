@@ -233,6 +233,7 @@ constexpr unsigned kArenaBatchPages  = 4096u;     /* 16 MiB transient PA batch (
 
 struct ArenaChunk {
 	IOBufferMemoryDescriptor *mem;
+	IOMemoryMap *map;
 	uint32_t bytes;
 	bool prepared;
 };
@@ -814,6 +815,87 @@ bool allocDmaBuffer(uint64_t bytes, uint64_t paLimit, IOBufferMemoryDescriptor *
 	*outMem = desc;
 	if (outUsedMask) *outUsedMask = true;
 	if (outFailStep) *outFailStep = "ok";
+	return true;
+}
+
+/* Allocate a session-arena chunk backed by pageable VM pages (kIOMemoryPageable) so large
+ * 1080p/4K decoder arenas (100-350 MiB) draw directly from all 16 GiB RAM instead of hitting
+ * XNU's small wired KHEAP_DATA_BUFFERS soft limit (~100 MiB). Matches GpuMemory::create().
+ * DMA-only buffers (!needsCpu) stay completely unmapped in kernel VA (inTask=nullptr); CPU-visible
+ * buffers (Bitstream/Raw) map on demand via desc->map() after prepare(). */
+bool allocArenaBuffer(uint64_t bytes, uint64_t paLimit, bool needsCpu,
+                      IOBufferMemoryDescriptor **outMem, IOMemoryMap **outMap,
+                      uint8_t **outVa, bool *outUsedMask, uint64_t *outBadPa,
+                      const char **outFailStep) {
+	if (outMem) *outMem = nullptr;
+	if (outMap) *outMap = nullptr;
+	if (outVa) *outVa = nullptr;
+	if (outUsedMask) *outUsedMask = false;
+	if (outBadPa) *outBadPa = 0ull;
+	if (outFailStep) *outFailStep = "arg";
+	if (!bytes || (bytes & 4095ull) || paLimit < (1ULL << 32) || !outMem || !outMap || !outVa) return false;
+
+	if (paLimit >= (1ULL << 36)) {
+		const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+		                          static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+		                          static_cast<IOOptionBits>(kIOMemoryPageable);
+		IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithOptions(
+			nullptr, opts, bytes, 4096u);
+		if (!desc) {
+			if (outFailStep) *outFailStep = "iobmd_pageable_alloc";
+			return false;
+		}
+		if (desc->prepare(kIODirectionNone) != kIOReturnSuccess) {
+			desc->release();
+			if (outFailStep) *outFailStep = "iobmd_pageable_prepare";
+			return false;
+		}
+		bool aboveLimit = false;
+		if (checkDescriptorPagesWithinLimit(desc, bytes, paLimit, outBadPa, &aboveLimit)) {
+			IOMemoryMap *map = nullptr;
+			uint8_t *va = nullptr;
+			if (needsCpu) {
+				map = desc->map();
+				va = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
+				if (!map || !va) {
+					if (map) map->release();
+					desc->complete(kIODirectionNone);
+					desc->release();
+					if (outFailStep) *outFailStep = "iobmd_pageable_map";
+					return false;
+				}
+			}
+			*outMem = desc;
+			*outMap = map;
+			*outVa = va;
+			if (outUsedMask) *outUsedMask = false;
+			if (outFailStep) *outFailStep = "ok";
+			return true;
+		}
+		desc->complete(kIODirectionNone);
+		desc->release();
+		if (!aboveLimit) {
+			if (outFailStep) *outFailStep = "valid_pa_pageable";
+			return false;
+		}
+	}
+
+	/* Fallback for paLimit < 64 GiB or a page >= paLimit. */
+	IOBufferMemoryDescriptor *desc = nullptr;
+	if (!allocDmaBuffer(bytes, paLimit, &desc, outUsedMask, outBadPa, outFailStep)) {
+		return false;
+	}
+	uint8_t *va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+	if (!va) {
+		desc->complete();
+		desc->release();
+		if (outFailStep) *outFailStep = "iobmd_fallback_va";
+		return false;
+	}
+	memset(va, 0, bytes);
+	*outMem = desc;
+	*outMap = nullptr;
+	*outVa = needsCpu ? va : nullptr;
 	return true;
 }
 
@@ -1542,6 +1624,9 @@ int ensureCoreUpLocked(VideoState *s) {
 /* ---- Session arena & zero-copy helpers (caller holds coreLock) ---- */
 void freeArenaBacking(ArenaBacking &a) {
 	for (unsigned i = 0u; i < a.chunkCount && i < kMaxArenaChunks; ++i) {
+		if (a.chunks[i].map) {
+			a.chunks[i].map->release();
+		}
 		if (a.chunks[i].mem) {
 			if (a.chunks[i].prepared) a.chunks[i].mem->complete();
 			a.chunks[i].mem->release();
@@ -1610,10 +1695,12 @@ bool allocAndMapArenaLocked(VideoState *s, SessionLease &lease, uint32_t codecFo
 			}
 
 			IOBufferMemoryDescriptor *mem = nullptr;
+			IOMemoryMap *map = nullptr;
+			uint8_t *va = nullptr;
 			bool usedMask = false;
 			uint64_t badPa = 0ull;
 			const char *failStep = nullptr;
-			if (!allocDmaBuffer(chunkBytes, s->smmuPaLimit, &mem, &usedMask, &badPa, &failStep)) {
+			if (!allocArenaBuffer(chunkBytes, s->smmuPaLimit, needsCpu, &mem, &map, &va, &usedMask, &badPa, &failStep)) {
 				if (allowDiagLogLocked(s)) {
 					WUJI_LOG("BALDUR VPU: arena fail step=%s codec=%#x %ux%u span=%u buf=%u type=%u chunk=%u chunkBytes=%u pa=%#llx paLimit=%#llx\n",
 					         failStep ? failStep : "alloc", codecFourcc, width, height, span,
@@ -1625,15 +1712,14 @@ bool allocAndMapArenaLocked(VideoState *s, SessionLease &lease, uint32_t codecFo
 				break;
 			}
 
-			lease.arena.chunks[chunkIdx] = { mem, chunkBytes, true };
+			lease.arena.chunks[chunkIdx] = { mem, map, chunkBytes, true };
 			lease.arena.chunkCount = chunkIdx + 1u;
 			if (usedMask) ++maskFallbacks;
 			if (chunkBytes > maxChunkBytes) maxChunkBytes = chunkBytes;
 			backedTotal += chunkBytes;
 
-			uint8_t *va = static_cast<uint8_t *>(mem->getBytesNoCopy());
-			memset(va, 0, chunkBytes);
 			if (needsCpu) {
+				memset(va, 0, chunkBytes);
 				lease.arena.bufMem[bi] = mem;
 				b.va = va;
 			}

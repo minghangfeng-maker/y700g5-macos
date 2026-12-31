@@ -21,7 +21,7 @@ INSTALL_AGENT=1
 HELPER_DIR="/Library/PrivilegedHelperTools"
 HELPER_DST="${HELPER_DIR}/org.baldur.control.helper"
 LEGACY_HELPER="/usr/local/libexec/baldur-control-helper"
-SUDOERS_DIR="/etc/sudoers.d"
+SUDOERS_DIR="/private/etc/sudoers.d"
 SUDOERS_DST="${SUDOERS_DIR}/baldur-control"
 
 while [ $# -gt 0 ]; do
@@ -138,7 +138,8 @@ STAGE_HELPER_DIR=""
 
 if [ "${INSTALL_SUDOERS}" -eq 1 ]; then
     echo "[3/4] Staging & verifying narrowly-scoped ${SUDOERS_DST} (--install-sudoers) ..."
-    verify_root_secure_dir "/etc"
+    verify_root_secure_dir "/private"
+    verify_root_secure_dir "/private/etc"
     if [ ! -e "${SUDOERS_DIR}" ]; then
         sudo install -d -o root -g wheel -m 0755 "${SUDOERS_DIR}"
     fi
