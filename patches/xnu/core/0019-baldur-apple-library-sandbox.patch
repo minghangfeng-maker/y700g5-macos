@@ -13,9 +13,15 @@ flags on SIP-protected Data directories during seed creation.
 
 In bsd/kern/kern_exec.c:
 1. Add native_owner_macos_apple_library_prepare(void), invoked from
-   native_owner_macos_data_prepare() immediately after
-   native_owner_data_stage = 4 and BEFORE native_owner_data_firmlinks()
-   (always non-fatal; boot-arg baldur-apple-sandbox=0 skips it).
+   native_owner_macos_data_prepare() immediately after upstream
+   native_owner_macos_materialize_library_apple() (always non-fatal;
+   boot-arg baldur-apple-sandbox=0 skips it). On fresh seeds upstream
+   atomically materializes the full template tree via RENAME_SWAP first,
+   and this pass then guarantees InstallerSandboxes, Receipts, and
+   CoreServices exist with proper root:wheel 0755 + SF_RESTRICTED flags
+   (and SF_NOUNLINK on /System/Volumes/Data/Library), while also serving
+   as a complete fallback if Data/Library/Apple is ENOENT, VLNK, or an
+   existing partial VDIR from prior boots.
 2. Using vfs_context_kernel():
    - Materialize 6 real 0755 root:wheel directories on the Data volume:
      Apple, Apple/System, Apple/System/Library,
@@ -49,11 +55,13 @@ In bsd/kern/kern_exec.c:
    in native_owner_apple_library_status while staying strictly non-fatal.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 56eba88..3fd552b 100644
+index 4f8a21c..9d2c84e 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10093,6 +10093,765 @@ native_gpu_addon_release(void)
- 	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
+@@ -10697,8 +10697,769 @@ native_owner_macos_materialize_library_apple(void)
+ 	printf(mla_fmt, err, dirs);
+ 	kfree_data(c.w, sizeof(*c.w));
+ 	vnode_put(src);
  }
  
 +/*
@@ -70,9 +78,11 @@ index 56eba88..3fd552b 100644
 + * SF_NOUNLINK on /Library. When /Library/Apple resolves to the read-only system volume,
 + * PackageKit fails with EROFS and wraps it as PKInstallErrorDomain Code=100.
 + *
-+ * Runs right after /System/Volumes/Data is mounted read-write (stage 4) and before
-+ * native_owner_data_firmlinks(), so /Library/Apple also firmlinks cleanly. Never fatal;
-+ * boot-arg baldur-apple-sandbox=0 skips this step.
++ * Runs immediately after upstream native_owner_macos_materialize_library_apple() so
++ * fresh seeds benefit from atomic full-tree RENAME_SWAP materialization while ensuring
++ * InstallerSandboxes, Receipts, CoreServices, SF_RESTRICTED, and /Library SF_NOUNLINK
++ * are always present (and falling back cleanly if Apple is ENOENT/VLNK/partial VDIR).
++ * Never fatal; boot-arg baldur-apple-sandbox=0 skips this step.
 + */
 +volatile int native_owner_apple_library_migrated = 0;
 +volatile int native_owner_apple_library_linked = 0;
@@ -818,11 +828,11 @@ index 56eba88..3fd552b 100644
  static int
  native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -10153,6 +10912,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
- 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
- 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
- 	if (!error) native_owner_data_stage = 4;
+@@ -10777,6 +11538,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_macos_boot_shims(p, scratch);
+ 	if (!error) native_gpu_addon_release();
+ 	if (!error) native_owner_macos_materialize_library_apple();
 +	if (!error) native_owner_macos_apple_library_prepare();
- 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
- 	if (!error) native_owner_data_stage = 5;
- 	if (!error) {
+ #if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
+ 	{
+ 		extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);

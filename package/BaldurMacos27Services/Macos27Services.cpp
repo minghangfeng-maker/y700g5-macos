@@ -38,6 +38,7 @@ extern "C" void baldur_boot_switch_probe(void);
 extern "C" void baldur_sdam_probe(void);
 extern "C" void baldur_cpufreq_probe(void);
 extern "C" void baldur_buttons_probe(void);
+extern "C" void baldur_sleep_start(void);
 extern "C" void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
                                     uint32_t *outReports, uint32_t *outMask);
 extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
@@ -419,6 +420,7 @@ extern "C" void native_baldur_services_start(void)
     baldur_cpufreq_probe();
     baldur_backlight_probe();
     baldur_buttons_probe();
+    baldur_sleep_start();
     wuji_battery_start();
     baldur_pmic_sysctls_init();
     wuji_audio_publish();

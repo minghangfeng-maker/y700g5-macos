@@ -1,0 +1,350 @@
+From: Baldur M14 Track 3 <baldur@unixnu.local>
+Subject: [PATCH] baldur: opt-in native platform sleep hooks (platform-sleep=1)
+
+Ports the SM8850P opt-in platform sleep hooks to XNU 12377.121.6 for
+Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur):
+  1. osfmk/arm64/cpu.c: defines arm64_platform_sleep_hook (NULL by default),
+     invokes it from ml_arm_sleep() (boot & secondary cores), flushes warm-reset
+     data (ResetHandlerData, const_boot_args, 88-byte native_pac_keys) in
+     cpu_start() when the hook is active, and adds self-only SIGP recovery in
+     cpu_idle().
+  2. osfmk/arm/cpu_common.c: adds strictly self-CPU baldur_sigp_recover()
+     (armed only across platform-sleep resume, interrupts disabled, exact CAS
+     SIGPdisabled -> SIGPnop on self only; zero cross-CPU TOCTOU with
+     ml_cpu_down() and assert_ml_cpu_signal_is_enabled() stays untouched) plus
+     a bounded 10ms self-IPI retry / 100ms recovery / panic check in
+     ml_wait_for_cpu_signal_to_enable().
+  3. osfmk/kern/processor.c: enriches CPU start/resume timeout panic with
+     BaldurArmCpu SMP + sleep counters when arm64_platform_sleep_hook is active.
+  4. iokit/Kernel/IOPMrootDomain.cpp: lifts /defaults/sleep-disabled=1 only when
+     platform-sleep=1, arm64_platform_sleep_hook != NULL, and
+     armcpu_sleep_board_ready != 0 (and re-gates in checkSystemSleepAllowed()).
+
+When platform-sleep is omitted or 0, arm64_platform_sleep_hook remains NULL and
+behavior matches stock XNU.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..12305a0 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,11 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(__arm64__)
++extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++extern "C" volatile uint32_t armcpu_sleep_board_ready __attribute__((weak_import));
++static bool             gBaldurPlatformSleepOptIn = false;
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7809,6 +7814,21 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
++#if defined(__arm64__)
++		if (arm64_platform_sleep_hook != NULL && gBaldurPlatformSleepOptIn) {
++			const bool boardReady = (&armcpu_sleep_board_ready != NULL &&
++			    __atomic_load_n(&armcpu_sleep_board_ready, __ATOMIC_ACQUIRE) != 0u);
++			if (boardReady) {
++				if (gSleepDisabledFlag) {
++					gSleepDisabledFlag = 0;
++					IOLog("PMRD: sleep enabled by platform-sleep (board ready)\n");
++				}
++			} else {
++				err = kPMConfigPreventSystemSleep;
++				break;
++			}
++		}
++#endif
+ 		if (gSleepDisabledFlag) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+@@ -8507,6 +8527,21 @@ IOPMrootDomain::dispatchPowerEvent(
+ 				}
+ 			}
+ 
++#if defined(__arm64__)
++			/* baldur: platform-sleep=1 lifts /defaults/sleep-disabled only when ArmCpu's
++			 * sleep hook and board wake source are both ready. */
++			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
++				uint32_t platformSleep = 0;
++				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
++					gBaldurPlatformSleepOptIn = true;
++					if (&armcpu_sleep_board_ready != NULL &&
++					    __atomic_load_n(&armcpu_sleep_board_ready, __ATOMIC_ACQUIRE) != 0u) {
++						gSleepDisabledFlag = 0;
++						IOLog("PMRD: sleep enabled by platform-sleep\n");
++					}
++				}
++			}
++#endif
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+ 					privateSleepSystem(kIOPMSleepReasonLowPower);
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..f4abb76 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -409,6 +409,80 @@ cpu_immediate_xcall(int cpu_number, broadcastFunc func, void *param)
+ 	return cpu_xcall_internal(SIGPxcallImm, cpu_number, func, param);
+ }
+ 
++/*
++ * baldur: strictly self-CPU sleep-resume SIGPdisabled recovery.
++ * Never mutates another CPU's cpu_signal (eliminating cross-CPU TOCTOU with
++ * ml_cpu_down() and keeping both pre-wait assert_ml_cpu_signal_is_enabled(false)
++ * assertions intact). Armed only across a platform-sleep resume window and
++ * executed solely by the waking CPU itself inside
++ * ml_wait_for_cpu_signal_to_enable() / cpu_idle().
++ */
++#if defined(__arm64__)
++extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++#endif
++volatile uint32_t baldur_sleep_in_resume;
++uint32_t baldur_sigp_recover_armed[MAX_CPUS];
++volatile uint32_t baldur_sigp_recovered;
++
++void baldur_sigp_resume_arm(int cpu);
++bool baldur_sigp_recover(cpu_data_t *target_proc);
++
++void
++baldur_sigp_resume_arm(int cpu)
++{
++	if (cpu < 0 || cpu >= MAX_CPUS) {
++		return;
++	}
++	if (os_atomic_xchg(&baldur_sigp_recover_armed[cpu], 1u, acq_rel) == 0u) {
++		os_atomic_inc(&baldur_sleep_in_resume, acq_rel);
++	}
++}
++
++#if defined(__arm64__)
++static void
++baldur_sigp_resume_disarm(int cpu)
++{
++	if (cpu < 0 || cpu >= MAX_CPUS) {
++		return;
++	}
++	if (os_atomic_xchg(&baldur_sigp_recover_armed[cpu], 0u, acq_rel) != 0u) {
++		os_atomic_dec(&baldur_sleep_in_resume, acq_rel);
++	}
++}
++#endif
++
++bool
++baldur_sigp_recover(cpu_data_t *target_proc)
++{
++#if defined(__arm64__)
++	if (arm64_platform_sleep_hook == NULL || target_proc == NULL) {
++		return false;
++	}
++	boolean_t interruptible = ml_set_interrupts_enabled(FALSE);
++	cpu_data_t *self = getCpuDatap();
++	bool recovered = false;
++	if (target_proc == self) {
++		int cpu = self->cpu_number;
++		if (cpu >= 0 && cpu < MAX_CPUS &&
++		    os_atomic_load(&baldur_sleep_in_resume, acquire) != 0u &&
++		    os_atomic_load(&baldur_sigp_recover_armed[cpu], acquire) != 0u &&
++		    (os_atomic_load(&self->cpu_flags, relaxed) & (InitState | StartedState)) == (InitState | StartedState)) {
++			/* Exact CAS SIGPdisabled -> SIGPnop on self only, then disarm. */
++			recovered = os_atomic_cmpxchg(&self->cpu_signal, SIGPdisabled, SIGPnop, acq_rel);
++			if (recovered) {
++				baldur_sigp_resume_disarm(cpu);
++				os_atomic_inc(&baldur_sigp_recovered, relaxed);
++			}
++		}
++	}
++	ml_set_interrupts_enabled(interruptible);
++	return recovered;
++#else
++	(void)target_proc;
++	return false;
++#endif
++}
++
+ static kern_return_t
+ cpu_signal_internal(cpu_data_t *target_proc,
+     cpu_signal_t signal,
+@@ -913,6 +987,45 @@ ml_wait_for_cpu_signal_to_enable(void)
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++#if defined(__arm64__)
++	/*
++	 * baldur: on resume from platform sleep, a lost self-IPI would hang indefinitely.
++	 * Re-send self-IPI once after 10 ms, and recover SIGPdisabled after 100 ms.
++	 */
++	int cpu = cpu_data_ptr->cpu_number;
++	if (arm64_platform_sleep_hook != NULL && cpu >= 0 && cpu < MAX_CPUS &&
++	    os_atomic_load(&baldur_sigp_recover_armed[cpu], acquire) != 0u) {
++		uint64_t retry_at, deadline;
++		uint64_t start = mach_absolute_time();
++		bool retried = false;
++		nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &retry_at);
++		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++		retry_at += start;
++		deadline += start;
++		while (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled) {
++			uint64_t now = mach_absolute_time();
++			if (!retried && now > retry_at) {
++				retried = true;
++				PE_cpu_signal(cpu_data_ptr->cpu_id, cpu_data_ptr->cpu_id);
++			}
++			if (now > deadline) {
++				(void)baldur_sigp_recover(cpu_data_ptr);
++				break;
++			}
++		}
++		baldur_sigp_resume_disarm(cpu);
++		cpu_signal_t final_sig = os_atomic_load(&cpu_data_ptr->cpu_signal, acquire);
++		if ((final_sig & SIGPdisabled) != 0) {
++			panic("baldur: cpu %d failed to enable cpu_signal after 100 ms "
++			    "(sig=0x%x flags=0x%x running=%u in_resume=%u)",
++			    cpu, final_sig,
++			    os_atomic_load(&cpu_data_ptr->cpu_flags, relaxed),
++			    cpu_data_ptr->cpu_running ? 1u : 0u,
++			    os_atomic_load(&baldur_sleep_in_resume, relaxed));
++		}
++		return;
++	}
++#endif /* defined(__arm64__) */
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 5c387fe..1ec997d 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,14 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++
++/*
++ * baldur: opt-in platform sleep hook (installed by BaldurArmCpu when
++ * platform-sleep=1). Secondary cores enter PSCI CPU_OFF and return via the
++ * warm reset vector; the boot core waits in WFI for a board wake source and
++ * resumes via arm_init_cpu(cpu_data_ptr, 0). NULL when platform-sleep=0.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -481,6 +489,10 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+  *	Routine:	cpu_idle
+  *	Function:
+  */
++extern bool baldur_sigp_recover(cpu_data_t *target_proc);
++extern void baldur_sigp_resume_arm(int cpu);
++volatile uint32_t baldur_idle_sigp_cleared, baldur_idle_sigp_refused;
++
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
+@@ -492,7 +504,15 @@ cpu_idle(void)
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+ 	} else if (__improbable(cpu_data_ptr->cpu_signal & SIGPdisabled)) {
+-		idle_disallowed = true;
++		/* Recover a started core that missed its self-IPI during platform-sleep resume. */
++		if (arm64_platform_sleep_hook != NULL && baldur_sigp_recover(cpu_data_ptr)) {
++			os_atomic_inc(&baldur_idle_sigp_cleared, relaxed);
++		} else {
++			if (arm64_platform_sleep_hook != NULL) {
++				os_atomic_inc(&baldur_idle_sigp_refused, relaxed);
++			}
++			idle_disallowed = true;
++		}
+ 	}
+ 
+ 	if (__improbable(idle_disallowed)) {
+@@ -945,6 +965,19 @@ cpu_start(int cpu)
+ 		extern pmap_paddr_t cpu_ttep;
+ 		flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
+ #endif
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		if (arm64_platform_sleep_hook != NULL) {
++			/* Secondary cores waking from PSCI CPU_ON read ResetHandlerData,
++			 * const_boot_args and native_pac_keys with MMU/D-cache off. */
++			extern boot_args const_boot_args;
++			flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++			flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++#if HAS_NATIVE_PAC
++			extern uint64_t native_pac_keys[11];
++			flush_dcache((vm_offset_t)&native_pac_keys[0], sizeof(native_pac_keys), FALSE);
++#endif
++		}
++#endif
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+@@ -1120,6 +1153,11 @@ ml_arm_sleep(void)
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			baldur_sigp_resume_arm(cpu_data_ptr->cpu_number);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1162,6 +1200,10 @@ ml_arm_sleep(void)
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			baldur_sigp_resume_arm(cpu_data_ptr->cpu_number);
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..43ed40d 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1060,6 +1060,39 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
+ 
+ 		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
+ 		if (wait_result == THREAD_TIMED_OUT) {
++#if defined(__arm64__)
++			extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++			if (arm64_platform_sleep_hook != NULL) {
++				extern volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));
++				extern volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
++				extern volatile int32_t armcpu_smp_psci_rc[8] __attribute__((weak_import));
++				extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
++				struct baldur_sleep_stats_view {
++					uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
++				};
++				extern volatile struct baldur_sleep_stats_view armcpu_sleep_stats __attribute__((weak_import));
++				uint32_t st[8] = { 0 }, fl[8] = { 0 };
++				int32_t rc[8] = { 0 };
++				if (&armcpu_smp_step) { for (int i = 0; i < 8; i++) st[i] = armcpu_smp_step[i]; }
++				if (&armcpu_smp_fail) { for (int i = 0; i < 8; i++) fl[i] = armcpu_smp_fail[i]; }
++				if (&armcpu_smp_psci_rc) { for (int i = 0; i < 8; i++) rc[i] = armcpu_smp_psci_rc[i]; }
++				panic("cpu %d failed to %s, waited %d seconds "
++				    "[step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u "
++				    "psci=%d,%d,%d,%d,%d,%d,%d,%d slp=(p=%u e=%u r=%u id=%u coff=%u rc=%d)]\n",
++				    processor->cpu_id,
++				    processor_start_panic_strings[start_kind],
++				    boot_timeout_extended,
++				    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7],
++				    fl[0], fl[1], fl[2], fl[3], fl[4], fl[5], fl[6], fl[7],
++				    rc[0], rc[1], rc[2], rc[3], rc[4], rc[5], rc[6], rc[7],
++				    &armcpu_sleep_stats ? armcpu_sleep_stats.phase : 99u,
++				    &armcpu_sleep_stats ? armcpu_sleep_stats.entries : 0u,
++				    &armcpu_sleep_stats ? armcpu_sleep_stats.last_reason : 0u,
++				    &armcpu_sleep_stats ? armcpu_sleep_stats.last_intid : 0u,
++				    &armcpu_sleep_stats ? armcpu_sleep_stats.cpu_off_failures : 0u,
++				    &armcpu_sleep_last_cpu_off_rc ? armcpu_sleep_last_cpu_off_rc : 0);
++			}
++#endif
+ 			panic("cpu %d failed to %s, waited %d seconds\n",
+ 			    processor->cpu_id,
+ 			    processor_start_panic_strings[start_kind],

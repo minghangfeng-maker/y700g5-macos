@@ -121,4 +121,15 @@ static inline int armcpu_sleep_storm(struct armcpu_sleep_storm *s, uint32_t inti
     return 1;
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+void armcpu_complete_cpu_init_once(void);
+int armcpu_sleep_register(const struct armcpu_sleep_board *board);
+void armcpu_sleep_unregister(void);
+extern volatile uint32_t armcpu_sleep_board_ready;
+#ifdef __cplusplus
+}
+#endif
+
 #endif

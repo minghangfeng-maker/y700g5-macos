@@ -1865,6 +1865,150 @@ def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
     print("baldur-control: M13.8 kernel power decoupling + Route A/C2 display-mode & anti-lockout invariants checked")
 
 
+def check_m14_unixnu_runtime(root: Path, errors: list[str]) -> None:
+    """M14 Track 1 invariants: UniXNU ae0b6c4f + TurnipMetal v1.1.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup."""
+    lock_path = root / "upstream.lock.json"
+    if not lock_path.is_file():
+        errors.append("Missing upstream.lock.json")
+    else:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        want_ux = "ae0b6c4f0b57503eeafd2d796ca98abb81c5342a"
+        want_tm = "39d81f482b9b9487c342f113470ca6cd59a47a90"
+        got_ux = (lock.get("unixnu") or {}).get("commit")
+        got_tm = (lock.get("turnipmetal") or {}).get("commit")
+        if got_ux != want_ux:
+            errors.append(f"upstream.lock.json unixnu.commit={got_ux!r} != M14 pin {want_ux!r}")
+        if got_tm != want_tm:
+            errors.append(f"upstream.lock.json turnipmetal.commit={got_tm!r} != M14 v1.1.0 pin {want_tm!r}")
+
+    ci_k = root / "tools/ci_kernel.py"
+    if not ci_k.is_file():
+        errors.append("Missing tools/ci_kernel.py")
+    else:
+        ci_k_text = read_text(ci_k)
+        for tok in ("armdt_attach_power_child", ".armdt.sha256"):
+            if tok not in ci_k_text:
+                errors.append(f"tools/ci_kernel.py missing M14 ArmDTPlatform token {tok!r}")
+
+    kwf = root / ".github/workflows/macos-kernel.yml"
+    if not kwf.is_file():
+        errors.append("Missing .github/workflows/macos-kernel.yml")
+    else:
+        ktext = read_text(kwf)
+        for tok in (
+            "1846d2db2bc0adba9ce5a3de7283a958544ef94c",
+            "scripts/ids-compat/build.py out/ids-compat macos27 --pagesize 4096",
+            "scripts/airdrop-compat/build.py out/airdrop-compat macos27 --pagesize 4096",
+            "out/upload/ids-compat/lib",
+            "out/upload/airdrop-compat/lib",
+            "libunixnu_ids_compat.dylib",
+            "libunixnu_airdrop_compat.dylib",
+        ):
+            if tok not in ktext:
+                errors.append(f".github/workflows/macos-kernel.yml missing M14 token {tok!r}")
+
+    for rel in ("scripts/pack-m3-stage2-boot.py", "scripts/pack-esp-payload.py"):
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Missing {rel}")
+            continue
+        ptext = read_text(p)
+        for tok in (
+            "--ids-compat-dir",
+            "--airdrop-compat-dir",
+            "--enable-runtime-jobs",
+            "inject_ids_compat",
+            "inject_airdrop_compat",
+            "inject_runtime_jobs",
+            "strip_runtime_jobs",
+            "list_runtime_jobs_in_ngpuadd2",
+        ):
+            if tok not in ptext:
+                errors.append(f"{rel} missing M14 staging hook {tok!r}")
+
+    m3_pack = root / "scripts/pack-m3-stage2-boot.py"
+    if m3_pack.is_file():
+        m3t = read_text(m3_pack)
+        for tok in (
+            "lib/libunixnu_ids_compat.dylib",
+            "lib/libunixnu_airdrop_compat.dylib",
+            "Library/LaunchDaemons/org.unixnu.spotlight-off.plist",
+            "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+            "Library/LaunchDaemons/org.unixnu.powerlog-after-unlock.plist",
+            "/private/var/db/.unixnu-spotlight-enable",
+            "MH_DYLIB",
+            "inspect_compat_dylib_bytes",
+            "is_symlink",
+            "O_NOFOLLOW",
+            "RUNTIME_JOB_PATHS",
+        ):
+            if tok not in m3t:
+                errors.append(f"scripts/pack-m3-stage2-boot.py missing M14 runtime/security guard {tok!r}")
+
+    esp_pack = root / "scripts/pack-esp-payload.py"
+    if esp_pack.is_file():
+        espt = read_text(esp_pack)
+        for tok in ('"runtime_jobs"', "strip_runtime_jobs", "list_runtime_jobs_in_ngpuadd2"):
+            if tok not in espt:
+                errors.append(f"scripts/pack-esp-payload.py missing M14 manifest/strip token {tok!r}")
+
+    src0009 = root / "patches/Ath12kWifi/src-0009-workqueue-cancel-running.patch"
+    if not src0009.is_file():
+        errors.append("Missing patches/Ath12kWifi/src-0009-workqueue-cancel-running.patch")
+    else:
+        p09 = read_text(src0009)
+        for tok in ("(void)lx_cancel_work(work);", "(void)lx_cancel_delayed(work);"):
+            if tok not in p09:
+                errors.append(f"patches/Ath12kWifi/src-0009-workqueue-cancel-running.patch missing running-cancel queue drain {tok!r}")
+
+    apply_py = root / "patches/Ath12kWifi/apply.py"
+    if not apply_py.is_file():
+        errors.append("Missing patches/Ath12kWifi/apply.py")
+    else:
+        atext = read_text(apply_py)
+        if "tgt.startswith('component shim/')" in atext or "synced {rel}" in atext:
+            errors.append("patches/Ath12kWifi/apply.py must NOT write patched shim/* back into the upstream checkout")
+
+    build_wifi = root / "scripts/build-ath12k-wifi.py"
+    if not build_wifi.is_file():
+        errors.append("Missing scripts/build-ath12k-wifi.py")
+    else:
+        bwtext = read_text(build_wifi)
+        for tok in ("resolve_module_source", "resolve_include_flags", 'own / "shim/include"'):
+            if tok not in bwtext:
+                errors.append(f"scripts/build-ath12k-wifi.py missing out/wuji-src overlay token {tok!r}")
+
+    ci_bt = root / "tools/ci_bt_userland.py"
+    if not ci_bt.is_file():
+        errors.append("Missing tools/ci_bt_userland.py")
+    else:
+        btext = read_text(ci_bt)
+        for tok in (
+            "before_devs",
+            "hdiutil",
+            "info",
+            "-plist",
+            "unmountDisk",
+            "_detach_owned_devices",
+            "Refusing to enter fallback attach",
+            "finally:",
+        ):
+            if tok not in btext:
+                errors.append(f"tools/ci_bt_userland.py missing DMG device leak prevention token {tok!r}")
+
+    for rel in (
+        "patches/xnu/core/0013-baldur-source-storage-and-services-hooks.patch",
+        "patches/xnu/core/0019-baldur-apple-library-sandbox.patch",
+    ):
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"Missing {rel}")
+        elif "native_owner_macos_materialize_library_apple" not in read_text(p):
+            errors.append(f"{rel} must rebase cleanly against upstream native_owner_macos_materialize_library_apple()")
+
+    print("m14: UniXNU ae0b6c4f + TurnipMetal v1.1.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup checked")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ds2", action="store_true",
@@ -1893,6 +2037,7 @@ def main() -> None:
     check_m13_video_vt(root, errors)
     check_m13_6_ux_fixes(root, errors)
     check_baldur_control_display_mode(root, errors)
+    check_m14_unixnu_runtime(root, errors)
 
     if errors:
         print("AUDIT FAILED:")

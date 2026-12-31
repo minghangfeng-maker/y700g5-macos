@@ -50,13 +50,13 @@ index 5bc65a1e..6d832061 100644
  void native_owner_root_accepted_checkpoint(int, int);
  __attribute__((noinline)) void
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 517dd4f8..58843fce 100644
+index e0c2a1e..4f8a21c 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10054,6 +10054,12 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
- 	if (!error) native_owner_macos_addon_sbin(p, scratch);
+@@ -10777,6 +10777,12 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  	if (!error) native_owner_macos_boot_shims(p, scratch);
  	if (!error) native_gpu_addon_release();
+ 	if (!error) native_owner_macos_materialize_library_apple();
 +#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
 +	{
 +		extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);

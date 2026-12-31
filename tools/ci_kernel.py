@@ -134,11 +134,10 @@ def sync_device_scripts() -> None:
 def patch_armdt_power_hierarchy() -> None:
     """Ensure ArmDTPlatform::PMRegisterDevice preserves the bus power hierarchy.
 
-    Without this override, IOPlatformExpert::PMRegisterDevice attaches every
-    power-managed driver (BaldurXhciHost, AppleUSB20XHCIPort, IOUSBHostDevice)
-    directly under IOPMrootDomain.  As a result, IOUSBHostDevice's On (pwr=2)
-    request never reaches AppleUSB20XHCIPort, which drops 3 -> 2 (Suspended /
-    PLS=3) right after Address Device before GetDescriptor(18) can run.
+    UniXNU >= 24d4779 (ArmDTPlatform >= 8491e98) ships this natively via
+    ArmDTPowerTree.h (`armdt_attach_power_child`), so we detect it and skip
+    idempotently.  For older ArmDTPlatform checkouts without PMRegisterDevice,
+    patch it locally so IOUSBHostDevice's On request reaches AppleUSB20XHCIPort.
     """
     candidates = [
         tree_dir() / "drivers/ArmDTPlatform/ArmDTPlatform.cpp",
@@ -150,6 +149,7 @@ def patch_armdt_power_hierarchy() -> None:
             f"ArmDTPlatform.cpp not found in {[str(p) for p in candidates]}"
         )
     text = src_path.read_text(encoding="utf-8")
+    patched = False
     if "ArmDTPlatform::PMRegisterDevice" not in text:
         decl_anchor = "  bool configure (IOService *provider) override;\n"
         decl_patch = (
@@ -183,14 +183,32 @@ def patch_armdt_power_hierarchy() -> None:
             )
         text = text.replace(decl_anchor, decl_patch, 1).replace(impl_anchor, impl_patch, 1)
         src_path.write_text(text, encoding="utf-8")
+        patched = True
         print(f"Patched ArmDTPlatform power hierarchy in {src_path}", flush=True)
+    elif "armdt_attach_power_child" in text:
+        print(f"Upstream ArmDTPlatform USB power tree already present in {src_path}; skipping local patch", flush=True)
     else:
         print(f"ArmDTPlatform power hierarchy already present in {src_path}", flush=True)
 
-    # Drop any stale ArmDTPlatform build outputs so component:ArmDTPlatform rebuilds cleanly.
+    # Record content SHA-256 of all ArmDTPlatform C/C++/header sources and drop stale build outputs
+    # only when sources changed, we patched locally, or the cached archive lacks PMRegisterDevice.
+    h = hashlib.sha256()
+    for p in sorted(src_path.parent.iterdir()):
+        if p.is_file() and p.suffix in (".c", ".cc", ".cpp", ".h", ".hpp"):
+            h.update(p.name.encode("utf-8") + b"\0")
+            h.update(p.read_bytes())
+    src_sha = h.hexdigest()
     armdt_out = tree_dir() / "build/armdt-platform"
-    for stale in ("libArmDTPlatform.a", "ArmDTPlatform.o"):
-        (armdt_out / stale).unlink(missing_ok=True)
+    armdt_archive = armdt_out / "libArmDTPlatform.a"
+    fp_path = armdt_out / ".armdt.sha256"
+    prev_sha = fp_path.read_text(encoding="utf-8").strip() if fp_path.is_file() else None
+    pm_sym = b"__ZN13ArmDTPlatform16PMRegisterDeviceEP9IOServiceS1_"
+    missing_sym = armdt_archive.is_file() and pm_sym not in armdt_archive.read_bytes()
+    if patched or prev_sha != src_sha or missing_sym:
+        for stale in ("libArmDTPlatform.a", "ArmDTPlatform.o"):
+            (armdt_out / stale).unlink(missing_ok=True)
+        armdt_out.mkdir(parents=True, exist_ok=True)
+        fp_path.write_text(src_sha + "\n", encoding="utf-8")
 
 
 def configure() -> None:

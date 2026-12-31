@@ -15,10 +15,10 @@ replaced by a regular copy first, so deps/ is never written. Patches go in with 
 context, no fuzz); one that is already applied (the tree was not re-prepared) is skipped, one that
 applies neither way stops the build. The result is recorded in out/wuji-ath12k-patches.json.
 
-The patches in series-src are for the component's own src/ and include/ (the AWDL bridge). The component's checkout is never
-written: both directories are copied to out/wuji-src each time and the patches go in there; build-ath12k-wifi.py compiles src/
-from that copy. Its include/nw_wuji_src.h names the patch set by its hash, which the kernel image then carries as the string
-"wuji-src <hash>".
+The patches in series-src are for the component's own src/, include/, and shim/ (the AWDL bridge and runtime shim). The
+component's checkout is never written: those directories are copied to out/wuji-src each time and the patches go in there;
+build-ath12k-wifi.py prefers out/wuji-src/<rel> for any patched source or header. Its include/nw_wuji_src.h names the patch
+set by its hash, which the kernel image then carries as the string "wuji-src <hash>".
 
 Build-time A/B knobs (add -D... to the ath12k compile flags; defaults in brackets):
   NW_WCN7860_MAX_RADIOS [1]            wifi7/hw.c (0001)
@@ -43,9 +43,12 @@ def names(series):
     return [line.strip() for line in (here / series).read_text().splitlines() if line.strip() and not line.startswith('#')]
 
 def own_sources(module, copy):
-    """The component's src/ and include/ with series-src applied, in `copy`."""
-    for part in ('src', 'include'):
-        for source in sorted((module / part).rglob('*')):
+    """The component's src/, include/, and shim/ with series-src applied, in `copy`."""
+    for part in ('src', 'include', 'shim'):
+        part_dir = module / part
+        if not part_dir.is_dir():
+            continue
+        for source in sorted(part_dir.rglob('*')):
             if source.is_file():
                 target = copy / source.relative_to(module)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -53,18 +56,24 @@ def own_sources(module, copy):
     records = []
     for name in names('series-src'):
         patch = here / name
+        patch_text = patch.read_text()
         env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(copy.parent))
         # a file the patch makes may still be there from the last time
-        for target in re.findall(r'^--- /dev/null\n\+\+\+ b/(\S+)', patch.read_text(), re.M):
+        for target in re.findall(r'^--- /dev/null\n\+\+\+ b/(\S+)', patch_text, re.M):
             if (copy / target).exists():
                 (copy / target).replace(copy / f'{target}.old')
-        result = subprocess.run(['git', 'apply', '-p1', str(patch)], cwd=copy, env=env, capture_output=True, text=True)
-        if result.returncode:
-            sys.exit(f'{result.stderr}{name}: does not apply to {copy}')
-        for target in dict.fromkeys(re.findall(r'^\+\+\+ b/(\S+)', patch.read_text(), re.M)):
-            records.append({'patch': name, 'target': f'component {target}', 'state': 'applied', 'patch_sha256': sha(patch.read_bytes()),
+        forward = subprocess.run(['git', 'apply', '-p1', '--check', str(patch)], cwd=copy, env=env, capture_output=True, text=True)
+        if forward.returncode == 0:
+            subprocess.run(['git', 'apply', '-p1', str(patch)], cwd=copy, env=env, check=True)
+            state = 'applied'
+        elif subprocess.run(['git', 'apply', '-p1', '--check', '-R', str(patch)], cwd=copy, env=env, capture_output=True, text=True).returncode == 0:
+            state = 'already applied'
+        else:
+            sys.exit(f'{forward.stderr}{name}: does not apply to {copy}')
+        for target in dict.fromkeys(re.findall(r'^\+\+\+ b/(\S+)', patch_text, re.M)):
+            records.append({'patch': name, 'target': f'component {target}', 'state': state, 'patch_sha256': sha(patch.read_bytes()),
                             'output_sha256': sha((copy / target).read_bytes())})
-        print(f'{name}: applied to {copy}')
+        print(f'{name}: {state} to {copy}')
     identity = sha(b''.join((here / name).read_bytes() for name in names('series') + names('series-src')))[:12]
     (copy / 'include/nw_wuji_src.h').write_text(f'#define NW_WUJI_SRC "wuji-src {identity}"\n')
     return records

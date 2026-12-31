@@ -24,7 +24,9 @@ import lzma
 import math
 import os
 import plistlib
+import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -1632,6 +1634,347 @@ def inject_video_service(
     return merged_addon, merged_tc
 
 
+IDS_COMPAT_DYLIB_REL = "lib/libunixnu_ids_compat.dylib"
+AIRDROP_COMPAT_DYLIB_REL = "lib/libunixnu_airdrop_compat.dylib"
+MH_MAGIC_64 = 0xFEEDFACF
+CPU_TYPE_ARM64 = 0x0100000C
+CPU_SUBTYPE_ARM64E = 2
+CPU_SUBTYPE_MASK = 0x00FFFFFF
+MH_DYLIB = 6
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+RUNTIME_JOB_PATHS = (
+    "Library/LaunchDaemons/org.unixnu.spotlight-off.plist",
+    "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+    "Library/LaunchDaemons/org.unixnu.powerlog-after-unlock.plist",
+)
+
+
+def _write_ngpuadd2(entries: list[tuple[str, int, int, bytes]], out_path: Path) -> bytes:
+    body = bytearray()
+    for name, mode, raw_size, packed in entries:
+        encoded = name.encode("utf-8") + b"\x00"
+        if len(encoded) > 160 or ".." in name.split("/") or name.startswith("/"):
+            raise SystemExit(f"ERROR: invalid NGPUADD2 path: {name}")
+        body += (
+            struct.pack("<IIQQ", len(encoded), mode, raw_size, len(packed))
+            + pad8_bytes(encoded)
+            + pad8_bytes(packed)
+        )
+    merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(merged)
+    return merged
+
+
+def _read_regular_no_symlink(root_dir: Path, rel_path: str, label: str) -> bytes:
+    """Reject symlinks along root_dir/rel_path and read the regular file once into memory."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        raise SystemExit(f"ERROR: {label} parent directory is missing or a symlink: {root_dir}")
+    cur = root_dir
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f"ERROR: refusing symlink for {label}: {cur}")
+    if not cur.exists():
+        raise SystemExit(f"ERROR: missing {label}: {cur}")
+    try:
+        st = os.lstat(cur)
+    except OSError as exc:
+        raise SystemExit(f"ERROR: unable to stat {label} ({cur}): {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: {label} must be a regular non-symlink file: {cur}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cur, flags)
+    except OSError as exc:
+        raise SystemExit(f"ERROR: refusing to open {label} ({cur}): {exc}") from exc
+    with os.fdopen(fd, "rb") as f:
+        fst = os.fstat(f.fileno())
+        if not stat.S_ISREG(fst.st_mode):
+            raise SystemExit(f"ERROR: {label} is not a regular file: {cur}")
+        return f.read()
+
+
+def inspect_compat_dylib_bytes(data: bytes, label: str) -> tuple[bytes, int]:
+    """Validate thin arm64e MH_DYLIB Mach-O bytes with 4 KiB SHA-256 CodeDirectory and return (cdhash, page_size)."""
+    if len(data) < 32:
+        raise SystemExit(f"ERROR: {label} is too small to be a 64-bit Mach-O ({len(data)} B)")
+    magic, cputype, cpusubtype, filetype, _ncmds = struct.unpack_from("<5I", data, 0)
+    if magic != MH_MAGIC_64:
+        raise SystemExit(f"ERROR: {label} is not a thin 64-bit little-endian Mach-O (magic={magic:#x})")
+    if (
+        cputype != CPU_TYPE_ARM64
+        or (cpusubtype & 0xFF) != CPU_SUBTYPE_ARM64E
+        or (cpusubtype & CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E
+    ):
+        raise SystemExit(
+            f"ERROR: {label} is not arm64e (cputype={cputype:#x}, cpusubtype={cpusubtype:#x})"
+        )
+    if filetype != MH_DYLIB:
+        raise SystemExit(
+            f"ERROR: {label} Mach-O filetype={filetype} != MH_DYLIB ({MH_DYLIB}); refusing non-dylib binary"
+        )
+    cdh, page_sz = _load_turnipmetal_module().inspect_macho_signature_bytes(data, label)
+    if page_sz != 4096:
+        raise SystemExit(
+            f"ERROR: {label} CodeDirectory page size is {page_sz} != 4096 (macos27 arm64e requires 4K)"
+        )
+    return cdh, page_sz
+
+
+def inject_compat_dylib(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    compat_dir: Path,
+    dylib_rel: str,
+    work_dir: Path,
+    *,
+    tag: str,
+    flag_name: str,
+) -> tuple[Path, Path]:
+    """Merge a strictly verified signed 4K arm64e MH_DYLIB compat library into NGPUADD2 and TrustCache."""
+    if compat_dir.is_symlink() or not compat_dir.is_dir():
+        raise SystemExit(f"ERROR: {flag_name} is not a valid non-symlink directory: {compat_dir}")
+
+    # 1. Require and strictly validate report.json (non-symlink regular file).
+    report_bytes = _read_regular_no_symlink(compat_dir, "report.json", f"{tag} report.json")
+    try:
+        rep = json.loads(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"ERROR: invalid JSON in {compat_dir / 'report.json'}: {exc}") from exc
+    if not isinstance(rep, dict):
+        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} must be a JSON object")
+    if rep.get("built") is not True:
+        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid built={rep.get('built')!r} (must be true)")
+    if rep.get("target") != "macos27":
+        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid target={rep.get('target')!r} (must be 'macos27')")
+    if rep.get("page_size") != 4096:
+        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid page_size={rep.get('page_size')!r} (must be 4096)")
+
+    rep_cdhash = rep.get("cdhash")
+    if not isinstance(rep_cdhash, str) or not _HEX40_RE.fullmatch(rep_cdhash):
+        raise SystemExit(
+            f"ERROR: {compat_dir / 'report.json'} missing or invalid 40-hex cdhash: {rep_cdhash!r}"
+        )
+
+    rep_files = rep.get("files")
+    if not isinstance(rep_files, dict) or dylib_rel not in rep_files:
+        raise SystemExit(
+            f"ERROR: {compat_dir / 'report.json'} missing files[{dylib_rel!r}] SHA-256 entry"
+        )
+    rep_sha = rep_files[dylib_rel]
+    if not isinstance(rep_sha, str) or not _HEX64_RE.fullmatch(rep_sha):
+        raise SystemExit(
+            f"ERROR: {compat_dir / 'report.json'} invalid 64-hex sha256 for {dylib_rel!r}: {rep_sha!r}"
+        )
+
+    # 2. Single read_bytes() of non-symlink regular dylib -> zero TOCTOU across SHA-256, Mach-O/CDHash, and staging.
+    raw_bytes = _read_regular_no_symlink(compat_dir, dylib_rel, f"{tag} {dylib_rel}")
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != rep_sha:
+        raise SystemExit(
+            f"ERROR: SHA-256 mismatch for {dylib_rel}: computed {actual_sha} != report {rep_sha}"
+        )
+
+    cdh, page_sz = inspect_compat_dylib_bytes(raw_bytes, f"{tag}:{dylib_rel}")
+    if cdh.hex() != rep_cdhash:
+        raise SystemExit(
+            f"ERROR: CDHash mismatch for {dylib_rel}: computed {cdh.hex()} != report {rep_cdhash}"
+        )
+
+    print(f"[*] Staging {tag} {dylib_rel}: {len(raw_bytes)} B, cdhash={cdh.hex()}, page={page_sz}")
+    entries = [e for e in parse_ngpuadd2(gpuaddon_path) if e[0] != dylib_rel]
+    entries.append((dylib_rel, 0o755, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+
+    merged_addon = work_dir / f"kernel.macho.{tag}.gpuaddon"
+    merged = _write_ngpuadd2(entries, merged_addon)
+    print(f"[*] Merged {tag} into NGPUADD2 OK: {merged_addon} ({len(entries)} entries, {len(merged)} B)")
+
+    existing = trustcache_existing_hashes(tc_path)
+    if cdh in existing:
+        print(f"[*] TrustCache already contains {tag} cdhash={cdh.hex()}; skipping duplicate module")
+        return merged_addon, tc_path
+
+    merged_tc = append_trustcache_module(tc_path, [cdh], work_dir, tag=tag)
+    return merged_addon, merged_tc
+
+
+def inject_ids_compat(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    ids_compat_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed lib/libunixnu_ids_compat.dylib (identityservicesd P-256 fallback) into NGPUADD2 + TrustCache."""
+    return inject_compat_dylib(
+        gpuaddon_path,
+        tc_path,
+        ids_compat_dir,
+        IDS_COMPAT_DYLIB_REL,
+        work_dir,
+        tag="idscompat",
+        flag_name="--ids-compat-dir",
+    )
+
+
+def inject_airdrop_compat(
+    gpuaddon_path: Path,
+    tc_path: Path,
+    airdrop_compat_dir: Path,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Merge signed lib/libunixnu_airdrop_compat.dylib (rapportd same-Apple-ID AirDrop) into NGPUADD2 + TrustCache."""
+    return inject_compat_dylib(
+        gpuaddon_path,
+        tc_path,
+        airdrop_compat_dir,
+        AIRDROP_COMPAT_DYLIB_REL,
+        work_dir,
+        tag="airdropcompat",
+        flag_name="--airdrop-compat-dir",
+    )
+
+
+def build_runtime_job_plists() -> list[tuple[str, bytes]]:
+    """Build the 3 UniXNU @ ae0b6c4f SIP-safe macOS 27.3 LaunchDaemon plists.
+
+    On macOS 27.3, `Library/*` entries in NGPUADD2 are written directly into
+    `/Library/...` on the Data volume by `native_gpu_addon_install()` before
+    `launchd` starts (same mechanism as `org.unixnu.wifi.supplicant.plist`),
+    so macOS `launchd` automatically loads `/Library/LaunchDaemons/*.plist`
+    without modifying `System/Library/xpc/launchd.plist`.
+    """
+    spotlight_off_cmd = (
+        "[ -f /private/var/db/.unixnu-spotlight-enable ] && exit 0\n"
+        "for attempt in 1 2 3 4 5; do\n"
+        "    /usr/bin/mdutil -a -i off >/dev/null 2>&1 && exit 0\n"
+        "    /bin/sleep 2\n"
+        "done\n"
+        "exit 0"
+    )
+    securetoken_disable_cmd = (
+        'DSCL="${UNIXNU_DSCL:-/usr/bin/dscl}"\n'
+        'SLEEP="${UNIXNU_SLEEP:-/bin/sleep}"\n'
+        'users=""\n'
+        "for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do\n"
+        '    users=$("$DSCL" . -list /Users UniqueID 2>/dev/null) && [ -n "$users" ] && break\n'
+        '    "$SLEEP" 2\n'
+        "done\n"
+        '[ -n "$users" ] || exit 0\n'
+        "printf '%s\\n' \"$users\" | while read -r user uid; do\n"
+        '    case "$user" in ""|_*|root|daemon|nobody) continue ;; esac\n'
+        '    case "$uid" in ""|*[!0-9]*) continue ;; esac\n'
+        '    [ "$uid" -ge 500 ] 2>/dev/null || continue\n'
+        '    auth=$("$DSCL" . -read "/Users/$user" AuthenticationAuthority 2>/dev/null) || continue\n'
+        '    case "$auth" in\n'
+        '        *";SecureToken;"*|*";OTI;"*) continue ;;\n'
+        "    esac\n"
+        "    if printf '%s\\n' \"$auth\" | /usr/bin/grep -qE ';DisabledTags;([^[:space:]]*;)?SecureToken(;|$|[[:space:]])'; then\n"
+        "        continue\n"
+        "    fi\n"
+        '    "$DSCL" . -append "/Users/$user" AuthenticationAuthority ";DisabledTags;SecureToken" >/dev/null 2>&1 || true\n'
+        "done\n"
+        "exit 0"
+    )
+    powerlog_after_unlock_cmd = (
+        "while :; do\n"
+        '    /usr/bin/who 2>/dev/null | /usr/bin/grep -q " console" && break\n'
+        "    /bin/sleep 2\n"
+        "done\n"
+        "for attempt in 1 2 3; do\n"
+        "    /bin/sleep 3\n"
+        "    pid=$(/usr/bin/pgrep -x PerfPowerServices)\n"
+        '    if [ -n "$pid" ] && /usr/sbin/lsof -p "$pid" 2>/dev/null | '
+        '/usr/bin/grep -q "CurrentPowerlog.PLSQL"; then\n'
+        "        exit 0\n"
+        "    fi\n"
+        '    [ -n "$pid" ] && /bin/kill "$pid"\n'
+        "    /bin/sleep 5\n"
+        "done\n"
+        "exit 0"
+    )
+    jobs = [
+        (
+            "Library/LaunchDaemons/org.unixnu.spotlight-off.plist",
+            {
+                "Label": "org.unixnu.spotlight-off",
+                "RunAtLoad": True,
+                "ProgramArguments": ["/bin/sh", "-c", spotlight_off_cmd],
+            },
+        ),
+        (
+            "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist",
+            {
+                "Label": "org.unixnu.securetoken-disable",
+                "RunAtLoad": True,
+                "ProgramArguments": ["/bin/sh", "-c", securetoken_disable_cmd],
+            },
+        ),
+        (
+            "Library/LaunchDaemons/org.unixnu.powerlog-after-unlock.plist",
+            {
+                "Label": "org.unixnu.powerlog-after-unlock",
+                "RunAtLoad": True,
+                "ProgramArguments": ["/bin/sh", "-c", powerlog_after_unlock_cmd],
+            },
+        ),
+    ]
+    return [(rel, plistlib.dumps(payload, fmt=plistlib.FMT_XML)) for rel, payload in jobs]
+
+
+def list_runtime_jobs_in_ngpuadd2(gpuaddon_path: Path) -> list[str]:
+    """Return runtime LaunchDaemon plist paths actually present in the given NGPUADD2 archive."""
+    present = {name for name, _, _, _ in parse_ngpuadd2(gpuaddon_path)}
+    return [rel for rel in RUNTIME_JOB_PATHS if rel in present]
+
+
+def strip_runtime_jobs(
+    gpuaddon_path: Path,
+    work_dir: Path,
+) -> Path:
+    """Strip any pre-existing UniXNU runtime LaunchDaemon plists from NGPUADD2 and rewrite the archive."""
+    drop = set(RUNTIME_JOB_PATHS)
+    entries = parse_ngpuadd2(gpuaddon_path)
+    kept = [e for e in entries if e[0] not in drop]
+    removed = [e[0] for e in entries if e[0] in drop]
+    stripped_addon = work_dir / "kernel.macho.noruntimejobs.gpuaddon"
+    merged = _write_ngpuadd2(kept, stripped_addon)
+    if removed:
+        print(
+            f"[*] Stripped {len(removed)} runtime LaunchDaemons from NGPUADD2 OK: "
+            f"{stripped_addon} (removed={removed}, {len(kept)} entries, {len(merged)} B)"
+        )
+    else:
+        print(
+            f"[*] No runtime LaunchDaemons present to strip in NGPUADD2: "
+            f"{stripped_addon} ({len(kept)} entries, {len(merged)} B)"
+        )
+    return stripped_addon
+
+
+def inject_runtime_jobs(
+    gpuaddon_path: Path,
+    work_dir: Path,
+) -> tuple[Path, list[str]]:
+    """Merge the 3 SIP-safe UniXNU macOS 27.3 LaunchDaemon plists into NGPUADD2."""
+    plists = build_runtime_job_plists()
+    dst_names = {rel for rel, _ in plists}
+    entries = [e for e in parse_ngpuadd2(gpuaddon_path) if e[0] not in dst_names]
+    for rel, raw_bytes in plists:
+        entries.append((rel, 0o644, len(raw_bytes), zlib.compress(raw_bytes, 9)))
+        print(f"[*] Staging runtime LaunchDaemon {rel}: {len(raw_bytes)} B")
+
+    merged_addon = work_dir / "kernel.macho.runtimejobs.gpuaddon"
+    merged = _write_ngpuadd2(entries, merged_addon)
+    print(
+        f"[*] Merged {len(plists)} runtime LaunchDaemons into NGPUADD2 OK: "
+        f"{merged_addon} ({len(entries)} entries, {len(merged)} B)"
+    )
+    return merged_addon, [rel for rel, _ in plists]
+
+
 def resolve_bootargs(root_partition: str, extra_args: list[str]) -> str:
     sys.path.insert(0, str(ROOT / "tools"))
     from baldur_bootargs import check_bootargs, load_bootargs  # type: ignore
@@ -1670,6 +2013,12 @@ def main() -> None:
                     help="Directory containing Ath12kWifi supplicant userland (bin/unixnu-wpa_supplicant, etc/wifi/wpa_supplicant.conf, Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist)")
     ap.add_argument("--absentd-dir", type=Path, default=None,
                     help="Directory containing signed bin/unixnu-absentd (+ report.json) for absent system daemons")
+    ap.add_argument("--ids-compat-dir", type=Path, default=None,
+                    help="Directory containing signed lib/libunixnu_ids_compat.dylib (+ report.json) for identityservicesd")
+    ap.add_argument("--airdrop-compat-dir", type=Path, default=None,
+                    help="Directory containing signed lib/libunixnu_airdrop_compat.dylib (+ report.json) for rapportd")
+    ap.add_argument("--enable-runtime-jobs", action=argparse.BooleanOptionalAction, default=True,
+                    help="Inject SIP-safe macOS 27.3 LaunchDaemons (spotlight-off, securetoken-disable, powerlog-after-unlock) into NGPUADD2 (default: enabled)")
     ap.add_argument("--audio-hal-dir", type=Path, default=None,
                     help="Directory containing signed Library/Audio/Plug-Ins/HAL/ShengAudio.driver (+ report.json)")
     ap.add_argument("--audio-fw-dir", type=Path, default=None,
@@ -1760,6 +2109,24 @@ def main() -> None:
             args.absentd_dir.resolve(),
             work_dir,
         )
+    if args.ids_compat_dir is not None:
+        gpuaddon_in, trustcache_in = inject_ids_compat(
+            gpuaddon_in,
+            trustcache_in,
+            args.ids_compat_dir,
+            work_dir,
+        )
+    if args.airdrop_compat_dir is not None:
+        gpuaddon_in, trustcache_in = inject_airdrop_compat(
+            gpuaddon_in,
+            trustcache_in,
+            args.airdrop_compat_dir,
+            work_dir,
+        )
+    if args.enable_runtime_jobs:
+        gpuaddon_in, _ = inject_runtime_jobs(gpuaddon_in, work_dir)
+    else:
+        gpuaddon_in = strip_runtime_jobs(gpuaddon_in, work_dir)
     if args.audio_hal_dir is not None:
         gpuaddon_in, trustcache_in = inject_audio_hal(
             gpuaddon_in,
@@ -1943,6 +2310,8 @@ def main() -> None:
         "--out", str(args.out),
     ])
 
+    actual_runtime_jobs = list_runtime_jobs_in_ngpuadd2(gpuaddon_in)
+
     report = {
         "boot_img": str(args.out),
         "boot_img_sha256": sha256_file(args.out),
@@ -1957,6 +2326,7 @@ def main() -> None:
             "net_headroom_bytes": net_headroom,
         },
         "turnipmetal_verified": turnipmetal_verification,
+        "runtime_jobs": actual_runtime_jobs,
         "root_partition": args.root_partition,
         "boot_args": boot_args,
     }

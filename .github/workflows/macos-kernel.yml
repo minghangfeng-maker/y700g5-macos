@@ -159,6 +159,20 @@ jobs:
       - name: Build signed macOS 27.3 unixnu-absentd (4K arm64e)
         run: python3 .work/UniXNU/scripts/absent-service/build.py out/absent-service macos27 --pagesize 4096
 
+      - name: Build signed macOS 27.3 libunixnu_ids_compat.dylib (4K arm64e)
+        run: |
+          python3 .work/UniXNU/scripts/ids-compat/build.py out/ids-compat macos27 --pagesize 4096
+          test -f out/ids-compat/lib/libunixnu_ids_compat.dylib
+          test -f out/ids-compat/report.json
+          python3 -c 'import json, pathlib; r = json.loads(pathlib.Path("out/ids-compat/report.json").read_text()); assert r.get("built") and len(r.get("cdhash", "")) == 40 and r.get("page_size") == 4096, r; print("ids-compat OK:", r["cdhash"])'
+
+      - name: Build signed macOS 27.3 libunixnu_airdrop_compat.dylib (4K arm64e)
+        run: |
+          python3 .work/UniXNU/scripts/airdrop-compat/build.py out/airdrop-compat macos27 --pagesize 4096
+          test -f out/airdrop-compat/lib/libunixnu_airdrop_compat.dylib
+          test -f out/airdrop-compat/report.json
+          python3 -c 'import json, pathlib; r = json.loads(pathlib.Path("out/airdrop-compat/report.json").read_text()); assert r.get("built") and len(r.get("cdhash", "")) == 40 and r.get("page_size") == 4096, r; print("airdrop-compat OK:", r["cdhash"])'
+
       - name: Build signed macOS 27.3 ShengAudio.driver CoreAudio HAL (4K arm64e)
         run: python3 tools/ci_audio_hal.py --out out/audio-hal
 
@@ -196,11 +210,15 @@ jobs:
           ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
         run: |
           set -euo pipefail
-          mkdir -p out/upload/archives out/upload/wifi-userland out/upload/absent-service/bin out/upload/audio-hal out/upload/video-service
+          mkdir -p out/upload/archives out/upload/wifi-userland out/upload/absent-service/bin out/upload/ids-compat/lib out/upload/airdrop-compat/lib out/upload/audio-hal out/upload/video-service
           cp out/wifi-userland/baldur-wifi-userland.tar.gz out/upload/wifi-userland/
           cp out/wifi-userland/report.json out/upload/wifi-userland/
           cp out/absent-service/bin/unixnu-absentd out/upload/absent-service/bin/
           cp out/absent-service/report.json out/upload/absent-service/
+          cp out/ids-compat/lib/libunixnu_ids_compat.dylib out/upload/ids-compat/lib/
+          cp out/ids-compat/report.json out/upload/ids-compat/
+          cp out/airdrop-compat/lib/libunixnu_airdrop_compat.dylib out/upload/airdrop-compat/lib/
+          cp out/airdrop-compat/report.json out/upload/airdrop-compat/
           cp out/audio-hal/baldur-audio-hal.tar.gz out/upload/audio-hal/
           cp out/audio-hal/report.json out/upload/audio-hal/
           cp out/video-service/baldur-video-service.tar.gz out/upload/video-service/

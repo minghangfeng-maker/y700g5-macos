@@ -26,6 +26,7 @@ import json
 import lzma
 import math
 import os
+import plistlib
 import shlex
 import shutil
 import struct
@@ -317,6 +318,22 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
             gpuaddon_in, trustcache_in = m3.inject_absentd(
                 gpuaddon_in, trustcache_in, args.absentd_dir.resolve(), work_dir
             )
+        ids_compat_staged = False
+        if args.ids_compat_dir is not None:
+            gpuaddon_in, trustcache_in = m3.inject_ids_compat(
+                gpuaddon_in, trustcache_in, args.ids_compat_dir, work_dir
+            )
+            ids_compat_staged = True
+        airdrop_compat_staged = False
+        if args.airdrop_compat_dir is not None:
+            gpuaddon_in, trustcache_in = m3.inject_airdrop_compat(
+                gpuaddon_in, trustcache_in, args.airdrop_compat_dir, work_dir
+            )
+            airdrop_compat_staged = True
+        if args.enable_runtime_jobs:
+            gpuaddon_in, _ = m3.inject_runtime_jobs(gpuaddon_in, work_dir)
+        else:
+            gpuaddon_in = m3.strip_runtime_jobs(gpuaddon_in, work_dir)
         if args.audio_hal_dir is not None:
             gpuaddon_in, trustcache_in = m3.inject_audio_hal(
                 gpuaddon_in, trustcache_in, args.audio_hal_dir.resolve(), work_dir
@@ -419,6 +436,8 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
             )
             esp_sha256 = m3.sha256_file(args.out)
 
+        actual_runtime_jobs = m3.list_runtime_jobs_in_ngpuadd2(stage_dir / "kernel.macho.gpuaddon")
+
         report = {
             "schema": 1,
             "esp_img": str(args.out),
@@ -438,6 +457,10 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
                 "headroom_bytes": headroom_bytes,
             },
             "turnipmetal_verified": turnipmetal_verification,
+            "ids_compat_staged": ids_compat_staged,
+            "airdrop_compat_staged": airdrop_compat_staged,
+            "runtime_jobs": actual_runtime_jobs,
+            "runtime_jobs_staged": actual_runtime_jobs,
             "root_partition": args.root_partition,
             "boot_args": boot_args,
         }
@@ -496,7 +519,32 @@ def _build_synthetic_stage_dir(stage_dir: Path) -> None:
     (stage_dir / "kernel.macho.gpuaddon").write_bytes(addon)
 
 
+def _build_synthetic_signed_arm64e_dylib(
+    path: Path,
+    ident: bytes,
+    page_shift: int = 12,
+    filetype: int = 6,
+) -> bytes:
+    """Build a minimal valid thin 64-bit arm64e Mach-O with a SHA-256 CodeDirectory and return its 20B CDHash."""
+    # CodeDirectory (CSMAGIC_CODEDIRECTORY = 0xFADE0C02, hashType = 2 [SHA-256], pageSize = page_shift).
+    cd_body = bytearray(44)
+    struct.pack_into(">II", cd_body, 0, 0xFADE0C02, len(cd_body) + len(ident) + 1)
+    cd_body[37] = 2           # CS_HASHTYPE_SHA256
+    cd_body[39] = page_shift  # log2(page_size): 12 -> 4096
+    cd = bytes(cd_body) + ident + b"\x00"
+    # SuperBlob (CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0) with 1 CodeDirectory slot.
+    sb_hdr_len = 12 + 8
+    sb = struct.pack(">IIIII", 0xFADE0CC0, sb_hdr_len + len(cd), 1, 0, sb_hdr_len) + cd
+    # Thin 64-bit Mach-O header (32 B) + 1 LC_CODE_SIGNATURE (16 B) + SuperBlob at offset 48.
+    hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 2, filetype, 1, 16, 0, 0)
+    lc = struct.pack("<4I", 0x1D, 16, 48, len(sb))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(hdr + lc + sb)
+    return hashlib.sha256(cd).digest()[:20]
+
+
 def run_self_test() -> None:
+    m3 = load_m3_packer()
     with tempfile.TemporaryDirectory(prefix="baldur-esp-selftest-") as td:
         tmp = Path(td)
         # 1. Verify FAT32 4 KiB sector validator accepts 4096 B/sec and rejects 512 B/sec
@@ -543,11 +591,35 @@ def run_self_test() -> None:
             "-i", "/work/baldur_esp.img", "-v", ESP_VOLUME_LABEL, "::",
         ], f"unexpected mformat command: {mf_cmd!r}"
 
-        # 3. Verify full staging + ADT 16GB/BT/AppleID + dry-run manifest generation
+        # 3. Synthesize signed 4K arm64e ids-compat and airdrop-compat bundles + reports
+        ids_dir = tmp / "ids-compat"
+        ids_dylib = ids_dir / "lib/libunixnu_ids_compat.dylib"
+        ids_cdh = _build_synthetic_signed_arm64e_dylib(ids_dylib, b"org.unixnu.ids-compat")
+        (ids_dir / "report.json").write_text(json.dumps({
+            "built": True,
+            "target": "macos27",
+            "page_size": 4096,
+            "cdhash": ids_cdh.hex(),
+            "files": {"lib/libunixnu_ids_compat.dylib": hashlib.sha256(ids_dylib.read_bytes()).hexdigest()},
+        }), encoding="utf-8")
+
+        airdrop_dir = tmp / "airdrop-compat"
+        airdrop_dylib = airdrop_dir / "lib/libunixnu_airdrop_compat.dylib"
+        airdrop_cdh = _build_synthetic_signed_arm64e_dylib(airdrop_dylib, b"org.unixnu.airdrop-compat")
+        (airdrop_dir / "report.json").write_text(json.dumps({
+            "built": True,
+            "target": "macos27",
+            "page_size": 4096,
+            "cdhash": airdrop_cdh.hex(),
+            "files": {"lib/libunixnu_airdrop_compat.dylib": hashlib.sha256(airdrop_dylib.read_bytes()).hexdigest()},
+        }), encoding="utf-8")
+
+        # 4. Verify full staging + ADT 16GB/BT/AppleID + ids-compat + airdrop-compat + 3 runtime LaunchDaemons
         sdir = tmp / "stage"
         sdir.mkdir()
         _build_synthetic_stage_dir(sdir)
         out_img = tmp / "baldur_esp.img"
+        work_on = tmp / "work-on"
         ns = argparse.Namespace(
             stage_dir=sdir,
             root_partition="unixnu",
@@ -559,6 +631,9 @@ def run_self_test() -> None:
             bt_userland_dir=None,
             wifi_userland_dir=None,
             absentd_dir=None,
+            ids_compat_dir=ids_dir,
+            airdrop_compat_dir=airdrop_dir,
+            enable_runtime_jobs=True,
             audio_hal_dir=None,
             audio_fw_dir=None,
             nativemetal_dir=None,
@@ -572,15 +647,152 @@ def run_self_test() -> None:
             out=out_img,
             dry_run_manifest=True,
         )
-        report = stage_and_pack_esp(ns, work_dir=tmp / "work")
+        report = stage_and_pack_esp(ns, work_dir=work_on)
         assert report["sector_size"] == 4096
         assert report["esp_mib"] == ESP_MIN_FAT32_4K_MIB
         assert report["esp_partition_ceiling_mib"] == ESP_MAX_MIB
+        assert report["ids_compat_staged"] is True
+        assert report["airdrop_compat_staged"] is True
+        assert len(report["runtime_jobs"]) == 3
+        assert report["runtime_jobs"] == report["runtime_jobs_staged"]
         assert out_img.with_suffix(".json").is_file()
         assert len(report["payload_breakdown"]["files_bytes"]) == 7
         assert "baldur-root-partition=unixnu" in report["boot_args"]
 
-    print("[+] pack-esp-payload.py --self-test PASSED! (4 KiB FAT32 validator + ADT/staging/manifest OK)")
+        # Verify merged NGPUADD2 entries + TrustCache CDHashes
+        final_addon = work_on / "kernel.macho.runtimejobs.gpuaddon"
+        final_tc = work_on / "kernel.macho.airdropcompat.trustcache"
+        entries = {name: (mode, raw_size, zlib.decompress(packed)) for name, mode, raw_size, packed in m3.parse_ngpuadd2(final_addon)}
+        assert "lib/libunixnu_ids_compat.dylib" in entries and entries["lib/libunixnu_ids_compat.dylib"][0] == 0o755
+        assert "lib/libunixnu_airdrop_compat.dylib" in entries and entries["lib/libunixnu_airdrop_compat.dylib"][0] == 0o755
+        expected_jobs = {
+            "Library/LaunchDaemons/org.unixnu.spotlight-off.plist": "org.unixnu.spotlight-off",
+            "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist": "org.unixnu.securetoken-disable",
+            "Library/LaunchDaemons/org.unixnu.powerlog-after-unlock.plist": "org.unixnu.powerlog-after-unlock",
+        }
+        for rel, label in expected_jobs.items():
+            assert rel in entries, f"missing LaunchDaemon {rel}"
+            mode, _sz, body = entries[rel]
+            assert mode == 0o644, f"{rel} mode {oct(mode)} != 0o644"
+            pl = plistlib.loads(body)
+            assert pl["Label"] == label and pl["RunAtLoad"] is True
+            if label == "org.unixnu.spotlight-off":
+                assert "/private/var/db/.unixnu-spotlight-enable" in pl["ProgramArguments"][2]
+        tc_hashes = m3.trustcache_existing_hashes(final_tc)
+        assert ids_cdh in tc_hashes, "ids-compat CDHash missing from TrustCache"
+        assert airdrop_cdh in tc_hashes, "airdrop-compat CDHash missing from TrustCache"
+
+        # 5. Verify --no-enable-runtime-jobs strips pre-existing LaunchDaemons and reports runtime_jobs == []
+        sdir_pre = tmp / "stage-with-jobs"
+        shutil.copytree(sdir, sdir_pre)
+        shutil.copy2(final_addon, sdir_pre / "kernel.macho.gpuaddon")
+        pre_sha = m3.sha256_file(sdir_pre / "kernel.macho.gpuaddon")
+        assert len(m3.list_runtime_jobs_in_ngpuadd2(sdir_pre / "kernel.macho.gpuaddon")) == 3
+
+        work_off = tmp / "work-off"
+        ns_off = argparse.Namespace(**{
+            **vars(ns),
+            "stage_dir": sdir_pre,
+            "enable_runtime_jobs": False,
+            "out": tmp / "baldur_esp_off.img",
+        })
+        rep_off = stage_and_pack_esp(ns_off, work_dir=work_off)
+        assert rep_off["runtime_jobs"] == []
+        assert rep_off["runtime_jobs_staged"] == []
+        stripped_addon = work_off / "kernel.macho.noruntimejobs.gpuaddon"
+        assert stripped_addon.is_file()
+        assert m3.sha256_file(stripped_addon) != pre_sha
+        assert rep_off["payload_breakdown"]["files_sha256"]["kernel.macho.gpuaddon"] == m3.sha256_file(stripped_addon)
+        off_entries = {name for name, _, _, _ in m3.parse_ngpuadd2(stripped_addon)}
+        for rel in expected_jobs:
+            assert rel not in off_entries, f"unexpected LaunchDaemon {rel} remained after --no-enable-runtime-jobs"
+
+        # 6. Negative fail-closed tests for compat dylib strict validation (GPT P1-5)
+        def _expect_compat_reject(case_name: str, compat_dir: Path) -> None:
+            try:
+                m3.inject_ids_compat(
+                    sdir / "kernel.macho.gpuaddon",
+                    sdir / "kernel.macho.trustcache",
+                    compat_dir,
+                    tmp / f"work-bad-{case_name}",
+                )
+            except SystemExit:
+                return
+            raise AssertionError(f"Expected compat dylib case {case_name!r} to be rejected")
+
+        # 6a. Missing report.json
+        bad_no_rep = tmp / "ids-no-report"
+        shutil.copytree(ids_dir, bad_no_rep)
+        (bad_no_rep / "report.json").unlink()
+        _expect_compat_reject("missing-report", bad_no_rep)
+
+        # 6b. report.json built=false
+        bad_built_false = tmp / "ids-built-false"
+        shutil.copytree(ids_dir, bad_built_false)
+        rep_bf = json.loads((bad_built_false / "report.json").read_text(encoding="utf-8"))
+        rep_bf["built"] = False
+        (bad_built_false / "report.json").write_text(json.dumps(rep_bf), encoding="utf-8")
+        _expect_compat_reject("built-false", bad_built_false)
+
+        # 6c. report.json missing cdhash / wrong cdhash type / mismatched cdhash
+        bad_no_cdh = tmp / "ids-no-cdhash"
+        shutil.copytree(ids_dir, bad_no_cdh)
+        rep_nc = json.loads((bad_no_cdh / "report.json").read_text(encoding="utf-8"))
+        del rep_nc["cdhash"]
+        (bad_no_cdh / "report.json").write_text(json.dumps(rep_nc), encoding="utf-8")
+        _expect_compat_reject("missing-cdhash", bad_no_cdh)
+
+        bad_type_cdh = tmp / "ids-bad-cdhash-type"
+        shutil.copytree(ids_dir, bad_type_cdh)
+        rep_tc = json.loads((bad_type_cdh / "report.json").read_text(encoding="utf-8"))
+        rep_tc["cdhash"] = 123456
+        (bad_type_cdh / "report.json").write_text(json.dumps(rep_tc), encoding="utf-8")
+        _expect_compat_reject("bad-cdhash-type", bad_type_cdh)
+
+        bad_mismatch_cdh = tmp / "ids-mismatch-cdhash"
+        shutil.copytree(ids_dir, bad_mismatch_cdh)
+        rep_mc = json.loads((bad_mismatch_cdh / "report.json").read_text(encoding="utf-8"))
+        rep_mc["cdhash"] = "00" * 20
+        (bad_mismatch_cdh / "report.json").write_text(json.dumps(rep_mc), encoding="utf-8")
+        _expect_compat_reject("mismatch-cdhash", bad_mismatch_cdh)
+
+        # 6d. Mach-O filetype == MH_EXECUTE (2) instead of MH_DYLIB (6), even with matching report
+        bad_exec = tmp / "ids-mh-execute"
+        bad_exec_bin = bad_exec / "lib/libunixnu_ids_compat.dylib"
+        bad_exec_cdh = _build_synthetic_signed_arm64e_dylib(
+            bad_exec_bin, b"org.unixnu.ids-compat", filetype=2
+        )
+        (bad_exec / "report.json").write_text(json.dumps({
+            "built": True,
+            "target": "macos27",
+            "page_size": 4096,
+            "cdhash": bad_exec_cdh.hex(),
+            "files": {"lib/libunixnu_ids_compat.dylib": hashlib.sha256(bad_exec_bin.read_bytes()).hexdigest()},
+        }), encoding="utf-8")
+        _expect_compat_reject("mh-execute", bad_exec)
+
+        # 6e. Symlink dylib (and symlink report.json)
+        bad_sym_dylib = tmp / "ids-symlink-dylib"
+        (bad_sym_dylib / "lib").mkdir(parents=True)
+        shutil.copy2(ids_dir / "report.json", bad_sym_dylib / "report.json")
+        (bad_sym_dylib / "lib/libunixnu_ids_compat.dylib").symlink_to(ids_dylib)
+        _expect_compat_reject("symlink-dylib", bad_sym_dylib)
+
+        bad_sym_rep = tmp / "ids-symlink-report"
+        (bad_sym_rep / "lib").mkdir(parents=True)
+        shutil.copy2(ids_dylib, bad_sym_rep / "lib/libunixnu_ids_compat.dylib")
+        (bad_sym_rep / "report.json").symlink_to(ids_dir / "report.json")
+        _expect_compat_reject("symlink-report", bad_sym_rep)
+
+        # 6f. Whole-file SHA-256 tampering
+        bad_sha = tmp / "ids-tampered-sha"
+        shutil.copytree(ids_dir, bad_sha)
+        tampered = bytearray((bad_sha / "lib/libunixnu_ids_compat.dylib").read_bytes())
+        tampered.extend(b"\x00")
+        (bad_sha / "lib/libunixnu_ids_compat.dylib").write_bytes(bytes(tampered))
+        _expect_compat_reject("tampered-sha256", bad_sha)
+
+    print("[+] pack-esp-payload.py --self-test PASSED! (4 KiB FAT32 + ADT + ids/airdrop compat + 3 runtime LaunchDaemons OK)")
 
 
 def main() -> None:
@@ -597,6 +809,9 @@ def main() -> None:
     ap.add_argument("--bt-userland-dir", type=Path, default=None)
     ap.add_argument("--wifi-userland-dir", type=Path, default=None)
     ap.add_argument("--absentd-dir", type=Path, default=None)
+    ap.add_argument("--ids-compat-dir", type=Path, default=None)
+    ap.add_argument("--airdrop-compat-dir", type=Path, default=None)
+    ap.add_argument("--enable-runtime-jobs", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--audio-hal-dir", type=Path, default=None)
     ap.add_argument("--audio-fw-dir", type=Path, default=None)
     ap.add_argument("--nativemetal-dir", type=Path, default=None)

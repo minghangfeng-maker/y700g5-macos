@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -47,34 +48,210 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_DISK_SLICE_RE = re.compile(r"^(/dev/r?disk\d+)(?:s\d+)+$")
+
+
+def _whole_disk_dev(dev: str) -> str:
+    m = _DISK_SLICE_RE.match(dev)
+    return m.group(1) if m else dev
+
+
+def _attached_whole_devs(info: dict) -> set[str]:
+    devs: set[str] = set()
+    for entry in info.get("images", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        for entity in entry.get("system-entities", []) or []:
+            if isinstance(entity, dict) and entity.get("dev-entry"):
+                devs.add(_whole_disk_dev(str(entity["dev-entry"])))
+    return devs
+
+
+def _query_attached_devs_for_dmg(resolved_dmg: Path) -> set[str]:
+    """Return whole-disk dev-entries currently attached for this exact DMG path."""
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+    devs: set[str] = set()
+    for entry in info.get("images", []):
+        img_path = entry.get("image-path")
+        if not img_path:
+            continue
+        try:
+            if Path(img_path).resolve() != resolved_dmg:
+                continue
+        except OSError:
+            continue
+        for entity in entry.get("system-entities", []):
+            if isinstance(entity, dict) and entity.get("dev-entry"):
+                devs.add(_whole_disk_dev(str(entity["dev-entry"])))
+    return devs
+
+
+def _extract_whole_dev(entities: list[dict], context: str) -> str:
+    dev_entries = [str(e["dev-entry"]) for e in entities if isinstance(e, dict) and e.get("dev-entry")]
+    if not dev_entries:
+        raise SystemExit(f"{context}: hdiutil attach returned entities with no dev-entry")
+    return _whole_disk_dev(min(dev_entries, key=len))
+
+
+def _detach_owned_devices(devs: set[str], before_devs: set[str]) -> list[tuple[str, str]]:
+    """Unmount and force-detach only newly attached whole-disk devices not in before_devs."""
+    failed: list[tuple[str, str]] = []
+    for dev in sorted(devs - before_devs):
+        subprocess.run(
+            ["diskutil", "unmountDisk", "force", dev],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        res = subprocess.run(
+            ["hdiutil", "detach", "-force", dev],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        )
+        if res.returncode != 0:
+            failed.append((dev, (res.stdout or "").strip()))
+    return failed
+
+
 def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
-    """Attach the OS disk image read-only and copy usr/sbin/bluetoothd."""
+    """Attach the OS disk image read-only and copy usr/sbin/bluetoothd.
+
+    Follows UniXNU ae0b6c4 scripts/build-boot-runtime.py os_mount():
+    - reuse an already read-only mounted attachment if present (refuse writable);
+    - otherwise record pre-existing attached whole-disk devices via `hdiutil info -plist`,
+      attach with `hdiutil attach -nomount` and mount the APFS volume read-only via
+      `diskutil mount readOnly -mountPoint`, which avoids macOS 26 hdiutil auto-mount
+      failures on macOS 27 APFS OS DMGs (UniXNU #452);
+    - track owned devices across all attach/parse/mount/copy errors and only detach
+      devices newly created by this call, never pre-existing mounts.
+    """
+    resolved_dmg = dmg_path.resolve()
+    info = plistlib.loads(subprocess.check_output(["hdiutil", "info", "-plist"]))
+    for entry in info.get("images", []):
+        img_path = entry.get("image-path")
+        if not img_path or Path(img_path).resolve() != resolved_dmg:
+            continue
+        if entry.get("writeable", True):
+            raise SystemExit(
+                f"OS disk image {resolved_dmg} is already attached writable; require a read-only input"
+            )
+        for entity in entry.get("system-entities", []):
+            mp = entity.get("mount-point")
+            if not mp:
+                continue
+            cand = Path(mp) / "usr/sbin/bluetoothd"
+            if cand.is_file():
+                shutil.copyfile(cand, dst_path)
+                print(f"Extracted (reused mount) {cand} -> {dst_path} ({dst_path.stat().st_size} B)")
+                return
+
+    before_devs = _attached_whole_devs(info)
     with tempfile.TemporaryDirectory(prefix="baldur-os-mnt-") as td:
         mnt_root = Path(td)
-        attached = plistlib.loads(subprocess.check_output([
-            "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
-            "-mountrandom", str(mnt_root), "-plist", str(dmg_path),
-        ]))
-        entities = attached.get("system-entities", [])
-        if not entities:
-            raise SystemExit(f"hdiutil attach returned no entities for {dmg_path}")
-        whole_dev = min((e["dev-entry"] for e in entities if e.get("dev-entry")), key=len)
+        whole_dev = ""
+        owned_devs: set[str] = set()
+        mounted_points: list[Path] = []
         try:
+            attached = plistlib.loads(subprocess.check_output([
+                "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+                "-nomount", "-plist", str(resolved_dmg),
+            ]))
+            entities = attached.get("system-entities", [])
+            if not entities:
+                raise SystemExit(f"hdiutil attach -nomount returned no entities for {resolved_dmg}")
+            whole_dev = _extract_whole_dev(entities, f"attach -nomount {resolved_dmg}")
+            if whole_dev not in before_devs:
+                owned_devs.add(whole_dev)
+
+            volumes = [
+                e["dev-entry"] for e in entities
+                if isinstance(e, dict) and e.get("potentially-mountable") and e.get("dev-entry")
+            ]
+            if not volumes:
+                volumes = [
+                    e["dev-entry"] for e in entities
+                    if isinstance(e, dict) and e.get("dev-entry") and _whole_disk_dev(str(e["dev-entry"])) == whole_dev and str(e["dev-entry"]) != whole_dev
+                ]
+            if not volumes:
+                raise SystemExit(f"No mountable APFS volume found in {resolved_dmg}")
+
             found: Path | None = None
-            for entity in entities:
-                mp = entity.get("mount-point")
-                if not mp:
+            last_err: str = ""
+            for idx, vol in enumerate(volumes):
+                mp = mnt_root / f"vol-{idx}"
+                mp.mkdir()
+                res = subprocess.run(
+                    ["diskutil", "mount", "readOnly", "-mountPoint", str(mp), str(vol)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+                )
+                if res.returncode != 0:
+                    last_err = res.stdout.strip()
                     continue
-                cand = Path(mp) / "usr/sbin/bluetoothd"
+                mounted_points.append(mp)
+                cand = mp / "usr/sbin/bluetoothd"
                 if cand.is_file():
                     found = cand
                     break
+
             if found is None:
-                raise SystemExit(f"usr/sbin/bluetoothd not found in mounted {dmg_path}")
+                # Fallback: retry direct hdiutil attach auto-mount only after Round 1 devices are confirmed detached.
+                for mp in reversed(mounted_points):
+                    subprocess.run(["diskutil", "unmount", str(mp), "force"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                mounted_points.clear()
+
+                cur_devs = _query_attached_devs_for_dmg(resolved_dmg)
+                round1_devs = ((cur_devs - before_devs) | owned_devs) - before_devs
+                if whole_dev and whole_dev not in before_devs:
+                    round1_devs.add(whole_dev)
+                failed = _detach_owned_devices(round1_devs, before_devs)
+                if failed:
+                    detail = "; ".join(f"{d}: {msg or 'hdiutil detach failed'}" for d, msg in failed)
+                    raise SystemExit(
+                        f"Refusing to enter fallback attach for {resolved_dmg}: failed to detach {detail}"
+                    )
+                owned_devs.difference_update(round1_devs)
+                whole_dev = ""
+
+                fb_attached = plistlib.loads(subprocess.check_output([
+                    "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+                    "-mountrandom", str(mnt_root), "-plist", str(resolved_dmg),
+                ]))
+                fb_entities = fb_attached.get("system-entities", [])
+                if fb_entities:
+                    whole_dev = _extract_whole_dev(fb_entities, f"fallback attach {resolved_dmg}")
+                    if whole_dev not in before_devs:
+                        owned_devs.add(whole_dev)
+                    for entity in fb_entities:
+                        mp = entity.get("mount-point") if isinstance(entity, dict) else None
+                        if not mp:
+                            continue
+                        cand = Path(mp) / "usr/sbin/bluetoothd"
+                        if cand.is_file():
+                            found = cand
+                            break
+                if found is None:
+                    raise SystemExit(
+                        f"usr/sbin/bluetoothd not found in mounted {resolved_dmg}"
+                        + (f" (last diskutil mount output: {last_err})" if last_err else "")
+                    )
+
             shutil.copyfile(found, dst_path)
             print(f"Extracted {found} -> {dst_path} ({dst_path.stat().st_size} B)")
         finally:
-            subprocess.run(["hdiutil", "detach", "-force", whole_dev], check=False)
+            for mp in reversed(mounted_points):
+                subprocess.run(["diskutil", "unmount", str(mp), "force"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            after_devs: set[str] = set()
+            try:
+                after_devs = _query_attached_devs_for_dmg(resolved_dmg)
+            except Exception:
+                pass
+            to_detach = ((after_devs - before_devs) | owned_devs) - before_devs
+            if whole_dev and whole_dev not in before_devs:
+                to_detach.add(whole_dev)
+            if to_detach:
+                final_failed = _detach_owned_devices(to_detach, before_devs)
+                if final_failed and sys.exc_info()[0] is None:
+                    detail = "; ".join(f"{d}: {msg or 'hdiutil detach failed'}" for d, msg in final_failed)
+                    raise SystemExit(f"Failed to detach OS disk image {resolved_dmg}: {detail}")
 
 
 def main() -> None:

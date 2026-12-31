@@ -824,6 +824,10 @@ extern "C" bool baldur_backlight_is_dark(void) {
            (__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE) == 0u);
 }
 
+extern "C" bool baldur_backlight_is_hw_off(void) {
+    return __atomic_load_n(&gStrIsOnAtomic, __ATOMIC_ACQUIRE) == 0u;
+}
+
 extern "C" void baldur_backlight_ensure_lit(void) {
     if (!gTlmmVa || !gBusLock) return;
     IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);

@@ -169,6 +169,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (power_dir / "BaldurSdam.cpp", [], False),
         (power_dir / "BaldurCpuFreq.cpp", [], False),
         (power_dir / "BaldurButtons.cpp", [], False),
+        (power_dir / "BaldurSleep.cpp", [], False),
         (pmic_dir / "QcomSmem.c", [], True),
         (pmic_dir / "QcomSmp2p.c", [], True),
         (pmic_dir / "QcomGlink.c", [], True),

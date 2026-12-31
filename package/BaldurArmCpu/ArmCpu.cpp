@@ -23,6 +23,7 @@
 //     armcpu-self-ipi=1 are parsed the same way as upstream.
 #include <IOKit/IOCPU.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <libkern/c++/OSData.h>
@@ -82,6 +83,7 @@ volatile int32_t armcpu_psci[4];
 // CPU_OFF that returned (a CPU_OFF that works does not return).
 volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
+volatile uint32_t armcpu_sleep_board_ready = 0;
 }
 // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
 extern "C" __attribute__((weak)) void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) = nullptr;
@@ -771,6 +773,31 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
   return static_cast<int64_t> (x0);
 }
 
+// Single atomic once-entry for ml_cpu_init_completed():
+// 0 = not started, 1 = in progress, 2 = done.
+// Serializes concurrent callers (e.g. last secondary startThread under armcpu-edge=1
+// and BaldurSleep's waitAllCpusCompleted under platform-sleep=1) so the kernel's
+// sched_cpu_init_completed() is invoked strictly once and callers wait until it finishes.
+static volatile uint32_t gCpuInitState = 0;
+
+extern "C" void armcpu_complete_cpu_init_once (void)
+{
+  uint32_t expected = 0;
+  if (__atomic_compare_exchange_n (&gCpuInitState, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    ml_cpu_init_completed ();
+    __atomic_store_n (&armcpu_cpu_init_completed, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n (&gCpuInitState, 2U, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n (&gCpuInitState, __ATOMIC_ACQUIRE) == 1U) {
+    if (ml_get_interrupts_enabled ()) {
+      IOSleep (1);
+    } else {
+      IODelay (100);
+    }
+  }
+}
+
 void ArmCpu::startThread (void *argument, wait_result_t)
 {
   ArmCpu *self = static_cast<ArmCpu *> (argument);
@@ -785,8 +812,7 @@ void ArmCpu::startThread (void *argument, wait_result_t)
   unsigned edge = 0;
   PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
   if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {
-    ml_cpu_init_completed ();
-    armcpu_cpu_init_completed = 1;
+    armcpu_complete_cpu_init_once ();
   }
   thread_terminate (current_thread ());
 }
@@ -1104,11 +1130,41 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
 // arm64_platform_sleep_hook there instead: a core other than the boot core goes off with PSCI CPU_OFF (it comes back through CPU_ON
 // and the reset vector when the system wakes, as at boot); the boot core waits here with interrupts masked for one of the board's
 // wake sources, then returns, and the patch resumes it through arm_init_cpu's wake path.
+static bool sleepBoardHasWakeSource (const struct armcpu_sleep_board *board)
+{
+  if (gSleepWakeAfterS != 0) { return true; }
+  if (board == nullptr || board->wake_spis == nullptr || board->wake_spi_count == 0) { return false; }
+  if (gDist == 0 || armcpu_gic_ready == 0) { return false; }
+  const unsigned lines = ((read32 (gDist, 4) & 31) + 1) * 32;
+  const unsigned words = lines / 32 < ARMCPU_SLEEP_SPI_WORDS ? lines / 32 : ARMCPU_SLEEP_SPI_WORDS;
+  uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS];
+  for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); }
+  armcpu_sleep_keep (saved, board->wake_spis, board->wake_spi_count, keep);
+  return armcpu_sleep_armed (keep) != 0;
+}
+
 extern "C" int armcpu_sleep_register (const struct armcpu_sleep_board *board)
 {
   if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
+  if (board == nullptr) {
+    __atomic_store_n (&armcpu_sleep_board_ready, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n (&gSleepBoard, static_cast<const struct armcpu_sleep_board *> (nullptr), __ATOMIC_RELEASE);
+    return KERN_INVALID_ARGUMENT;
+  }
+  if (!sleepBoardHasWakeSource (board)) {
+    __atomic_store_n (&armcpu_sleep_board_ready, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n (&gSleepBoard, static_cast<const struct armcpu_sleep_board *> (nullptr), __ATOMIC_RELEASE);
+    return KERN_NOT_SUPPORTED;
+  }
   __atomic_store_n (&gSleepBoard, board, __ATOMIC_RELEASE);
+  __atomic_store_n (&armcpu_sleep_board_ready, 1U, __ATOMIC_RELEASE);
   return 0;
+}
+
+extern "C" void armcpu_sleep_unregister (void)
+{
+  __atomic_store_n (&armcpu_sleep_board_ready, 0U, __ATOMIC_RELEASE);
+  __atomic_store_n (&gSleepBoard, static_cast<const struct armcpu_sleep_board *> (nullptr), __ATOMIC_RELEASE);
 }
 
 static void sleepCoreOff (void)
@@ -1164,9 +1220,10 @@ static void sleepBootWait (void)
 {
   volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
   __asm__ volatile ("msr daifset, #15" ::: "memory");
+  const uint32_t boardReady = __atomic_load_n (&armcpu_sleep_board_ready, __ATOMIC_ACQUIRE);
   const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
   st.phase = 2;
-  if (gDist == 0) {
+  if (boardReady == 0U || gDist == 0) {
     st.unarmed = st.unarmed + 1;
     st.last_reason = ArmcpuWakeNone;
     st.phase = 5;

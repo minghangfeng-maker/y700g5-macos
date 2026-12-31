@@ -38,6 +38,84 @@ def find_llvm_tool(name: str) -> str:
     raise SystemExit(f"Required LLVM tool not found: {name}")
 
 
+def resolve_module_source(module: Path, own: Path, rel: str) -> Path:
+    """Prefer patched files staged under out/wuji-src/ (src/, include/, shim/) over upstream module checkout."""
+    if own != module:
+        cand = own / rel
+        if cand.is_file():
+            return cand
+    return module / rel
+
+
+def resolve_include_flags(module: Path, own: Path, resource: str) -> list[str]:
+    """Build include search flags preferring out/wuji-src/{shim,include,src} when patched."""
+    inc: list[str] = ["-nostdinc"]
+    if own != module and (own / "shim/libc").is_dir():
+        inc += ["-isystem", str(own / "shim/libc")]
+    inc += ["-isystem", str(module / "shim/libc"), "-isystem", resource, "-include", "lx_pci.h"]
+    if own != module and (own / "shim/include").is_dir():
+        inc += ["-I", str(own / "shim/include")]
+    inc += ["-I", str(module / "shim/include")]
+    if own != module and (own / "include").is_dir():
+        inc += ["-I", str(own / "include")]
+    inc += ["-I", str(module / "include")] if own == module or (module / "include").is_dir() else []
+    inc += ["-I", str(module / "out/pinned"), "-I", str(own / "src")]
+    if own != module and (module / "src").is_dir():
+        inc += ["-I", str(module / "src")]
+    inc += ["-I", str(module / "out")]
+    return inc
+
+
+def resolve_tree_include_flags(module: Path, own: Path) -> dict[str, list[str]]:
+    crypto_inc = []
+    if own != module and (own / "shim/crypto").is_dir():
+        crypto_inc += ["-I", str(own / "shim/crypto")]
+    crypto_inc += ["-I", str(module / "shim/crypto"), "-I", str(module / "out/crypto")]
+    return {
+        "ath12k": ["-I", str(module / "out/ath12k-src"), "-I", str(module / "out/ath12k-src/wifi7")],
+        "mhi": ["-I", str(module / "out/mhi-src")],
+        "qmi": ["-I", str(module / "out/os-src")],
+        "mac80211": ["-I", str(module / "out/mac80211")],
+        "cfg80211": ["-I", str(module / "out/cfg80211")],
+        "generated": ["-I", str(module / "out/cfg80211")],
+        "crypto": crypto_inc,
+    }
+
+
+def collect_compile_jobs(module: Path, own: Path, out: Path) -> list[tuple[Path, Path, list[str]]]:
+    trees = resolve_tree_include_flags(module, own)
+    jobs: list[tuple[Path, Path, list[str]]] = []
+    for line in (module / "tools/sources.txt").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tree, _, name = line.partition(":") if ":" in line else ("", "", line)
+        if tree == "ath12k":
+            src = module / "out/ath12k-src" / name
+        elif tree == "mhi":
+            src = module / "out/mhi-src" / name
+        elif tree == "qmi":
+            src = module / "out/os-src" / name
+        elif tree in ("mac80211", "cfg80211", "crypto"):
+            src = module / "out" / tree / name
+        elif tree == "generated":
+            src = module / "out" / name
+        else:
+            src = resolve_module_source(module, own, name)
+        obj = out / (("w7_" if "/wifi7/" in str(src) else (tree + "_" if tree else "")) + src.stem + ".o")
+        extra = trees.get(tree, trees["ath12k"] if name.startswith("src/") else [])
+        if name.startswith("src/nw_cfg80211_") or name == "src/nw_awdl_bridge.c":
+            extra = trees["cfg80211"]
+        if name == "src/nw_fils.c":
+            extra = trees["mac80211"]
+        if name == "src/nw_crypto_mac80211.c":
+            extra = trees["crypto"] + trees["mac80211"]
+        if tree == "crypto" and name == "aes-siv.c":
+            extra = [*extra, "-Daes_siv_encrypt=nw_aes_siv_encrypt", "-Daes_siv_decrypt=nw_aes_siv_decrypt"]
+        jobs.append((src, obj, extra))
+    return jobs
+
+
 def main() -> None:
     if len(sys.argv) < 3:
         raise SystemExit("Usage: build-ath12k-wifi.py <module dir> <output dir> [--patches <dir>] [--triple <target>]")
@@ -84,52 +162,11 @@ def main() -> None:
         *([f"-fmacro-prefix-map={own}=Ath12kWifi"] if patches else []),
         "-DCONFIG_ATH12K_DEBUG", "-DCONFIG_CFG80211=1", "-DCONFIG_MAC80211=1",
         "-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0", '-DCONFIG_MAC80211_RC_DEFAULT=""',
-        "-nostdinc", "-isystem", str(module / "shim/libc"), "-isystem", resource, "-include", "lx_pci.h",
-        "-I", str(module / "shim/include"), "-I", str(own / "include"),
-        "-I", str(module / "out/pinned"), "-I", str(own / "src"),
-        "-I", str(module / "out"),
+        *resolve_include_flags(module, own, resource),
     ]
     flags += shlex.split(os.environ.get("BALDUR_ATH12K_FLAGS", ""))
 
-    trees = {
-        "ath12k": ["-I", str(module / "out/ath12k-src"), "-I", str(module / "out/ath12k-src/wifi7")],
-        "mhi": ["-I", str(module / "out/mhi-src")],
-        "qmi": ["-I", str(module / "out/os-src")],
-        "mac80211": ["-I", str(module / "out/mac80211")],
-        "cfg80211": ["-I", str(module / "out/cfg80211")],
-        "generated": ["-I", str(module / "out/cfg80211")],
-        "crypto": ["-I", str(module / "shim/crypto"), "-I", str(module / "out/crypto")],
-    }
-
-    jobs = []
-    for line in (module / "tools/sources.txt").read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        tree, _, name = line.partition(":") if ":" in line else ("", "", line)
-        if tree == "ath12k":
-            src = module / "out/ath12k-src" / name
-        elif tree == "mhi":
-            src = module / "out/mhi-src" / name
-        elif tree == "qmi":
-            src = module / "out/os-src" / name
-        elif tree in ("mac80211", "cfg80211", "crypto"):
-            src = module / "out" / tree / name
-        elif tree == "generated":
-            src = module / "out" / name
-        else:
-            src = (own if name.startswith("src/") else module) / name
-        obj = out / (("w7_" if "/wifi7/" in str(src) else (tree + "_" if tree else "")) + src.stem + ".o")
-        extra = trees.get(tree, trees["ath12k"] if name.startswith("src/") else [])
-        if name.startswith("src/nw_cfg80211_") or name == "src/nw_awdl_bridge.c":
-            extra = trees["cfg80211"]
-        if name == "src/nw_fils.c":
-            extra = trees["mac80211"]
-        if name == "src/nw_crypto_mac80211.c":
-            extra = trees["crypto"] + trees["mac80211"]
-        if tree == "crypto" and name == "aes-siv.c":
-            extra = [*extra, "-Daes_siv_encrypt=nw_aes_siv_encrypt", "-Daes_siv_decrypt=nw_aes_siv_decrypt"]
-        jobs.append((src, obj, extra))
+    jobs = collect_compile_jobs(module, own, out)
 
     def build_one(job: tuple[Path, Path, list[str]]) -> Path:
         src, obj, extra = job
