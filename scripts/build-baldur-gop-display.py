@@ -1363,11 +1363,13 @@ def main():
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
     gop_dir = framework / 'drivers/GopFramebuffer'
-    expected_gop = subprocess.check_output(
-        ['git', '-C', str(framework), 'rev-parse', lock['unixnu']['commit'] + ':drivers/GopFramebuffer'],
-        text=True).strip()
-    if revision(gop_dir) != expected_gop:
-        raise SystemExit('Initialize the pinned drivers/GopFramebuffer submodule before native build')
+    expected_gop = (lock.get('gopframebuffer') or {}).get('commit') or '53f49cd506aa8e07adcfda22a620a2c70671e5b6'
+    got_gop = revision(gop_dir)
+    if got_gop != expected_gop:
+        raise SystemExit(
+            f'drivers/GopFramebuffer revision {got_gop} != pinned {expected_gop}; '
+            'check out the pinned GopFramebuffer commit before native build'
+        )
 
     records = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp_record_path = records / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
