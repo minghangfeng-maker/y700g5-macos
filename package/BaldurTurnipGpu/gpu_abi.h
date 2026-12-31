@@ -61,8 +61,8 @@ enum {
 enum GpuBoSource {
     GpuBoNew,                                        /* zeroed pages; object is zero */
     GpuBoSurface,                                    /* object is an IOSurfaceID the task may look up, bytes and flags are zero. The
-                                                      * pages are wired once for every task, from the first job that names it until no
-                                                      * job has for a second or two */
+                                                      * pages are wired once for every task, from the first job that names it until
+                                                      * no job does and memory is short or its owner made it purgeable */
     GpuBoPages                                       /* object is a page-aligned address in the task, bytes whole pages; these very
                                                       * pages, whatever the task later maps there */
 };

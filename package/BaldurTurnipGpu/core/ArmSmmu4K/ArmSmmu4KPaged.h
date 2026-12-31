@@ -111,9 +111,7 @@ typedef struct {
 uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *,uint64_t physical);
 /* An empty space: one zeroed, published root page. The space must be zero-initialized. Capacity when the allocator refuses. */
 ArmSmmu4KStatus ArmSmmu4KPagedInit(ArmSmmu4KPagedSpace *,const ArmSmmu4KPagedConfig *,const ArmSmmu4KPagedPages *);
-/* Read-only: the table pages a map of [iova, iova + bytes) needs now; Overlap when a leaf there is valid. */
-ArmSmmu4KStatus ArmSmmu4KPagedNeed(const ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes,size_t *pages);
-/* The table pages such a map can need at most whatever is mapped (its whole subtree missing). */
+/* The table pages a map of [iova, iova + bytes) can need at most whatever is mapped (its whole subtree missing). */
 size_t ArmSmmu4KPagedWorstCase(const ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes);
 /* pages more table pages into the reservation; on an allocator failure every page this call took goes back (Capacity). */
 ArmSmmu4KStatus ArmSmmu4KPagedReserve(ArmSmmu4KPagedSpace *,size_t pages,ArmSmmu4KPagedReservation *);
@@ -122,6 +120,10 @@ void ArmSmmu4KPagedCancel(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *);
  * there). Refusals before any write: Argument/BadRange (inputs, the space's range, a shared slot: Overlap), Overlap (a valid leaf),
  * Capacity (the reservation is short). After writes started: BadRange with plan->rolled_back, IoError (poisoned). */
 ArmSmmu4KStatus ArmSmmu4KPagedMap(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
+/* As Map, reserving exactly the pages counted in its overlap check. *pages is the pool's free count on entry, the required
+ * count after a successful check. A short pool returns Capacity before allocating, writing tables or reading any run. */
+ArmSmmu4KStatus ArmSmmu4KPagedMapFromPool(ArmSmmu4KPagedSpace *,size_t *pages,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
 /* Unmap an exactly mapped range (StateMismatch before any write when a leaf is invalid or, with expect, has other attribute bits).
  * Up to capacity emptied tables are unlinked into retired (physical addresses). */

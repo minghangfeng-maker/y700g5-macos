@@ -35,9 +35,9 @@ public:
      * when less than kept would be left. */
     IOReturn reserve(GpuRange *,uint64_t bytes,uint64_t kept=0);
     IOReturn reserveAt(GpuRange *,uint64_t iova,uint64_t bytes);
-    IOReturn map(GpuRange *,const GpuMemory &,GpuAccess);
+    IOReturn map(GpuRange *,const GpuMemory &,GpuAccess,bool *exposed=nullptr);
     /* The one page of the object, all over the range. */
-    IOReturn fill(GpuRange *,const GpuMemory &page,GpuAccess);
+    IOReturn fill(GpuRange *,const GpuMemory &page,GpuAccess,bool *exposed=nullptr);
     /* The whole range reads as zeros, and what the GPU writes to it is lost. The GPU is awake. */
     IOReturn hollow(GpuRange *);
     /* These pieces of a hollow range get the memory's pages, or are hollow again without one; in their order, none over another. As unmap()
@@ -45,9 +45,14 @@ public:
     IOReturn rebind(GpuRange *,const GpuBindRange *pieces,unsigned count,const GpuMemory *,GpuAccess);
     /* When this returns the GPU no longer reaches the pages. It may wait for a recovery. */
     void unmap(GpuRange *);
+    /* Same as unmap(), returning false if TLB invalidation AND stream isolation both failed (pages must stay quarantined). */
+    bool unmapSafe(GpuRange *);
     void release(GpuRange *);
-    /* What was unmapped while the GPU slept leaves the TLB here, before the first job after the wake. */
-    void settle();
+    /* What was unmapped while the GPU slept leaves the TLB here, before the first job after the wake.
+     * Returns true if the space is dead (caller must invoke device->lose() outside locks). */
+    bool settle();
+    /* Optional callback invoked strictly outside GpuSpace::lock_ when space transitions to dead_. */
+    void setDeadCallback(void (*fn)(void *),void *context) {dead_cb_=fn;dead_cb_context_=context;}
 
     bool readable(uint32_t owner,uint64_t iova,uint64_t bytes);
     uint32_t ownerAt(uint64_t iova);
@@ -56,7 +61,13 @@ public:
     size_t rangeCount() const {return count_;}
     /* For the log: what becomes of a write to a hollow range. */
     const char *hollowWrites() const {return !nothing_.wired()?"none yet":nothing_access_.permissions&ArmSmmu4KWrite?"lost":"a fault each";}
-    bool dead() const {return dead_;}
+    bool dead() const {return __atomic_load_n(&dead_,__ATOMIC_ACQUIRE);}
+    bool dmaIsolated() const {return __atomic_load_n(&isolation_confirmed_,__ATOMIC_ACQUIRE);}
+    bool dmaQuarantined() const {return __atomic_load_n(&dma_quarantined_,__ATOMIC_ACQUIRE);}
+#ifdef GPU_HOST_TEST
+    /* Host-test injection: fail the N-th put() piece with kIOReturnNoMemory (-1 disables). */
+    void testFailPutAfter(int count) {test_fail_put_after_=count;}
+#endif
 
 private:
     enum : size_t {MaxChunks=256};
@@ -76,15 +87,23 @@ private:
     GpuAccess nothing_access_{};
     bool coherent_walk_=true;
     bool attached_=false,dead_=false,stale_=false;
+    bool isolation_confirmed_=true,dma_quarantined_=false;
+    void (*dead_cb_)(void *)=nullptr;
+    void *dead_cb_context_=nullptr;
+#ifdef GPU_HOST_TEST
+    int test_fail_put_after_=-1;
+#endif
 
     size_t after(uint64_t iova) const;
     IOReturn insert(GpuRange *,size_t at);
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
-    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
+    IOReturn put(uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedRuns &,const ArmSmmu4KPagedAttrs &,uint64_t *done);
+    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess,bool *exposed=nullptr);
     void cut(const GpuRange *,const GpuBindRange *pieces,unsigned count);
-    bool flush(uint64_t iova,uint64_t bytes);
-    void fail();
+    bool flush(uint64_t iova,uint64_t bytes,bool *justDied=nullptr);
+    bool failLocked();
+    void notifyDead();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);
     static volatile uint64_t *tableCpu(void *,uint64_t);

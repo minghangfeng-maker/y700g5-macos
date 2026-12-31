@@ -2527,7 +2527,8 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   char label[32] = {};
   // Requests run concurrently, each with its own bounce buffer from the pool: a request verifies and copies the snapshot in its
   // own buffer, so no lock is held across the read, the integrity check or the copy (RootWindowRead.h).
-  static constexpr unsigned kBounces = 6;
+  static constexpr unsigned kBounces = 16;
+  static_assert (kBounces <= 32, "kBounces must fit in uint32_t bounceFree");
   uint8_t *bounces[kBounces] = {};
   uint32_t bounceFree = 0;
   IOLock *windowLock = nullptr;   // guards bounceFree

@@ -885,6 +885,11 @@ void walkerFault(void *)
     (void)walkerFaultAndVerify();
 }
 
+bool walkerFaultVerified(void *)
+{
+    return walkerFaultAndVerify();
+}
+
 IOReturn programPrrDiscard(uint64_t physical)
 {
     if (!physical || (physical & (GpuPageSize - 1u)) != 0 ||
@@ -1031,7 +1036,7 @@ bool initGpuSpaceAndSmmu(void)
     gLpacRouted = true;
 
     const GpuWalker walker = {
-        nullptr, gGpuRootPa, walkerFlush, walkerStill, walkerSettle, walkerFault, walkerDiscard,
+        nullptr, gGpuRootPa, walkerFlush, walkerStill, walkerSettle, walkerFault, walkerDiscard, walkerFaultVerified,
     };
     const IOReturn ast = gSpace.attach(walker);
     if (ast != kIOReturnSuccess) {
@@ -2317,10 +2322,22 @@ bool probeHardwareCoherency(void)
         delete probe;
         return false;
     }
-    if (gSpace.map(&probe->range, probe->mem, {ArmSmmu4KRead | ArmSmmu4KWrite, true}) != kIOReturnSuccess) {
+    auto releaseProbeSafe = [&](bool mayHaveBeenMapped) {
         gSpace.release(&probe->range);
-        probe->mem.release();
-        delete probe;
+        if (mayHaveBeenMapped && gSpace.dmaQuarantined()) {
+            printf("BALDUR TurnipGpu: coherency probe SMMU unmap quarantined; retaining probe page and marking lost\n");
+            probe->mem.quarantine();
+            __atomic_store_n(&gLost, 1u, __ATOMIC_RELEASE);
+            delete probe;
+        } else {
+            probe->mem.release();
+            delete probe;
+        }
+    };
+
+    bool probeExposed = false;
+    if (gSpace.map(&probe->range, probe->mem, {ArmSmmu4KRead | ArmSmmu4KWrite, true}, &probeExposed) != kIOReturnSuccess) {
+        releaseProbeSafe(probeExposed);
         return false;
     }
 
@@ -2340,9 +2357,7 @@ bool probeHardwareCoherency(void)
     const IOReturn subSt = gRings.submit(GpuRings::Desktop, UINT32_MAX, &ib, 1u, &seq);
     if (subSt != kIOReturnSuccess) {
         printf("BALDUR TurnipGpu: HW IO-coherence probe submit failed (%#x)\n", unsigned(subSt));
-        gSpace.release(&probe->range);
-        probe->mem.release();
-        delete probe;
+        releaseProbeSafe(true);
         return false;
     }
 
@@ -2361,12 +2376,11 @@ bool probeHardwareCoherency(void)
         const bool halted = haltGbifVerified();
         const bool isolated = walkerFaultAndVerify();
         if (halted && isolated) {
-            gSpace.release(&probe->range);
-            probe->mem.release();
-            delete probe;
+            releaseProbeSafe(true);
         } else {
-            /* Retain probe page rather than freeing memory under unconfirmed DMA. */
+            /* Retain probe page AND probe struct (whose range stays registered in gSpace) while DMA may be live. */
             printf("BALDUR TurnipGpu: coherency probe DMA quiesce unconfirmed; retaining probe page and marking lost\n");
+            probe->mem.quarantine();
             __atomic_store_n(&gLost, 1u, __ATOMIC_RELEASE);
         }
         return false;
@@ -2379,19 +2393,20 @@ bool probeHardwareCoherency(void)
     const bool dataMatch = (observed == 0xc0ffee42u);
     const bool idle = waitCpIdle(gRings[GpuRings::Desktop].writeIndex(), 200u);
     if (idle) {
-        gSpace.release(&probe->range);
-        probe->mem.release();
-        delete probe;
+        releaseProbeSafe(true);
+        if (gSpace.dmaQuarantined()) {
+            return false;
+        }
     } else {
         /* CP did not reach idle after fence; isolate and retain probe page. */
         const bool halted = haltGbifVerified();
         const bool isolated = walkerFaultAndVerify();
         if (halted && isolated) {
-            gSpace.release(&probe->range);
-            probe->mem.release();
-            delete probe;
+            releaseProbeSafe(true);
         } else {
+            /* Retain probe struct so gSpace's embedded GpuRange pointer never dangles. */
             printf("BALDUR TurnipGpu: coherency probe CP idle unconfirmed; retaining probe page\n");
+            probe->mem.quarantine();
             __atomic_store_n(&gLost, 1u, __ATOMIC_RELEASE);
         }
         return false;
@@ -2679,6 +2694,12 @@ bool powerPolled(void *)
 void powerRingFailed(void *)
 {
     triggerRecovery("ring-failed", gRings.current());
+}
+
+void powerLost(void *)
+{
+    __atomic_store_n(&gLost, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(&gRecoverWaitChan);
 }
 
 /* ---- DCVS + SMMU fault poll + hang watchdog + 1s GpuDevice::tick() thread ---------- */
@@ -3035,7 +3056,7 @@ extern "C" IOReturn baldur_turnip_publish_and_start(IOService *service)
     GpuDeviceConfig config{};
     config.rings = &gRings;
     config.space = &gSpace;
-    config.power = {nullptr, powerAcquire, powerRelease, powerAwake, powerPlaced, powerPolled, powerRingFailed, logLine};
+    config.power = {nullptr, powerAcquire, powerRelease, powerAwake, powerPlaced, powerPolled, powerRingFailed, logLine, powerLost};
     config.info = info;
     config.output_bits = gOutputBits;
     config.render_reserve = uint64_t(256) << 20;

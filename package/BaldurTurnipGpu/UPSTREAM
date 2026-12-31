@@ -4,15 +4,19 @@ BaldurTurnipGpu — TB323FU (SM8850P / Adreno 840v2, 0x44050a31) TurnipMetal ker
 
 Upstream provenance:
 1. gpu_abi.h and core/* (including core/ArmSmmu4K/ArmSmmu4KPaged.{h,c}):
-   - Repository: yzddmr6/TurnipMetal (v1.0.0)
-   - Commit: 9800a18bd775
+   - Repository: yzddmr6/TurnipMetal (v1.2.0)
+   - Commit: 13d1782c909ceb9c2be45ab45d6e3fd8f5826193
    - License: BSD-2-Clause-Patent (gpu_abi.h), MIT (kernel/*, kernel/ArmSmmu4K/*)
    - Local adaptations (static archive linkage into XNU mach.development.bcm2837):
-     * core/GpuSurfaceCache.cpp & core/GpuUserClient.cpp: when !GPU_HOST_TEST,
+     * core/GpuSurfaceCache.{h,cpp} & core/GpuUserClient.{h,cpp}: when !GPU_HOST_TEST,
        resolve com.apple.iokit.IOSurface symbols at runtime via BaldurIosurfaceResolver.h
-       instead of direct kext-to-kext undefined symbols.
+       instead of direct kext-to-kext undefined symbols; added GpuStop() / GpuSurfaceCachesStop().
      * core/GpuDevice.h & core/GpuResidency.cpp: added GpuDevice::waitSurfaceMemory()
        for zero-copy DPU display scanout synchronization by IOMemoryDescriptor*.
+     * core/GpuSpace.{h,cpp}: added setCoherentWalk(false) PoC cache-clean in tablePublish()
+       and GpuSpace::lookup().
+     * core/GpuHardware.h & core/GpuScheduler.cpp: added GpuRings::singleRing() mode support.
+     * core/GpuPlatform.h: added GpuCallCancelWait().
 
 2. BaldurA840Rings.{h,cpp}:
    - Derived from yzddmr6/onepluspad-2pro-macos (commit c19de4b5, MIT)

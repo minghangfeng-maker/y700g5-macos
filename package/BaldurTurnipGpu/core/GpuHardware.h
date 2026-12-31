@@ -52,6 +52,8 @@ struct GpuWalker {
     /* What the GPU writes to this page of memory is lost from now on, after it slept too, and faults nowhere. Asked once, the GPU awake.
      * kIOReturnUnsupported: it cannot do that. */
     IOReturn (*discard)(void *,uint64_t physical);
+    /* Optional: fault the stream(s) and return true ONLY when hardware readback confirms DMA isolation. */
+    bool (*fault_verified)(void *)=nullptr;
 };
 
 struct GpuPower {
@@ -64,5 +66,7 @@ struct GpuPower {
     bool (*polled)(void *);                            /* no fence interrupt comes */
     void (*ring_failed)(void *);                       /* the ring takes nothing until a recovery */
     void (*log)(const char *line);
+    /* Optional: called outside GpuDevice::lock_ when the device transitions to permanent lost state. */
+    void (*lost)(void *)=nullptr;
 };
 #endif

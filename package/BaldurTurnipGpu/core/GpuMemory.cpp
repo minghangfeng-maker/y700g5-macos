@@ -141,8 +141,20 @@ void GpuMemory::unwire()
     else buffer_->complete(kIODirectionNone);
 }
 
+void GpuMemory::quarantine()
+{
+    /* SMMU TLB invalidation AND stream fault isolation both failed: keep the descriptor
+     * retained and prepared (wired) so physical pages are never recycled to XNU while
+     * stale GPU TLB entries could still hit them. */
+    forgetSpans();
+    buffer_=nullptr;shared_=nullptr;mapping_=nullptr;
+    first_=0;bits_=0;wired_=false;read_only_=false;write_combined_=false;
+    quarantined_=true;
+}
+
 GpuPurge GpuMemory::purge(GpuPurge state)
 {
+    if(quarantined_ || !shared_)return GpuPurge::Keep;
     IOOptionBits before=kIOMemoryPurgeableNonVolatile;
     shared_->setPurgeable(state==GpuPurge::Keep?kIOMemoryPurgeableNonVolatile:state==GpuPurge::Volatile?kIOMemoryPurgeableVolatile:
         kIOMemoryPurgeableEmpty,&before);
@@ -151,6 +163,7 @@ GpuPurge GpuMemory::purge(GpuPurge state)
 
 void GpuMemory::settlePurge()
 {
+    if(quarantined_ || !shared_)return;
     IOOptionBits state=0;
     if(shared_->setPurgeable(kIOMemoryPurgeableKeepCurrent,&state)==kIOReturnSuccess && state==kIOMemoryPurgeableEmpty)
         shared_->setPurgeable(kIOMemoryPurgeableEmpty,&state);
@@ -158,6 +171,7 @@ void GpuMemory::settlePurge()
 
 void GpuMemory::release()
 {
+    if(quarantined_) {bytes_=0;return;}
     if(write_combined_)GpuCacheSetWriteCombined(spans_,span_count_,false);
     unwire();
     if(buffer_)buffer_->release();

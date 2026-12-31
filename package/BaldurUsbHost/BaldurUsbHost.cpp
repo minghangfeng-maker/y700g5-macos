@@ -198,6 +198,7 @@ uintptr_t gRepObsVa = 0;
 
 uint32_t gPortMode = 2u;   /* 0 = long-edge (full-featured), 1 = short-edge (USB 2.0), 2 = auto */
 uint32_t gActivePort = 0u;
+volatile uint64_t gAutoMuxSilentSwitches = 0ull;
 const char *volatile gUsbHostStep = "uninit";
 volatile uint32_t gUsbHostErr = 0u;
 volatile uint32_t gUsbHostPorts = 0u;
@@ -1538,7 +1539,7 @@ uint32_t checkSmmuFault(const char *stage, uint32_t usbcmd, uint32_t usbsts)
     return fsr;
 }
 
-void selectUsbPort(uint32_t port)
+void selectUsbPort(uint32_t port, bool log = true)
 {
     const uint32_t sel = port ? 1u : 0u;
     if (!gTlmmVa) {
@@ -1551,13 +1552,17 @@ void selectUsbPort(uint32_t port)
     const uint32_t cfg = (rd32(gTlmmVa + 0x00u) & ~((0xfu << 2) | 0x3u)) | 0x1u | (1u << 9);
     wr32(gTlmmVa + 0x00u, cfg);
     dsbSy();
-    const uint32_t cfgRb = rd32(gTlmmVa + 0x00u);
-    const uint32_t ioRb = rd32(gTlmmVa + 0x04u);
     gActivePort = sel;
-    printf("BALDUR UsbHost: [t=%llums] TLMM GPIO %u -> %u (%s) cfg=%08x io=%08x (in=%u out=%u)\n",
-           (unsigned long long)nowMs(), kUsbMuxGpio, sel,
-           sel ? "short-edge side USB2" : "long-edge bottom USB3+DP+HS",
-           cfgRb, ioRb, ioRb & 1u, (ioRb >> 1) & 1u);
+    if (log) {
+        const uint32_t cfgRb = rd32(gTlmmVa + 0x00u);
+        const uint32_t ioRb = rd32(gTlmmVa + 0x04u);
+        printf("BALDUR UsbHost: [t=%llums] TLMM GPIO %u -> %u (%s) cfg=%08x io=%08x (in=%u out=%u)\n",
+               (unsigned long long)nowMs(), kUsbMuxGpio, sel,
+               sel ? "short-edge side USB2" : "long-edge bottom USB3+DP+HS",
+               cfgRb, ioRb, ioRb & 1u, (ioRb >> 1) & 1u);
+    } else {
+        __atomic_fetch_add(&gAutoMuxSilentSwitches, 1ull, __ATOMIC_RELAXED);
+    }
 }
 
 const char *portProtoTag(uint32_t portIdx)
@@ -2581,6 +2586,8 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
     uint32_t nextCp = 0u;
 
     bool everConnected = false;
+    bool prevAnyConnected = false;
+    bool loggedFirstAutoSwitch = false;
     uint64_t lastConnectedMs = startMs;
     uint64_t lastAutoCheckMs = startMs;
     uint64_t fastUntilMs = 0ull;
@@ -2715,6 +2722,16 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             dumpHostSnapshot("T4-HCE", opBase, count);
         }
 
+        if (anyConnected != prevAnyConnected) {
+            if (anyConnected) {
+                printf("BALDUR UsbHost: [t=%llums] USB device connected on port %u (%s, silent_mux_switches=%llu)\n",
+                       (unsigned long long)now, gActivePort,
+                       gActivePort ? "short-edge side USB2" : "long-edge bottom USB3+DP+HS",
+                       (unsigned long long)__atomic_load_n(&gAutoMuxSilentSwitches, __ATOMIC_RELAXED));
+            }
+            prevAnyConnected = anyConnected;
+        }
+
         if (anyConnected) {
             everConnected = true;
             lastConnectedMs = now;
@@ -2724,7 +2741,11 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             lastAutoCheckMs = now;
             if (!anyConnected && (!everConnected || (now - lastConnectedMs) > 8000ull)) {
                 const uint32_t nextPort = gActivePort ? 0u : 1u;
-                selectUsbPort(nextPort);
+                const bool logSwitch = (watchVerbose != 0u) || !loggedFirstAutoSwitch || everConnected;
+                selectUsbPort(nextPort, logSwitch);
+                if (logSwitch) {
+                    loggedFirstAutoSwitch = true;
+                }
                 everConnected = false;
             }
         }

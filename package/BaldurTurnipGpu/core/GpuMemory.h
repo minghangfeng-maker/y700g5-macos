@@ -32,7 +32,7 @@ class GpuMemory final {
     GpuSpan *spans_=nullptr;
     size_t bytes_=0,first_=0,span_count_=0,span_capacity_=0;
     unsigned bits_=0;
-    bool wired_=false,read_only_=false,write_combined_=false;
+    bool wired_=false,read_only_=false,write_combined_=false,quarantined_=false;
     IOReturn lookUp(IOMemoryDescriptor *,bool contiguous);
     void forgetSpans();
 public:
@@ -50,12 +50,15 @@ public:
     IOReturn import(IOMemoryDescriptor *,size_t offset,size_t bytes,unsigned bits);
     IOReturn wire();
     void unwire();
+    /* Retain wired backing pages without unwiring or releasing when SMMU DMA isolation failed. */
+    void quarantine();
     /* The state the pages were in. Volatile and Empty need them unwired. */
     GpuPurge purge(GpuPurge);
     /* Once unwired: pages the owner emptied while they were wired were kept until now. */
     void settlePurge();
     void release();
     bool wired() const {return wired_;}
+    bool quarantined() const {return quarantined_;}
     bool readOnly() const {return read_only_;}         /* the owner's pages could only be wired for reading */
     size_t bytes() const {return bytes_;}
     size_t spanCount() const {return span_count_;}

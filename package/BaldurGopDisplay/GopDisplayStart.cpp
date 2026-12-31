@@ -28,6 +28,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/libkern.h>
@@ -798,6 +799,49 @@ extern "C" void native_baldur_gop_display_start(void)
     bool started = display->start(provider);
     printf("BALDUR GopDisplay: start -> %d\n", started ? 1 : 0);
     if (started) {
+        /* M15: let WindowServer handle rotation/compositing and submit native
+         * full-frame surfaces so DPU13 zero-copy scanout can accept them.
+         * Default ON only when native zero-copy prerequisites hold
+         * (baldur-rotate == 0 && baldur-dpu >= 2); explicit baldur-fullframe=0/1
+         * always overrides. */
+        const uint32_t dpuMode = baldur_dpu_mode();
+        uint32_t fullFrame = (rot == 0u && dpuMode >= 2u) ? 1u : 0u;
+        const bool explicitFullFrame =
+            PE_parse_boot_argn("baldur-fullframe", &fullFrame, sizeof(fullFrame));
+        if (fullFrame != 0u) {
+            bool ffrSet = false;
+            OSObject *origObj = display->copyProperty("IOMFBNumLayers");
+            OSDictionary *origDict = OSDynamicCast(OSDictionary, origObj);
+            if (origDict) {
+                OSDictionary *copyDict = OSDictionary::withDictionary(origDict, origDict->getCount() + 1u);
+                if (copyDict) {
+                    OSNumber *fullNum = OSNumber::withNumber(1ULL, 32);
+                    if (fullNum) {
+                        if (copyDict->setObject("FullFrameRequired", fullNum)) {
+                            ffrSet = display->setProperty("IOMFBNumLayers", copyDict);
+                        }
+                        fullNum->release();
+                    }
+                    copyDict->release();
+                }
+            }
+            if (origObj) {
+                origObj->release();
+            }
+            bool rotPropOk = false;
+            if (ffrSet) {
+                const bool p1 = display->setProperty("IOMFBSupportsRotation", kOSBooleanFalse);
+                const bool p2 = display->setProperty("SupportsRotation", kOSBooleanFalse);
+                const bool p3 = display->setProperty("IOMFBDisableFlip", kOSBooleanTrue);
+                rotPropOk = p1 && p2 && p3;
+            }
+            printf("BALDUR GopDisplay: fullframe=1 (%s, rot=%u dpu=%u, FullFrameRequired=%d, rotProps=%d)\n",
+                   explicitFullFrame ? "explicit" : "auto", rot, dpuMode,
+                   ffrSet ? 1 : 0, rotPropOk ? 1 : 0);
+        } else {
+            printf("BALDUR GopDisplay: fullframe=0 (%s, rot=%u dpu=%u, legacy properties kept)\n",
+                   explicitFullFrame ? "explicit" : "auto", rot, dpuMode);
+        }
         printf("BALDUR GopDisplay: registerService\n");
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");

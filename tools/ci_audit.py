@@ -1866,20 +1866,20 @@ def check_baldur_control_display_mode(root: Path, errors: list[str]) -> None:
 
 
 def check_m14_unixnu_runtime(root: Path, errors: list[str]) -> None:
-    """M14 Track 1 invariants: UniXNU ae0b6c4f + TurnipMetal v1.1.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup."""
+    """M14/M15 invariants: UniXNU ae0b6c4f + TurnipMetal v1.2.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup."""
     lock_path = root / "upstream.lock.json"
     if not lock_path.is_file():
         errors.append("Missing upstream.lock.json")
     else:
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         want_ux = "ae0b6c4f0b57503eeafd2d796ca98abb81c5342a"
-        want_tm = "39d81f482b9b9487c342f113470ca6cd59a47a90"
+        want_tm = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
         got_ux = (lock.get("unixnu") or {}).get("commit")
         got_tm = (lock.get("turnipmetal") or {}).get("commit")
         if got_ux != want_ux:
             errors.append(f"upstream.lock.json unixnu.commit={got_ux!r} != M14 pin {want_ux!r}")
         if got_tm != want_tm:
-            errors.append(f"upstream.lock.json turnipmetal.commit={got_tm!r} != M14 v1.1.0 pin {want_tm!r}")
+            errors.append(f"upstream.lock.json turnipmetal.commit={got_tm!r} != M15 v1.2.0 pin {want_tm!r}")
 
     ci_k = root / "tools/ci_kernel.py"
     if not ci_k.is_file():
@@ -2006,7 +2006,7 @@ def check_m14_unixnu_runtime(root: Path, errors: list[str]) -> None:
         elif "native_owner_macos_materialize_library_apple" not in read_text(p):
             errors.append(f"{rel} must rebase cleanly against upstream native_owner_macos_materialize_library_apple()")
 
-    print("m14: UniXNU ae0b6c4f + TurnipMetal v1.1.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup checked")
+    print("m14/m15: UniXNU ae0b6c4f + TurnipMetal v1.2.0 pins, ArmDTPlatform tree, ids/airdrop compat, runtime jobs, Ath12kWifi & BT cleanup checked")
 
 
 def main() -> None:

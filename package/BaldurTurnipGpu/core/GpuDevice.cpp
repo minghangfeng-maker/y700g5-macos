@@ -11,6 +11,7 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
     if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings) || !(sweeper_=GpuCallAllocate(sweepCall,this)) ||
         !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)))
         return kIOReturnNoMemory;
+    if(config_.space)config_.space->setDeadCallback([](void *c) {static_cast<GpuDevice *>(c)->lose();},this);
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
@@ -135,7 +136,7 @@ void GpuDevice::dropViewLocked(GpuView *view)
 void GpuDevice::dropHandleLocked(GpuConnection *c,GpuHandleEntry &e)
 {
     const GpuHandleEntry::Kind kind=e.kind;
-    if(kind==GpuHandleEntry::Buffer) {e.buffer->closed=true;whenIdleLocked(e.buffer);}
+    if(kind==GpuHandleEntry::Buffer) {e.buffer->closed=true;whenIdleLocked(e.buffer,c->last);}
     if(kind==GpuHandleEntry::Surface)--e.surface->handles;
     if(kind==GpuHandleEntry::Queue || kind==GpuHandleEntry::Event) {
         GpuTimeline *t=e.timeline;
@@ -269,6 +270,7 @@ void GpuDevice::deleteJob(GpuJob *job) {IOFree(job,GpuJob::bytes(job->ibs,job->s
 IOReturn GpuDevice::queueLocked(GpuConnection *c,GpuJob *job,uint64_t handle)
 {
     if(lost_)return kIOReturnNotResponding;
+    if(config_.space->dead() || config_.space->dmaQuarantined())return kIOReturnNotReady;
     if(c->revoked())return kIOReturnNotPermitted;
     if(c->unfinished==GpuConnection::MaxJobs)return kIOReturnNoResources;
     const GpuHandleEntry *queue=entryLocked(c,handle,1u<<GpuHandleEntry::Queue);
@@ -304,7 +306,7 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuSubmit &
         const GpuHandleEntry *e=entryLocked(c,use.bo,1u<<GpuHandleEntry::Surface);
         if(!e || use.zero || !use.access || use.access&~unsigned(GpuSurfaceRead|GpuSurfaceWrite))return kIOReturnBadArgument;
         job->surface()[use.access&GpuSurfaceWrite?job->writes++:request.surfaces-++reads]=e->surface;
-        ++e->surface->jobs;
+        useLocked(e->surface);
     }
     return pointsLocked(c,job,at)?kIOReturnSuccess:kIOReturnBadArgument;
 }
@@ -325,7 +327,10 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuBind &re
         end=r.page+r.pages;
     }
     job->sparse=sparse->buffer;
-    if(memory) {job->memory=memory->buffer;job->memory->kept=true;}
+    if(memory) {
+        job->memory=memory->buffer;job->memory->kept=true;
+        job->memory->since=0;                          /* an older job may know the sparse buffer's addresses */
+    }
     return kIOReturnSuccess;
 }
 /* The jobs to be marked. */
@@ -410,9 +415,7 @@ void GpuDevice::mark(GpuJob *job)
 }
 void GpuDevice::letGoLocked(GpuJob *job)
 {
-    for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i]) {
-        if(!--s->jobs)s->idle_since=ticks_;
-    }
+    for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i])leaveLocked(s);
     for(unsigned i=0;i<unsigned(job->waits)+job->signals;++i)if(GpuTimeline *t=job->wait()[i].timeline)t->release();
     if(job->queue)job->queue->release();
 }
@@ -481,26 +484,70 @@ IOReturn GpuDevice::bind(GpuConnection *c,const void *input,size_t bytes,uint64_
     else GpuCallEnter(worker_);
     return kIOReturnSuccess;
 }
+void GpuDevice::drainLostUnplaced()
+{
+    GpuJob *marked=nullptr;
+    {
+        GpuHeld held(lock_);
+        scheduler_.halt(true);
+        for(GpuConnection *c=connections_;c;c=c->next) {
+            if(!__atomic_load_n(&c->closed,__ATOMIC_ACQUIRE))continue;
+            GpuJob *m=skipLocked(c,nullptr);
+            while(m) {
+                GpuJob *next=m->next_marked;
+                m->next_marked=marked;
+                marked=m;
+                m=next;
+            }
+        }
+        scheduler_.abortUnplacedClosed();
+    }
+    if(marked)mark(marked);
+    bool work=false;
+    for(GpuJob *done=scheduler_.takeDone();done;) {
+        GpuHeld held(lock_);
+        for(unsigned batch=0;done && batch<16;++batch) {
+            GpuJob *job=done;
+            done=job->next;
+            work=true;
+            retireLocked(job);
+        }
+    }
+    if(work)GpuCallEnter(sweeper_);
+    bury();
+}
 void GpuDevice::drive()
 {
+    if(lost() || config_.space->dead() || config_.space->dmaQuarantined()) {
+        if(!lost())lose();
+        else drainLostUnplaced();
+        return;
+    }
     if(!scheduler_.pending())return;
     const GpuPower &power=config_.power;
     if(power.acquire(power.context))return;      /* whatever ends that calls retired() */
-    IOReturn status;
-    bool placed;
+    IOReturn status=kIOReturnSuccess;
+    bool placed=false;
+    bool spaceDied=false;
     {
         GpuHeld held(lock_);
-        config_.space->settle();
-        status=scheduler_.place(&placed);
-        if(scheduler_.bindable())GpuCallEnter(binder_);
+        if(config_.space->settle())spaceDied=true;
+        if(lost_ || config_.space->dead() || config_.space->dmaQuarantined()) {
+            spaceDied|=config_.space->dead() || config_.space->dmaQuarantined();
+        } else {
+            status=scheduler_.place(&placed);
+            if(scheduler_.bindable())GpuCallEnter(binder_);
+        }
     }
     power.release(power.context);
+    if(spaceDied)lose();
     if(placed)power.placed(power.context);
     if(status)power.ring_failed(power.context);
 }
 void GpuDevice::retireLocked(GpuJob *job)
 {
     GpuConnection *c=job->owner;
+    while(job->idle)whenIdleLocked(job->idle,job->earlier);
     if(job->earlier)job->earlier->later=job->later;else c->first=job->later;
     if(job->later)job->later->earlier=job->earlier;else c->last=job->earlier;
     --c->unfinished;
@@ -565,15 +612,20 @@ uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
 }
 void GpuDevice::lose()
 {
-    __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
+    const bool already=__atomic_exchange_n(&lost_,true,__ATOMIC_ACQ_REL);
     if(!started_)return;
-    config_.power.log("DEVICE LOST: no recovery brought the GPU back; every program's waits end");
-    GpuHeld held(lock_);
-    for(GpuConnection *c=connections_;c;c=c->next) {
-        __atomic_store_n(&c->slots.page->lost,1u,__ATOMIC_RELEASE);
-        c->slots.wake();
-        for(GpuJob *job=c->first;job;job=job->later)GpuWakeup(&job->queue->waiting);   /* the kernel waits for no other */
+    if(config_.power.lost)config_.power.lost(config_.power.context);
+    if(!already)config_.power.log("DEVICE LOST: no recovery brought the GPU back; every program's waits end");
+    {
+        GpuHeld held(lock_);
+        scheduler_.halt(true);
+        for(GpuConnection *c=connections_;c;c=c->next) {
+            __atomic_store_n(&c->slots.page->lost,1u,__ATOMIC_RELEASE);
+            c->slots.wake();
+            for(GpuJob *job=c->first;job;job=job->later)GpuWakeup(&job->queue->waiting);   /* the kernel waits for no other */
+        }
     }
+    drainLostUnplaced();
 }
 void GpuDevice::faulted(uint64_t iova)
 {
@@ -638,6 +690,6 @@ size_t GpuDevice::describe(char *out,size_t size)
     for(const GpuConnection *c=connections_;c;c=c->next)
         line("%s[%d]%s %llu MiB, jobs %llu unfinished %llu\n",c->name,c->pid,c->closed?" closed":"",
             static_cast<unsigned long long>(c->bytes>>20),static_cast<unsigned long long>(c->submitted),
-            static_cast<unsigned long long>(c->submitted-doneUpTo(c)));
+            static_cast<unsigned long long>(c->unfinished));
     return used;
 }

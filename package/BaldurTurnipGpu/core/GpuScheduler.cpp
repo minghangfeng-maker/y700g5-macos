@@ -133,6 +133,26 @@ void GpuScheduler::bound(GpuJob *job)
     end(job);
 }
 
+void GpuScheduler::abortUnplacedClosed()
+{
+    GpuHeld held(completion_);
+    const auto drainList=[&](GpuJobList &list) {
+        for(GpuJob **at=&list.first;*at;) {
+            GpuJob *job=*at;
+            if(__atomic_load_n(&job->owner->closed,__ATOMIC_ACQUIRE)) {
+                *at=job->next;
+                if(!*at)list.last=at;
+                job->skipped=true;
+                done_.add(job);
+            } else {
+                at=&job->next;
+            }
+        }
+    };
+    drainList(pending_);
+    drainList(binds_);
+}
+
 bool GpuScheduler::complete()
 {
     rings_->look();

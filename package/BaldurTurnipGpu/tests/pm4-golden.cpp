@@ -283,13 +283,320 @@ void testWaitSurfaceMemoryContract()
     rig.interrupt();
     CHECK(rig.onRing() == 0u);
     CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(50000000ull), &run) == kIOReturnSuccess);
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(50000000ull), nullptr) == kIOReturnSuccess);
+
+    /* v1.2.0 idle list / purgeable / memory-short transitions:
+     * 1. After idle ticks without memory pressure, both surfaces remain wired on idle_[false] and waitSurfaceMemory succeeds.
+     * 2. Marking surfA purgeable moves it to idle_[true] and unpins it on tick without breaking waitSurfaceMemory.
+     * 3. Under HostMemoryShort(true), surfB unpins to Cold; waitSurfaceMemory still tracks it until handles close and destroy runs. */
+    rig.ticks(4);
+    CHECK(sharedPages->wired == 2u);
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(1000000ull), &run) == kIOReturnSuccess);
+
+    Rig::surfaces()[101]->setPurgeable(IOSurface::Volatile);
+    rig.ticks(3);
+    CHECK(sharedPages->wired == 1u);
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(1000000ull), &run) == kIOReturnSuccess);
+
+    rig.squeeze();
+    CHECK(sharedPages->wired == 0u);
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(1000000ull), &run) == kIOReturnSuccess);
+
+    /* Re-submitting re-wires from Cold and waitSurfaceMemory blocks until completion again. */
+    CHECK(app.submit(q.handle, {{app.ib(0)}, {{boA.handle, GpuSurfaceWrite, 0u}}}) == 3u);
+    rig.settle();
+    CHECK(sharedPages->wired == 1u);
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuNow(), &run) == kIOReturnTimeout);
+    CHECK(rig.step());
+    rig.interrupt();
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(50000000ull), &run) == kIOReturnSuccess);
 
     app.quit();
     rig.settle();
+    /* After connection close + sweep destroys both GpuSurface entries, waitSurfaceMemory returns NotFound (no UAF). */
+    CHECK(rig.device.waitSurfaceMemory(sharedMem, GpuDeadlineAfterNs(1000000ull), &run) == kIOReturnNotFound);
     untracked->release();
     sharedMem->release();
     sharedMem->release();
-    std::printf("PASS: waitSurfaceMemory contract (untracked=-1/NotFound, shared descriptor, non-Desktop ring, timeout)\n");
+    std::printf("PASS: waitSurfaceMemory contract (untracked/NotFound, shared desc, non-Desktop ring, v1.2.0 idle/purgeable/cold/destroy)\n");
+}
+
+void testSegmentedSpaceAndMapFromPool()
+{
+    HostManualCalls(true);
+    Rig rig;
+    Client app(rig, "seg-space", false);
+    /* 6 MiB crosses three 2 MiB L3 table boundaries (512 * 4 KiB pieces). */
+    constexpr uint64_t kBytes = UINT64_C(6) << 20;
+    GpuBoCreated bo{};
+    CHECK(app.create(&bo, {0, kBytes, GpuBoNew, 0}) == kIOReturnSuccess);
+    CHECK(bo.bytes == kBytes);
+
+    /* Verify GpuSpace::lookup() sees valid leaf descriptors across every 2 MiB segment. */
+    for (uint64_t off = 0; off < kBytes; off += (UINT64_C(1) << 20)) {
+        uint64_t desc = 0;
+        CHECK(rig.space.lookup(bo.iova + off, &desc) == kIOReturnSuccess);
+        CHECK((desc & 3u) == 3u);
+    }
+    uint64_t lastDesc = 0;
+    CHECK(rig.space.lookup(bo.iova + kBytes - GpuPageSize, &lastDesc) == kIOReturnSuccess);
+    CHECK((lastDesc & 3u) == 3u);
+
+    CHECK(rig.device.closeHandle(app.c, bo.handle) == kIOReturnSuccess);
+    rig.settle();
+    /* After segmented unmap, lookup reports cleared/invalid leaf descriptors across all pieces. */
+    uint64_t goneDesc = 0xDEADu;
+    CHECK(rig.space.lookup(bo.iova, &goneDesc) == kIOReturnSuccess && goneDesc == 0u);
+    goneDesc = 0xDEADu;
+    CHECK(rig.space.lookup(bo.iova + kBytes - GpuPageSize, &goneDesc) == kIOReturnSuccess && goneDesc == 0u);
+
+    app.quit();
+    rig.settle();
+    std::printf("PASS: GpuSpace v1.2.0 segmented map/unmap (ArmSmmu4KPagedMapFromPool) + lookup across 6 MiB\n");
+}
+
+void testRebindRollbackAndSmmuDoubleFaultQuarantine()
+{
+    /* 1. dsflash P1-3: GpuSpace::rebind() partial OOM failure rolls back newly mapped
+     * prefix + flushes TLB + restores hollow zero-page entries so subsequent rebind/unmap
+     * never hits ArmSmmu4KStateMismatch. */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client app(rig, "rebind-oom", false);
+        const GpuQueueCreated q = app.queue();
+        const GpuBoCreated sparse = app.bo(64 * Page, GpuBoSparse);
+        const GpuBoCreated mem = app.bo(8 * Page, GpuBoCached);
+        auto *words = reinterpret_cast<uint32_t *>(mem.cpu);
+        words[0] = 0x11112222u;
+        words[2 * (Page / 4u)] = 0x33334444u;
+
+        /* Prime TLB on target sparse pages before rebind. */
+        CHECK(rig.load(sparse.iova) == 0u);
+        CHECK(rig.load(sparse.iova + 4 * Page) == 0u);
+
+        /* Allow piece 0's put() to succeed, then inject OOM on piece 1's put(). */
+        rig.space.testFailPutAfter(1);
+        CHECK(app.bind(q.handle, {sparse.handle, mem.handle, {{0, 0, 2}, {4, 2, 2}}}) == 1u);
+        rig.settle();
+
+        /* Space must remain alive, and BOTH pieces must be rolled back to hollow zeros (no half-map). */
+        CHECK(!rig.space.dead());
+        CHECK(rig.load(sparse.iova) == 0u);
+        CHECK(rig.load(sparse.iova + Page) == 0u);
+        CHECK(rig.load(sparse.iova + 4 * Page) == 0u);
+        CHECK(rig.load(sparse.iova + 5 * Page) == 0u);
+
+        /* Subsequent valid rebind on the exact same pieces must succeed without StateMismatch. */
+        CHECK(app.bind(q.handle, {sparse.handle, mem.handle, {{0, 0, 2}, {4, 2, 2}}}) == 2u);
+        rig.settle();
+        CHECK(!rig.space.dead());
+        CHECK(rig.load(sparse.iova) == 0x11112222u);
+        CHECK(rig.load(sparse.iova + 4 * Page) == 0x33334444u);
+
+        app.quit();
+        rig.settle();
+        CHECK(!rig.space.dead());
+    }
+
+    /* 2. GPT P1-6 + rereview P1: SMMU TLBSYNC timeout + S2CR isolation readback double failure
+     * must:
+     *  - mark space.dead(), dmaQuarantined(), AND trigger device.lost() outside locks;
+     *  - keep already-mapped BO / IOSurface physical pages wired & charged against wiredBytes();
+     *  - reject submissions on already-existing IBs with onRing() == 0;
+     *  - under 16-page budget, reject 8 consecutive 4-page BO allocations with kIOReturnNotReady
+     *    and ZERO net resident page leak (ram.resident() delta == 0, wirings delta == 0);
+     *  - reject reserveAt() on the previously released IOVA and reserve() on new ranges. */
+    {
+        HostManualCalls(true);
+        Rig rig(16 * Page);
+        Client app(rig, "smmu-double-fault", false);
+        const GpuQueueCreated q = app.queue();
+        const GpuIb existingIb = app.ib(0x42u); /* 1 page BO already mapped & readable */
+        const GpuBoCreated bo = app.bo(4 * Page, GpuBoCached);
+        const uint64_t boIova = bo.iova;
+        Pages *boPages = Pages::newest;
+        CHECK(boPages && boPages->wired == 1u);
+
+        auto surfPages = std::make_shared<Pages>(2 * Page);
+        auto *surfMem = new IOMemoryDescriptor(surfPages, kIODirectionInOut);
+        Rig::surfaces()[201] = std::make_unique<IOSurface>(surfMem, 0, 2 * Page, std::set<void *>{&app.task});
+        (void)app.import(201);
+        rig.settle();
+        CHECK(surfPages->wired == 1u);
+
+        /* Inject double fault: TLBI flush times out AND stream fault verification returns false. */
+        rig.fail_flush = true;
+        rig.fail_fault_verify = true;
+
+        CHECK(rig.device.closeHandle(app.c, bo.handle) == kIOReturnSuccess);
+        rig.settle();
+
+        CHECK(rig.space.dead());
+        CHECK(!rig.space.dmaIsolated());
+        CHECK(rig.space.dmaQuarantined());
+        CHECK(rig.device.lost());
+        CHECK(app.page->lost == 1u);
+        /* Old mapped BO stays wired and charged in wiredBytes(). */
+        CHECK(boPages->wired >= 1u);
+        CHECK(rig.device.wiredBytes() >= 4 * Page);
+
+        /* Existing IB submission must be rejected and nothing placed on any ring. */
+        uint64_t subVal = 0;
+        CHECK(app.submit(q.handle, {{existingIb}}, &subVal) != kIOReturnSuccess);
+        rig.settle();
+        CHECK(rig.onRing() == 0u);
+
+        /* 8 consecutive 4-page BO allocations under 16-page budget: all NotReady, ZERO new page leak! */
+        const size_t residentBefore = ram.resident();
+        const size_t wiringsBefore = Pages::wirings.size();
+        for (int i = 0; i < 8; ++i) {
+            GpuBoCreated created{};
+            CHECK(app.create(&created, {0, 4 * Page, GpuBoNew, GpuBoCached}) == kIOReturnNotReady);
+            CHECK(created.handle == 0u);
+        }
+        rig.settle();
+        CHECK(ram.resident() == residentBefore);
+        CHECK(Pages::wirings.size() == wiringsBefore);
+
+        /* Dead/quarantined space must refuse reserveAt() on released IOVA and reserve(). */
+        GpuRange reuseRange{};
+        CHECK(rig.space.reserveAt(&reuseRange, boIova, 4 * Page) == kIOReturnNotReady);
+        CHECK(rig.space.reserve(&reuseRange, 4 * Page) == kIOReturnNotReady);
+
+        app.quit();
+        rig.settle();
+        /* Both BO and IOSurface physical pages MUST remain wired (quarantined), never unwired! */
+        CHECK(boPages->wired >= 1u);
+        CHECK(surfPages->wired >= 1u);
+        surfMem->release();
+    }
+
+    /* 3. Control case: single fault (TLBSYNC fails, S2CR readback confirms stream fault isolation)
+     * marks space dead but NOT quarantined, so physical pages ARE cleanly unwired. */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client app(rig, "smmu-single-fault", false);
+        const GpuBoCreated bo = app.bo(2 * Page, GpuBoCached);
+        bool boUnwired = false;
+        CHECK(Pages::newest && Pages::newest->wired == 1u);
+        Pages::newest->unwired = [&] { boUnwired = true; };
+
+        auto surfPages = std::make_shared<Pages>(2 * Page);
+        auto *surfMem = new IOMemoryDescriptor(surfPages, kIODirectionInOut);
+        Rig::surfaces()[202] = std::make_unique<IOSurface>(surfMem, 0, 2 * Page, std::set<void *>{&app.task});
+        (void)app.import(202);
+        rig.settle();
+        CHECK(surfPages->wired == 1u);
+
+        rig.fail_flush = true;
+        rig.fail_fault_verify = false;
+
+        CHECK(rig.device.closeHandle(app.c, bo.handle) == kIOReturnSuccess);
+        app.quit();
+        rig.settle();
+
+        CHECK(rig.space.dead());
+        CHECK(rig.space.dmaIsolated());
+        CHECK(!rig.space.dmaQuarantined());
+        CHECK(boUnwired);
+        CHECK(surfPages->wired == 0u);
+        surfMem->release();
+    }
+
+    /* 4. Double fault while an in-flight Desktop IB is still on the ring:
+     * watchdog ticks must NOT enqueue any empty switch-probes (onRing stays 1),
+     * and repeated setBoState(Empty) on a quarantined BO must be idempotent (no owner->bytes underflow). */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client desktop(rig, "desktop-inflight", true);
+        Client victim(rig, "victim-bo", false);
+
+        const GpuBoCreated ibBo = desktop.bo(Page, GpuBoCached);
+        const GpuQueueCreated dq = desktop.queue();
+        GpuIb ib = {ibBo.iova, 1u, 0u};
+        uint64_t seqVal = 0;
+        CHECK(desktop.submit(dq.handle, {{ib}}, &seqVal) == kIOReturnSuccess);
+        rig.settle();
+        CHECK(rig.onRing() == 1u);
+
+        const GpuBoCreated bo = victim.bo(4 * Page, GpuBoCached);
+        rig.fail_flush = true;
+        rig.fail_fault_verify = true;
+
+        uint32_t before = 0;
+        const GpuBoState reqEmpty = {bo.handle, GpuBoEmpty, 0};
+        CHECK(rig.device.setBoState(victim.c, reqEmpty, &before) == kIOReturnSuccess);
+        rig.settle();
+        CHECK(rig.space.dead());
+        CHECK(rig.space.dmaQuarantined());
+        CHECK(rig.device.lost());
+        CHECK(victim.c->bytes == 0u);
+        const uint64_t wiredAfterFirst = rig.device.wiredBytes();
+        CHECK(wiredAfterFirst >= 4 * Page);
+
+        /* Watchdog ticks must NOT push empty switch-probes onto rings. */
+        for (int t = 0; t < 4; ++t) {
+            rig.device.tick();
+            rig.settle();
+            CHECK(rig.onRing() == 1u);
+        }
+
+        /* Second Empty request must NOT underflow victim.c->bytes or double-unback; Keep must fail. */
+        CHECK(rig.device.setBoState(victim.c, reqEmpty, &before) == kIOReturnSuccess);
+        rig.settle();
+        CHECK(victim.c->bytes == 0u);
+        CHECK(rig.device.wiredBytes() == wiredAfterFirst);
+        const GpuBoState reqKeep = {bo.handle, GpuBoKeep, 0};
+        CHECK(rig.device.setBoState(victim.c, reqKeep, &before) == kIOReturnNotReady);
+
+        victim.quit();
+        desktop.quit();
+        rig.settle();
+    }
+
+    /* 5. Unplaced job waiting on an unsignaled event when device loses (single-fault isolated):
+     * both clients exit cleanly, pages_done reaches 2, wiredBytes drops to 0, onRing == 0. */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client waiter(rig, "waiter-unplaced", false);
+        Client trigger(rig, "trigger-fault", false);
+
+        const GpuBoCreated ibBo = waiter.bo(Page, GpuBoCached);
+        const GpuQueueCreated wq = waiter.queue();
+        const GpuEventCreated ev = waiter.event(0);
+        GpuIb ib = {ibBo.iova, 1u, 0u};
+        uint64_t seqVal = 0;
+        CHECK(waiter.submit(wq.handle, {{ib}, {}, {{ev.handle, 1}}, {}}, &seqVal) == kIOReturnSuccess);
+        rig.settle();
+        CHECK(rig.onRing() == 0u);
+
+        const GpuBoCreated bo = trigger.bo(Page, GpuBoCached);
+        rig.fail_flush = true;
+        rig.fail_fault_verify = false;
+        CHECK(rig.device.closeHandle(trigger.c, bo.handle) == kIOReturnSuccess);
+        rig.settle();
+
+        CHECK(rig.space.dead());
+        CHECK(rig.device.lost());
+        CHECK(rig.onRing() == 0u);
+
+        waiter.quit();
+        trigger.quit();
+        rig.settle();
+        for (int t = 0; t < 3; ++t) {
+            rig.device.tick();
+            rig.settle();
+        }
+        CHECK(rig.onRing() == 0u);
+        CHECK(rig.pages_done == 2u);
+        CHECK(rig.device.wiredBytes() == 0u);
+    }
+
+    std::printf("PASS: GpuSpace::rebind OOM rollback + SMMU double-fault physical page quarantine\n");
 }
 
 void testPwrupTablesAndBuilder()
@@ -537,6 +844,8 @@ int main()
     testGoldenBeginPrologueAndPairClocks();
     testSingleRingAndSchedulerTickFix();
     testWaitSurfaceMemoryContract();
+    testSegmentedSpaceAndMapFromPool();
+    testRebindRollbackAndSmmuDoubleFaultQuarantine();
     HostShutdown();
     if (failures) {
         std::fprintf(stderr, "FAIL: %d checks failed\n", failures);

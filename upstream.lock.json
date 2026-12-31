@@ -13,7 +13,7 @@
   "turnipmetal": {
     "repository": "https://github.com/yzddmr6/TurnipMetal.git",
     "branch": "main",
-    "commit": "39d81f482b9b9487c342f113470ca6cd59a47a90",
+    "commit": "13d1782c909ceb9c2be45ab45d6e3fd8f5826193",
     "chip_id": "0x44050a31",
     "uche_trap_base": "0x1fffffffff000",
     "mesa": {

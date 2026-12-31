@@ -185,6 +185,8 @@ class Machine : public GpuModel {
 public:
     BaldurA840Rings rings;
     bool slow_switch = false;
+    bool fail_flush = false;
+    bool fail_fault_verify = false;
     unsigned drops = 0;
     unsigned changes = 0;
 
@@ -196,6 +198,9 @@ public:
             this, root_,
             [](void *c, uint64_t iova, uint64_t bytes) {
                 Machine *m = self(c);
+                if (m->fail_flush) {
+                    return kIOReturnTimeout;
+                }
                 if (m->asleep || m->recovering) {
                     return kIOReturnNotReady;
                 }
@@ -228,6 +233,14 @@ public:
             },
             [](void *c) { self(c)->root_ = 0; },
             [](void *c, uint64_t physical) { return self(c)->discard(physical); },
+            [](void *c) -> bool {
+                Machine *m = self(c);
+                if (m->fail_fault_verify) {
+                    return false;
+                }
+                m->root_ = 0;
+                return true;
+            },
         }));
 
         struct Made { unsigned idx; uint64_t iova; uint64_t bytes; };
