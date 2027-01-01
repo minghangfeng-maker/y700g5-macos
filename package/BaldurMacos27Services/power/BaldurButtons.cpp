@@ -39,8 +39,8 @@ void baldur_buttons_diag(int32_t *outStage, uint32_t *outPolls,
                          uint32_t *outReports, uint32_t *outMask);
 void baldur_backlight_ensure_lit(void) __attribute__((weak_import));
 void baldur_touch_force_enable(void) __attribute__((weak_import));
-IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                           uint32_t *outIrq, uint64_t *outCount) __attribute__((weak_import));
+IOReturn armcpu_spi_attach_masked(uint32_t intid, void (*handler)(void *), void *context)
+    __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 }
 
@@ -303,10 +303,37 @@ int spmiWrite8Locked(int apid, uint8_t reg, uint8_t val) {
     return -60;
 }
 
+// The observer may poll a fallback mapping. Writing a wake configuration
+// requires exactly one IRQ mapping (bit 31) and one EE0 writer, both ours.
+bool ponWakeOwned() {
+    if (!gMap.va || !gOwner.va || gPonApid < 0 || (uint32_t)gPonApid >= gApids) return false;
+    unsigned irqs = 0u, writers = 0u;
+    for (uint32_t apid = 0; apid < gApids; ++apid) {
+        const uint32_t map = gMap.va[apid];
+        if ((map & 0x1fffu) != kPonPpid) continue;
+        const bool irq = (map >> 31) != 0u;
+        const bool writer = (gOwner.va[apid] & 7u) == kEe;
+        if ((int)apid == gPonApid && (!irq || !writer)) return false;
+        irqs += irq;
+        writers += writer;
+    }
+    return (gMap.va[gPonApid] & 0x1fffu) == kPonPpid && irqs == 1u && writers == 1u;
+}
+
+bool wakeLineFree() {
+    if (!gBus0Intr.va || !gChnls.va || gPonApid < 0 || (uint32_t)gPonApid >= gApids) return false;
+    for (uint32_t w = 0u; w * 32u < gApids; ++w) {
+        uint32_t pending = gBus0Intr.va[(0x1000u * kEe) / 4u + w];
+        if (w == (uint32_t)gPonApid / 32u) pending &= ~(1u << ((uint32_t)gPonApid % 32u));
+        if (pending) return false;
+    }
+    return (*apidChnlReg((uint32_t)gPonApid, kIrqStatusOff) & ~uint32_t(kPonClearMask)) == 0u;
+}
+
 void maskPdcPin1() {
-    if (!gPdc.va) return;
+    if (!gPdc.va || !gPdcVer) return;
     if (gPdcVer >= 0x30200u) {
-        gPdc.va[(kPdcCfgOff + 4u * kPdcPin) / 4u] = kPdcLevelHigh;
+        gPdc.va[(kPdcCfgOff + 4u * kPdcPin) / 4u] &= ~kPdcEnable32;
     } else {
         gPdc.va[(kPdcBankOff + 4u * (kPdcPin / 32u)) / 4u] &= ~(1u << (kPdcPin % 32u));
     }
@@ -325,19 +352,18 @@ void tripWakeIrqStorm() {
 }
 
 bool enablePdcPin1() {
-    if (!gPdc.va) return false;
-    gPdcVer = gPdc.va[kPdcVersionOff / 4u];
+    if (!gPdc.va || !gPdcVer) return false;
     const uint32_t cfgIdx = (kPdcCfgOff + 4u * kPdcPin) / 4u;
     const uint32_t bankIdx = (kPdcBankOff + 4u * (kPdcPin / 32u)) / 4u;
     uint32_t rb = 0u;
     bool ok = false;
     if (gPdcVer >= 0x30200u) {
-        gPdc.va[cfgIdx] = kPdcEnable32 | kPdcLevelHigh;
+        gPdc.va[cfgIdx] = (gPdc.va[cfgIdx] & ~0xfu) | kPdcEnable32 | kPdcLevelHigh;
         sleepMmioBarrier();
         rb = gPdc.va[cfgIdx];
         ok = (rb & 0xfu) == (kPdcEnable32 | kPdcLevelHigh);
     } else {
-        gPdc.va[cfgIdx] = kPdcLevelHigh;
+        gPdc.va[cfgIdx] = (gPdc.va[cfgIdx] & ~7u) | kPdcLevelHigh;
         gPdc.va[bankIdx] |= (1u << (kPdcPin % 32u));
         sleepMmioBarrier();
         rb = gPdc.va[cfgIdx];
@@ -409,9 +435,11 @@ int armPonPowerIrqLocked(int apid) {
         if (!rc) rc = spmiWrite8Locked(apid, kRegEnSet, kPowerBit);
         if (!rc) {
             *apidChnlReg((uint32_t)apid, kIrqClearOff) = kPonClearMask;
-            *apidChnlReg((uint32_t)apid, kAccEnableOff) = 1u;
+            *apidChnlReg((uint32_t)apid, kAccEnableOff) = gSavedPonCfg.accEnable | 1u;
             sleepMmioBarrier();
-            return 0;
+            uint8_t enabled = 0u;
+            if ((*apidChnlReg((uint32_t)apid, kAccEnableOff) & 1u) &&
+                !spmiObsRead8Locked(apid, kRegEnSet, &enabled) && (enabled & kPowerBit)) return 0;
         }
         IODelay(5000);
     }
@@ -726,12 +754,11 @@ static bool armWakeLocked() {
         gPonApid < 0 || gApids == 0u || gApids > kMaxApids || !gOwner.va) {
         return false;
     }
-    if ((gOwner.va[gPonApid] & 7u) != kEe) {
-        printf("BALDUR Buttons: PON APID %d owned by EE %u (expected 0); refusing wake IRQ arm\n",
-               gPonApid, gOwner.va[gPonApid] & 7u);
+    if (!ponWakeOwned()) {
+        printf("BALDUR Buttons: ambiguous PON IRQ/writer for APID %d, keeping polling only\n", gPonApid);
         return false;
     }
-    if (!armcpu_spi_attach || !armcpu_spi_mask) {
+    if (!armcpu_spi_attach_masked || !armcpu_spi_mask) {
         printf("BALDUR Buttons: ArmCpu SPI attach/mask API unavailable\n");
         return false;
     }
@@ -757,9 +784,32 @@ static bool armWakeLocked() {
         return false;
     }
 
+    // Never take a shared line already asserted by another peripheral or
+    // turn the boot key press into a wake event. The init worker retries.
+    uint8_t rt = 0u;
+    if (spmiObsRead8(gPonApid, kRegRtSts, &rt) != 0 || (rt & kPowerBit) || !wakeLineFree()) {
+        return false;
+    }
+    // stopWakeLocked() masks the pin even on the first arm. Identify the
+    // register layout before that first write, including PON failure paths.
+    // Under gWakeLock, publish once before opening the IRQ gate.
+    if (!gPdcVer) {
+        const uint32_t version = gPdc.va[kPdcVersionOff / 4u];
+        if (!version || version == UINT32_MAX) return false;
+        if (!__atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE)) {
+            const IOReturn rc = armcpu_spi_attach_masked(kSpmi0Intid, buttonsSleepIrq, nullptr);
+            if (rc != kIOReturnSuccess) {
+                printf("BALDUR Buttons: masked SPI %u unavailable rc=0x%x\n", kSpmi0Intid, (unsigned)rc);
+                return false;
+            }
+            __atomic_store_n(&gSleepIrqAttached, 1u, __ATOMIC_RELEASE);
+        }
+        gPdcVer = version;
+        printf("BALDUR Buttons: PDC ver=0x%x before wake IRQ setup\n", version);
+    }
     if (!stopWakeLocked() || gWakeIrq.is_tripped()) return false;
     IOLockLock(lock);
-    const int ponRc = armPonPowerIrqLocked(gPonApid);
+    const int ponRc = wakeLineFree() ? armPonPowerIrqLocked(gPonApid) : -1;
     IOLockUnlock(lock);
     if (ponRc != 0) {
         maskPdcPin1();
@@ -768,7 +818,7 @@ static bool armWakeLocked() {
     }
 
     // Transition to Arming BEFORE enabling PDC/GIC so any storm firing inside the
-    // attach window transitions state -> Tripped and cannot be overwritten by commit_arm().
+    // unmask window transitions state -> Tripped and cannot be overwritten by commit_arm().
     gWakeIrq.begin_arm();
 
     if (!enablePdcPin1()) {
@@ -778,35 +828,15 @@ static bool armWakeLocked() {
     }
 
     gIrqGate.open();
-    IOReturn rc = kIOReturnNotReady;
-    if (__atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE) == 0u) {
-        // Bounded short retry (<= 250 ms); outer BaldurSleep init loop bounds total wait <= 20 s.
-        // Never pretend ownership on kIOReturnExclusiveAccess (foreign driver owns INTID 778).
-        for (unsigned tries = 0u; tries < 5u; ++tries) {
-            rc = armcpu_spi_attach(kSpmi0Intid, false, buttonsSleepIrq, nullptr, nullptr, nullptr);
-            if (rc != kIOReturnNotReady) {
-                break;
-            }
-            IOSleep(50);
-        }
-        if (rc == kIOReturnSuccess) {
-            __atomic_store_n(&gSleepIrqAttached, 1u, __ATOMIC_RELEASE);
-        }
-    } else {
-        rc = armcpu_spi_mask(kSpmi0Intid, false);
-    }
-
-    if (rc != kIOReturnSuccess) {
+    if (armcpu_spi_mask(kSpmi0Intid, false) != kIOReturnSuccess) {
         restoreWakeLocked();
-        printf("BALDUR Buttons: armcpu_spi_attach(%u) failed rc=0x%x%s\n",
-               kSpmi0Intid, (unsigned)rc,
-               rc == kIOReturnExclusiveAccess ? " (exclusive access conflict)" : "");
+        printf("BALDUR Buttons: SPI %u unmask failed\n", kSpmi0Intid);
         return false;
     }
 
     if (!gWakeIrq.commit_arm()) {
         restoreWakeLocked();
-        printf("BALDUR Buttons: wake IRQ storm tripped during attach (intid=%u)\n", kSpmi0Intid);
+        printf("BALDUR Buttons: wake IRQ storm tripped during unmask (intid=%u)\n", kSpmi0Intid);
         return false;
     }
 

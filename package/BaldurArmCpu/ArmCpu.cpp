@@ -1404,7 +1404,7 @@ const OSSymbol *ArmCpu::getCPUName (void)
 
 // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
 static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
-                                   uint32_t *readback, uint64_t *router)
+                                   uint32_t *readback, uint64_t *router, bool masked = false)
 {
   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
@@ -1415,6 +1415,8 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
   }
   if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+  // A wake client must never take an already live firmware route.
+  if (masked && (read32 (gDist, 0x100 + word) & bit)) { return kIOReturnExclusiveAccess; }
   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
   if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
@@ -1422,11 +1424,18 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
   write64 (gDist, 0x6000 + 8 * intid, gBootAffinity);
+  if (masked) {
+    // Check the level route while disabled, before publishing a permanent slot.
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (!(read32 (gDist, 0x80 + word) & bit) || (read32 (gDist, 0x100 + word) & bit) ||
+        (read32 (gDist, cfg) & (1U << shift)) || read64 (gDist, 0x6000 + 8 * intid) != gBootAffinity ||
+        read8 (gDist, 0x400 + intid) != 0xa0) { return kIOReturnIOError; }
+  }
   gSpi[used] = {intid, handler, context, 0};
   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
   __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (gDist, 0x100 + word, bit); // ISENABLER
+  if (!masked) { write32 (gDist, 0x100 + word, bit); } // ISENABLER
   if (readback != nullptr) {
     *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
@@ -1443,6 +1452,16 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   if (lock == nullptr) { return kIOReturnNoResources; }
   IOLockLock (lock);
   IOReturn result = spiAttachUnlocked (intid, edge, handler, context, readback, router);
+  IOLockUnlock (lock); return result;
+}
+
+// Reserve a level SPI without exposing the primary handler to an unprepared PMIC.
+extern "C" IOReturn armcpu_spi_attach_masked (uint32_t intid, void (*handler) (void *), void *context)
+{
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  IOReturn result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr, true);
   IOLockUnlock (lock); return result;
 }
 
