@@ -1725,15 +1725,19 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     if (_state != BaldurDisplayModeStateRecovering || _transitioning) {
         return (_state == BaldurDisplayModeStateNormal);
     }
-    // P1-6: Skip non-synchronous recovery attempts while screen is asleep; wake re-checks immediately.
-    if (!synchronous && _screenAsleep) {
+    CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+    // P1-6 / HDMI-unplug deadlock guard: When Route A (SkyLight) disabled the built-in panel
+    // and the external monitor is unplugged, WindowServer has zero active physical displays and
+    // posts ScreensDidSleep (_screenAsleep = YES). Never defer recovery while the built-in
+    // panel itself is offline/disabled, or the system deadlocks dark with no wakeable display.
+    BOOL builtinOffline = (builtinID != kCGNullDirectDisplay && !CGDisplayIsOnline(builtinID));
+    if (!synchronous && _screenAsleep && !builtinOffline) {
         return NO;
     }
 
     _transitioning = YES;
     _lastRecoveryAttemptMono = monotonicNowSeconds();
 
-    CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
     CGDirectDisplayID externalID = _externalDisplayID;
     float restoreBrt = sanitizeRestoreBrightness(_savedBrightness);
     BOOL builtinOnline = NO;
