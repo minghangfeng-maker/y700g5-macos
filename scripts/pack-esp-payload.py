@@ -46,6 +46,10 @@ ESP_OVERHEAD_MIB = 8
 ESP_MIN_FAT32_4K_MIB = 260  # FAT32 requires >= 65,525 clusters; at 4 KiB/sector * 1 sec/cluster, 260 MiB = ~66,400 clusters
 ESP_MAX_MIB = 1024          # Exact 1.000000 GiB LUN 0 `baldur_esp` partition capacity
 
+VROOTKEY_MAGIC = b"VROOTKEY"
+VROOTKEY_LEN = 395
+VROOTKEY_PLACEHOLDER = VROOTKEY_MAGIC + bytes(VROOTKEY_LEN - len(VROOTKEY_MAGIC))
+
 _M3_PACKER = None
 
 
@@ -197,6 +201,125 @@ def mformat_4k_cmd(img_arg: str, esp_mib: int) -> list[str]:
     ]
 
 
+def _read_maybe_lzma_kernel(path: Path) -> tuple[bytes, bool]:
+    """Read a raw or LZMA-alone kernel image and return (raw_bytes, was_lzma)."""
+    data = path.read_bytes()
+    if len(data) >= 13 and data[0] == 0x5D:
+        return lzma.decompress(data, format=lzma.FORMAT_ALONE), True
+    return data, False
+
+
+def _extract_vroot_slot(raw: bytes, label: str) -> tuple[int, bytes]:
+    idx = raw.find(VROOTKEY_MAGIC)
+    if idx < 0:
+        raise SystemExit(f"ERROR: {label} has no VROOTKEY anchor slot")
+    if raw.find(VROOTKEY_MAGIC, idx + 1) >= 0:
+        raise SystemExit(f"ERROR: {label} has multiple VROOTKEY occurrences; refusing ambiguous patch")
+    if idx + VROOTKEY_LEN > len(raw):
+        raise SystemExit(f"ERROR: {label} has truncated VROOTKEY slot at offset {idx}")
+    return idx, raw[idx : idx + VROOTKEY_LEN]
+
+
+def validate_staged_kernel_macho(kernel_path: Path) -> dict:
+    """Fail-closed gate for every staged *.macho payload before packing into FAT32 ESP.
+
+    Enforces:
+      1. If LZMA-alone compressed (0x5D), header bytes 5..12 MUST carry the exact
+         64-bit little-endian uncompressed size (EDK II LzmaUefiDecompressGetInfo
+         rejects Python's default 0xffffffffffffffff unknown-size sentinel).
+      2. The decompressed kernel MUST NOT carry the inert CI zeroed VROOTKEY
+         placeholder (which causes SourceStorage.cpp:104 panic on boot).
+    """
+    data = kernel_path.read_bytes()
+    is_lzma = len(data) >= 13 and data[0] == 0x5D
+    if is_lzma:
+        if data[5:13] == b"\xff" * 8:
+            raise SystemExit(
+                f"ERROR: {kernel_path.name} has unknown LZMA uncompressed size "
+                f"(0xffffffffffffffff); EDK II DarwinBoot requires the exact 8-byte "
+                f"little-endian uncompressed size in header bytes 5..12"
+            )
+        hdr_uncompressed = struct.unpack_from("<Q", data, 5)[0]
+        try:
+            raw = lzma.decompress(data, format=lzma.FORMAT_ALONE)
+        except lzma.LZMAError as exc:
+            raise SystemExit(f"ERROR: {kernel_path.name} failed LZMA decompression: {exc}") from exc
+        if hdr_uncompressed != len(raw):
+            raise SystemExit(
+                f"ERROR: {kernel_path.name} LZMA header uncompressed size "
+                f"({hdr_uncompressed}) != actual decompressed bytes ({len(raw)})"
+            )
+    else:
+        raw = data
+
+    if VROOTKEY_PLACEHOLDER in raw:
+        raise SystemExit(
+            f"ERROR: {kernel_path.name} contains the inert CI placeholder VROOTKEY "
+            f"(all zeros after 'VROOTKEY'); SourceStorage.cpp:104 will panic at boot! "
+            f"Splice the owner 395-byte public VROOTKEY before packing "
+            f"(pass --vroot-ref <ref_kernel_or_trusted_key.bin> or call "
+            f"splice_vroot_key_and_normalize_lzma)."
+        )
+
+    idx, slot = _extract_vroot_slot(raw, kernel_path.name)
+    return {
+        "name": kernel_path.name,
+        "lzma": is_lzma,
+        "compressed_bytes": len(data),
+        "raw_bytes": len(raw),
+        "vrootkey_offset": idx,
+        "vrootkey_sha256_prefix": hashlib.sha256(slot).hexdigest()[:16],
+    }
+
+
+def splice_vroot_key_and_normalize_lzma(
+    raw_kernel_path: Path,
+    vroot_ref_path: Path,
+    out_path: Path,
+    *,
+    preset: int = 6,
+) -> dict:
+    """Splice a verified 395-byte owner VROOTKEY into a CI kernel and emit EDK II LZMA-alone.
+
+    `vroot_ref_path` may be either a raw 395-byte `trusted-key.bin` or a reference
+    `.macho` / `.macho.lzma` kernel already carrying the owner's public VROOTKEY.
+    Never prints raw key bytes.
+    """
+    ref_bytes = vroot_ref_path.read_bytes()
+    if len(ref_bytes) == VROOTKEY_LEN and ref_bytes.startswith(VROOTKEY_MAGIC):
+        ref_slot = ref_bytes
+    else:
+        ref_raw, _ = _read_maybe_lzma_kernel(vroot_ref_path)
+        _, ref_slot = _extract_vroot_slot(ref_raw, str(vroot_ref_path))
+
+    if ref_slot == VROOTKEY_PLACEHOLDER:
+        raise SystemExit(
+            f"ERROR: vroot reference {vroot_ref_path} itself contains the inert "
+            f"placeholder VROOTKEY; refusing to splice"
+        )
+
+    target_raw, _ = _read_maybe_lzma_kernel(raw_kernel_path)
+    target_idx, _ = _extract_vroot_slot(target_raw, str(raw_kernel_path))
+
+    patched = bytearray(target_raw)
+    patched[target_idx : target_idx + VROOTKEY_LEN] = ref_slot
+    patched_bytes = bytes(patched)
+
+    comp = bytearray(lzma.compress(patched_bytes, format=lzma.FORMAT_ALONE, preset=preset))
+    if len(comp) < 13 or comp[0] != 0x5D:
+        raise SystemExit("ERROR: unexpected LZMA-alone output header")
+    comp[5:13] = struct.pack("<Q", len(patched_bytes))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(bytes(comp))
+    info = validate_staged_kernel_macho(out_path)
+    print(
+        f"[*] Spliced verified VROOTKEY ({info['vrootkey_sha256_prefix']}...) into "
+        f"{out_path.name} (EDK II LZMA: {info['compressed_bytes']} B -> {info['raw_bytes']} B)"
+    )
+    return info
+
+
 def build_fat32_4k_image(
     stage_dir: Path,
     staged_names: list[str],
@@ -205,6 +328,14 @@ def build_fat32_4k_image(
     work_dir: Path,
 ) -> dict:
     """Create and populate a 4 KiB-sector FAT32 ESP image using host tools or Docker."""
+    for dst_name in staged_names:
+        if dst_name.endswith(".macho"):
+            info = validate_staged_kernel_macho(stage_dir / dst_name)
+            print(
+                f"[*] Verified staged kernel {dst_name}: lzma={info['lzma']} "
+                f"raw={info['raw_bytes']} B vrootkey={info['vrootkey_sha256_prefix']}..."
+            )
+
     out_img.parent.mkdir(parents=True, exist_ok=True)
     use_host_mkfs = bool(shutil.which("mkfs.fat") and shutil.which("mmd") and shutil.which("mcopy"))
     use_host_mformat = bool(shutil.which("mformat") and shutil.which("mmd") and shutil.which("mcopy"))
@@ -286,7 +417,13 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        kernel_in = m3.ensure_edk2_lzma_header(required["kernel"], work_dir)
+        kernel_src = required["kernel"]
+        if getattr(args, "vroot_ref", None) is not None:
+            patched_kernel = work_dir / "kernel.macho.vroot-patched.lzma"
+            splice_vroot_key_and_normalize_lzma(kernel_src, args.vroot_ref.resolve(), patched_kernel)
+            kernel_src = patched_kernel
+        kernel_in = m3.ensure_edk2_lzma_header(kernel_src, work_dir)
+        validate_staged_kernel_macho(kernel_in)
         adt_in = m3.ensure_adt_aapl_phandle(required["adt"], work_dir)
         if args.ensure_adt_bluetooth or args.bt_userland_dir is not None:
             adt_in = m3.ensure_adt_bluetooth_node(adt_in, work_dir)
@@ -487,8 +624,9 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
 
 def _build_synthetic_stage_dir(stage_dir: Path) -> None:
     m3 = load_m3_packer()
-    # 1. LZMA-alone kernel containing darwinboot-dram-banks marker
-    raw_kernel = b"\xcf\xfa\xed\xfe" + b"darwinboot-dram-banks" + (b"\x00" * 4096)
+    # 1. LZMA-alone kernel containing darwinboot-dram-banks marker and non-zero synthetic VROOTKEY
+    synth_vroot = VROOTKEY_MAGIC + bytes([(i * 37 + 11) & 0xFF for i in range(VROOTKEY_LEN - len(VROOTKEY_MAGIC))])
+    raw_kernel = b"\xcf\xfa\xed\xfe" + b"darwinboot-dram-banks" + (b"\x00" * 64) + synth_vroot + (b"\x00" * 4096)
     (stage_dir / "kernel.macho.lzma").write_bytes(lzma.compress(raw_kernel, format=lzma.FORMAT_ALONE))
 
     # 2. Minimal valid ADT with /chosen (unique-chip-id), /defaults, /arm-io
@@ -863,13 +1001,82 @@ def run_self_test() -> None:
         (bad_sha / "lib/libunixnu_ids_compat.dylib").write_bytes(bytes(tampered))
         _expect_compat_reject("tampered-sha256", bad_sha)
 
-    print("[+] pack-esp-payload.py --self-test PASSED! (4 KiB FAT32 + ADT + ids/airdrop compat + 3 runtime LaunchDaemons OK)")
+        # 5. Verify fail-closed kernel VROOTKEY + EDK II LZMA header gate (single & multi-boot)
+        ktest_dir = tmp / "kernel_gate"
+        ktest_dir.mkdir()
+        real_vroot = VROOTKEY_MAGIC + bytes([(i * 19 + 7) & 0xFF for i in range(VROOTKEY_LEN - len(VROOTKEY_MAGIC))])
+        ci_raw = b"\xcf\xfa\xed\xfe" + b"darwinboot-dram-banks" + VROOTKEY_PLACEHOLDER + (b"\x00" * 512)
+        ref_raw = b"\xcf\xfa\xed\xfe" + b"darwinboot-dram-banks" + real_vroot + (b"\x00" * 512)
+
+        def _make_edk2_lzma(raw_b: bytes) -> bytes:
+            c = bytearray(lzma.compress(raw_b, format=lzma.FORMAT_ALONE))
+            c[5:13] = struct.pack("<Q", len(raw_b))
+            return bytes(c)
+
+        # 5a. Placeholder VROOTKEY must be rejected (both raw and EDK II LZMA, and via build_fat32_4k_image)
+        ci_lzma = ktest_dir / "m16.macho"
+        ci_lzma.write_bytes(_make_edk2_lzma(ci_raw))
+        try:
+            validate_staged_kernel_macho(ci_lzma)
+            raise AssertionError("placeholder VROOTKEY LZMA unexpectedly accepted")
+        except SystemExit as exc:
+            assert "placeholder VROOTKEY" in str(exc), f"unexpected error: {exc}"
+        try:
+            build_fat32_4k_image(ktest_dir, ["m16.macho"], ktest_dir / "should-not-exist.img", 260, ktest_dir)
+            raise AssertionError("build_fat32_4k_image unexpectedly accepted placeholder VROOTKEY")
+        except SystemExit as exc:
+            assert "placeholder VROOTKEY" in str(exc), f"unexpected error: {exc}"
+        assert not (ktest_dir / "should-not-exist.img").exists()
+
+        # 5b. Unknown LZMA size (0xffffffffffffffff) must be rejected
+        bad_hdr = ktest_dir / "unknown-size.macho"
+        bad_hdr.write_bytes(lzma.compress(ref_raw, format=lzma.FORMAT_ALONE))
+        try:
+            validate_staged_kernel_macho(bad_hdr)
+            raise AssertionError("0xffffffffffffffff LZMA header unexpectedly accepted")
+        except SystemExit as exc:
+            assert "0xffffffffffffffff" in str(exc), f"unexpected error: {exc}"
+
+        # 5c. Mismatched LZMA uncompressed size header must be rejected
+        mismatch_hdr = bytearray(_make_edk2_lzma(ref_raw))
+        mismatch_hdr[5:13] = struct.pack("<Q", len(ref_raw) + 4096)
+        (ktest_dir / "mismatch-size.macho").write_bytes(bytes(mismatch_hdr))
+        try:
+            validate_staged_kernel_macho(ktest_dir / "mismatch-size.macho")
+            raise AssertionError("mismatched LZMA header size unexpectedly accepted")
+        except SystemExit as exc:
+            assert "actual decompressed bytes" in str(exc) or "failed LZMA decompression" in str(exc), f"unexpected error: {exc}"
+
+        # 5d. splice_vroot_key_and_normalize_lzma works from both reference kernel and 395B trusted-key.bin
+        ref_lzma = ktest_dir / "ref.macho"
+        ref_lzma.write_bytes(_make_edk2_lzma(ref_raw))
+        key_bin = ktest_dir / "trusted-key.bin"
+        key_bin.write_bytes(real_vroot)
+
+        out_from_ref = ktest_dir / "patched-from-ref.macho"
+        info1 = splice_vroot_key_and_normalize_lzma(ci_lzma, ref_lzma, out_from_ref)
+        out_from_key = ktest_dir / "patched-from-key.macho"
+        info2 = splice_vroot_key_and_normalize_lzma(ci_lzma, key_bin, out_from_key)
+        assert info1["vrootkey_sha256_prefix"] == info2["vrootkey_sha256_prefix"] == hashlib.sha256(real_vroot).hexdigest()[:16]
+        assert out_from_ref.read_bytes()[5:13] == struct.pack("<Q", len(ci_raw))
+        assert out_from_key.read_bytes()[5:13] == struct.pack("<Q", len(ci_raw))
+
+        # 5e. Refusing placeholder reference
+        try:
+            splice_vroot_key_and_normalize_lzma(ci_lzma, ci_lzma, ktest_dir / "bad-ref-out.macho")
+            raise AssertionError("placeholder reference unexpectedly accepted")
+        except SystemExit as exc:
+            assert "placeholder VROOTKEY" in str(exc), f"unexpected error: {exc}"
+
+    print("[+] pack-esp-payload.py --self-test PASSED! (4 KiB FAT32 + ADT + VROOTKEY/LZMA gate + ids/airdrop compat + 3 runtime LaunchDaemons OK)")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage-dir", type=Path,
                     help="Directory containing decrypted kernel.macho.lzma, .vroot, .trustcache, .gpuaddon, data.dbr, baldur.adt")
+    ap.add_argument("--vroot-ref", type=Path, default=None,
+                    help="Optional reference kernel (.macho/.macho.lzma) or 395-byte trusted-key.bin to splice the owner public VROOTKEY into a CI kernel before packing")
     ap.add_argument("--root-partition", default="unixnu")
     ap.add_argument("--timeout", type=int, default=5)
     ap.add_argument("--esp-mib", type=int, default=256,
