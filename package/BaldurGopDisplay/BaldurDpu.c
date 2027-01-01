@@ -33,6 +33,7 @@ extern void IOSleep(unsigned int milliseconds);
 extern boolean_t preemption_enabled(void);
 extern bool sm8850_apps_smmu_lock(void);
 extern void sm8850_apps_smmu_unlock(void);
+extern uint64_t arm_vm_dp_low(uint64_t *bytes);
 extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                              uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 extern int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
@@ -350,6 +351,55 @@ static struct {
 	int wait_sleep_chan;
 	uint64_t shows, latches, latch_us, latch_max_us, timeouts, faults, maps, map_failures, ubwc_flips;
 } sc;
+
+/* BEGIN_BALDUR_DPU_SMMU_RANGES */
+static bool
+sc_build_init_ranges(uint64_t panel_lo, uint64_t panel_hi,
+                     uint64_t dp_base, uint64_t dp_bytes,
+                     ArmSmmu4KRange out[2], size_t *out_count,
+                     size_t *out_leaf_budget)
+{
+	const ArmSmmu4KRange panel = {
+		panel_lo, panel_lo, panel_hi - panel_lo, ArmSmmu4KRead, 0u, 2u
+	};
+	size_t leaves = (size_t)((panel_hi - panel_lo) / 0x1000u);
+	bool use_dp = false;
+
+	if (dp_base != 0u && dp_bytes != 0u &&
+	    ((dp_base | dp_bytes) & 0xfffu) == 0u &&
+	    dp_base < 0x100000000ull &&
+	    dp_bytes <= 0x100000000ull - dp_base) {
+		const uint64_t dp_end = dp_base + dp_bytes;
+		const uint64_t slot_lo = SC_SLOT_BASE;
+		const uint64_t slot_hi = SC_SLOT_BASE + (uint64_t)SC_SLOTS * SC_SLOT_BYTES;
+		const bool disjoint_slots = (dp_end <= slot_lo || dp_base >= slot_hi);
+		const bool disjoint_panel = (dp_end <= panel_lo || dp_base >= panel_hi);
+		if (disjoint_slots && disjoint_panel) {
+			use_dp = true;
+		}
+	}
+
+	if (use_dp) {
+		const ArmSmmu4KRange dp = {
+			dp_base, dp_base, dp_bytes, ArmSmmu4KRead, 0u, 2u
+		};
+		leaves += (size_t)(dp_bytes / 0x1000u);
+		if (dp_base < panel_lo) {
+			out[0] = dp;
+			out[1] = panel;
+		} else {
+			out[0] = panel;
+			out[1] = dp;
+		}
+		*out_count = 2u;
+	} else {
+		out[0] = panel;
+		*out_count = 1u;
+	}
+	*out_leaf_budget = leaves;
+	return use_dp;
+}
+/* END_BALDUR_DPU_SMMU_RANGES */
 
 static bool dpu_vb_wait_begin(uint32_t *out_seq, uint64_t *out_irqs);
 static void dpu_vb_wait_end(void);
@@ -818,7 +868,10 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	const uint32_t existing_asid = (sc_rd(sc.cb_off + 0x24u) >> 16) & 0xffu;
 	const unsigned asid = (existing_asid >= 192u && existing_asid <= 255u) ? existing_asid : 240u;
 
-	/* 4. Allocate 1 MiB contiguous page-table pool and identity-map panel framebuffer. */
+	/* 4. Allocate 1 MiB contiguous page-table pool and identity-map panel framebuffer
+	 *    plus XNU's wuji-dp-low=1 external DP scanout buffer (0xe0000000..0xe7080000)
+	 *    when reserved, so external DP SSPP DMA_0 fetches translate 1:1 on the shared
+	 *    DPU SMMU context bank without faulting. */
 	if (!sc.tva && kmem_alloc_contig(kernel_map, &sc.tva, SC_TABLE_PAGES * 0x1000u, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		sc.tva = 0;
@@ -829,9 +882,18 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	sc.tpa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)sc.tva));
 	static const uint8_t oas_bits[16] = { 32u, 36u, 40u, 42u, 44u, 48u };
 	const unsigned oas = MIN(((id2 >> 4) & 15u) < 6u ? oas_bits[(id2 >> 4) & 15u] : 32u, 40u);
-	sc.tcfg = (ArmSmmu4KConfig){ 32u, oas, sc.tpa, (size_t)((hi - lo) / 0x1000u) };
-	const ArmSmmu4KRange panel = { lo, lo, hi - lo, ArmSmmu4KRead, 0u, 2u };
-	ArmSmmu4KStatus st = ArmSmmu4KBuild(&sc.tcfg, &panel, 1u, (uint64_t *)sc.tva, SC_TABLE_PAGES, &sc.tables);
+	uint64_t dp_low_bytes = 0u;
+	const uint64_t dp_low_base = arm_vm_dp_low(&dp_low_bytes);
+	ArmSmmu4KRange init_ranges[2];
+	size_t init_count = 0u, init_leaves = 0u;
+	const bool mapped_dp_low = sc_build_init_ranges(lo, hi, dp_low_base, dp_low_bytes,
+	                                                init_ranges, &init_count, &init_leaves);
+	if (dp_low_base != 0u && !mapped_dp_low) {
+		printf("BALDUR DPU: scanout: skipped invalid dp_low %#llx+%#llx\n",
+		       (unsigned long long)dp_low_base, (unsigned long long)dp_low_bytes);
+	}
+	sc.tcfg = (ArmSmmu4KConfig){ 32u, oas, sc.tpa, init_leaves };
+	ArmSmmu4KStatus st = ArmSmmu4KBuild(&sc.tcfg, init_ranges, init_count, (uint64_t *)sc.tva, SC_TABLE_PAGES, &sc.tables);
 	if (st != ArmSmmu4KSuccess) {
 		sm8850_apps_smmu_unlock();
 		printf("BALDUR DPU: scanout: ArmSmmu4KBuild failed (%d)\n", (int)st);
@@ -845,9 +907,12 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 		sm8850_apps_smmu_unlock();
 		return EIO;
 	}
-	printf("BALDUR DPU: scanout init: %u ctl(s) ctl0=%u intf%u %u rects flush=%08x mode=%u panel=%#llx..%#llx bank=%u asid=%u\n",
+	printf("BALDUR DPU: scanout init: %u ctl(s) ctl0=%u intf%u %u rects flush=%08x mode=%u panel=%#llx..%#llx dp_low=%#llx..%#llx tables=%u/%u bank=%u asid=%u\n",
 	       sc.nctls, sc.ctls[0], sc.intf, sc.npipes, sc.ctl_flush[0],
-	       sc.kick ? 1u : (video ? 2u : 0u), (unsigned long long)lo, (unsigned long long)hi, sc.bank, asid);
+	       sc.kick ? 1u : (video ? 2u : 0u), (unsigned long long)lo, (unsigned long long)hi,
+	       (unsigned long long)(mapped_dp_low ? dp_low_base : 0ull),
+	       (unsigned long long)(mapped_dp_low ? (dp_low_base + dp_low_bytes) : 0ull),
+	       sc.tnext, SC_TABLE_PAGES, sc.bank, asid);
 	for (unsigned p = 0; p < sc.npipes; p++) {
 		printf("BALDUR DPU: scanout rect %u: %s ctl=%u rec=%#x addr=%08x (+%u) stride=%08x\n",
 		       p, dpu_sspp[sc.pipes[p].sspp].name, sc.ctls[sc.pipes[p].ctl_idx],
