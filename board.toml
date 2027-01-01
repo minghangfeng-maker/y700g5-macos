@@ -167,6 +167,15 @@ kernel_args = [
   "ml-timeout-interrupt-masked=0",
   "interrupt-masked-debug-mode=0",
 ]
+# macOS 27.3 (26C5035r) signed-text fixups injected into /chosen/text-fixups:
+#   1) QuartzCore framebuffer_pixel_format (8-bit BGRA instead of half-float)
+#   2-3) CoreUI CUICreateDisplayShapeAndComputeCornerRadius (skip Mac17,11 camera island part 9,
+#        eliminating rotated-display [Letterbox] black border and unlocking DPU13 zero-copy scanout)
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
+]
 
 [payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.

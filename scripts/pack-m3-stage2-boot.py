@@ -475,6 +475,112 @@ def ensure_adt_memory_16gb(adt_path: Path, work_dir: Path, kernel_path: Path | N
     return out_adt
 
 
+# Verified macOS 27.3 (26C5035r) /chosen/text-fixups entries (matching UniXNU native-text-fixup.patch):
+#   - dyld_shared_cache_arm64e.03 @ 0x5de1134: QuartzCore framebuffer_pixel_format -> 8-bit BGRA
+#   - dyld_shared_cache_arm64e.03 @ 0x6fcd28c, 0x6fcd7b4: CoreUI CUICreateDisplayShapeAndComputeCornerRadius
+#     suppresses Mac17,11 camera island cutout so 90-deg rotated tablet display is NOT letterboxed to
+#     (43, 122, 1818, 2901), restoring full 1904x3040 edge-to-edge desktop and DPU13 zero-copy scanout.
+BALDUR_MACOS27_DISPLAY_TEXT_FIXUPS: tuple[str, ...] = (
+    "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+    "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+    "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
+)
+
+
+def _validate_text_fixup_entry(entry: str) -> None:
+    parts = entry.split(",")
+    if len(parts) != 4:
+        raise SystemExit(f"ERROR: malformed text-fixup entry (expected 4 comma fields): {entry!r}")
+    name, off_hex, orig_hex, repl_hex = parts
+    if not name or len(name.encode("ascii")) >= 64:
+        raise SystemExit(f"ERROR: invalid text-fixup binary name: {entry!r}")
+    try:
+        off = int(off_hex, 16)
+        orig_b = bytes.fromhex(orig_hex)
+        repl_b = bytes.fromhex(repl_hex)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: invalid hex in text-fixup {entry!r}: {exc}") from exc
+    if not orig_b or len(orig_b) != len(repl_b) or len(orig_b) > 16:
+        raise SystemExit(f"ERROR: invalid patch length in text-fixup {entry!r}")
+    if (off & 0xFFF) + len(orig_b) > 0x1000:
+        raise SystemExit(f"ERROR: text-fixup crosses 4K page boundary: {entry!r}")
+
+
+def ensure_adt_text_fixups(adt_path: Path, work_dir: Path, fixups: tuple[str, ...] | list[str]) -> Path:
+    """Inject NUL-separated /chosen/text-fixups into baldur.adt for XNU cs_text_fixup_init()."""
+    if not fixups:
+        return adt_path
+    if len(fixups) > 32:
+        raise SystemExit(f"ERROR: too many text-fixups ({len(fixups)} > 32)")
+    for entry in fixups:
+        _validate_text_fixup_entry(entry)
+    blob = b"".join(entry.encode("ascii") + b"\x00" for entry in fixups)
+
+    data = adt_path.read_bytes()
+
+    def parse_tree(buf: bytes, off: int) -> tuple[dict, int]:
+        n_props, n_children = struct.unpack_from("<II", buf, off)
+        off += 8
+        props: list[tuple[str, bytes]] = []
+        node_name = ""
+        for _ in range(n_props):
+            pname = buf[off : off + 32].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            plen = struct.unpack_from("<I", buf, off + 32)[0]
+            pval = buf[off + 36 : off + 36 + plen]
+            if pname == "name":
+                node_name = pval.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            props.append((pname, pval))
+            off += 36 + ((plen + 3) & ~3)
+        children: list[dict] = []
+        for _ in range(n_children):
+            child, off = parse_tree(buf, off)
+            children.append(child)
+        return {"name": node_name, "props": props, "children": children}, off
+
+    def serialize_tree(node: dict) -> bytes:
+        props = node["props"]
+        children = node["children"]
+        out = bytearray(struct.pack("<II", len(props), len(children)))
+        for k, v in props:
+            kb = k.encode("utf-8")
+            if len(kb) > 31:
+                raise SystemExit(f"ERROR: ADT property name too long: {k}")
+            out += struct.pack("<32sI", kb, len(v))
+            out += v + bytes(-len(v) % 4)
+        for ch in children:
+            out += serialize_tree(ch)
+        return bytes(out)
+
+    root, end = parse_tree(data, 0)
+    if end != len(data):
+        raise SystemExit(f"ERROR: Malformed ADT {adt_path}: walked {end} != {len(data)}")
+    chosen = next((c for c in root["children"] if c["name"] == "chosen"), None)
+    if chosen is None:
+        raise SystemExit(f"ERROR: /chosen missing in {adt_path}")
+
+    replaced = False
+    for i, (k, existing) in enumerate(chosen["props"]):
+        if k == "text-fixups":
+            if existing == blob:
+                print(f"[*] ADT /chosen/text-fixups already up to date ({len(fixups)} entries, {len(data)} B)")
+                return adt_path
+            chosen["props"][i] = ("text-fixups", blob)
+            replaced = True
+            break
+    if not replaced:
+        chosen["props"].append(("text-fixups", blob))
+
+    rebuilt = serialize_tree(root)
+    _, verify_end = parse_tree(rebuilt, 0)
+    if verify_end != len(rebuilt):
+        raise SystemExit(f"ERROR: text-fixups ADT verification failed: {verify_end} != {len(rebuilt)}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_adt = work_dir / "baldur.fixups.adt"
+    out_adt.write_bytes(rebuilt)
+    print(f"[*] Injected /chosen/text-fixups ({len(fixups)} entries, {len(data)} -> {len(rebuilt)} B)")
+    return out_adt
+
+
 def macho_cdhash_and_pagesize(path: Path) -> tuple[bytes, int]:
     """Compute (20-byte truncated SHA-256 CodeDirectory hash, page_size) of a signed thin arm64e Mach-O."""
     return _load_turnipmetal_module().inspect_macho_signature(path)

@@ -294,6 +294,10 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
             adt_in = m3.ensure_adt_appleid_props(adt_in, work_dir, wifi_mac_str=args.wifi_mac)
         if args.ensure_adt_16gb:
             adt_in = m3.ensure_adt_memory_16gb(adt_in, work_dir, kernel_path=kernel_in)
+        adt_text_fixups: list[str] = []
+        if getattr(args, "adt_display_fixups", False):
+            adt_text_fixups = list(m3.BALDUR_MACOS27_DISPLAY_TEXT_FIXUPS)
+            adt_in = m3.ensure_adt_text_fixups(adt_in, work_dir, adt_text_fixups)
 
         gpuaddon_in = (
             m3.inject_gpu_firmware(
@@ -459,6 +463,7 @@ def stage_and_pack_esp(args: argparse.Namespace, *, work_dir: Path | None = None
             "turnipmetal_verified": turnipmetal_verification,
             "ids_compat_staged": ids_compat_staged,
             "airdrop_compat_staged": airdrop_compat_staged,
+            "adt_text_fixups": adt_text_fixups,
             "runtime_jobs": actual_runtime_jobs,
             "runtime_jobs_staged": actual_runtime_jobs,
             "root_partition": args.root_partition,
@@ -822,6 +827,8 @@ def main() -> None:
     ap.add_argument("--ensure-adt-bluetooth", action="store_true")
     ap.add_argument("--ensure-adt-appleid", action="store_true")
     ap.add_argument("--ensure-adt-16gb", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--adt-display-fixups", action=argparse.BooleanOptionalAction, default=False,
+                    help="Inject verified 26C5035r QuartzCore/CoreUI /chosen/text-fixups into ADT (removes rotated camera-island letterbox border and unlocks DPU13 zero-copy)")
     ap.add_argument("--wifi-mac", default="fa:d4:2b:db:d1:91")
     ap.add_argument("--out", type=Path, default=ROOT / "out" / "esp" / "baldur_esp.img")
     ap.add_argument("--dry-run-manifest", action="store_true",

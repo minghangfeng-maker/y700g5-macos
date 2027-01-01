@@ -56,6 +56,11 @@ volatile uint32_t gCpuLiveUtilPct[2]  = { 0u, 0u };
 volatile int32_t  gCpuLiveTempDeci[2] = { -1000, -1000 };
 volatile uint32_t gPanelHwHz          = 0u;
 volatile uint32_t gPowerProfile       = 0u;  // 0=balanced (default), 1=performance, 2=powersave
+volatile uint32_t gCpuDiagStage       = 0u;
+volatile int32_t  gCpuDiagRc          = 0;
+volatile uint32_t gCpuDiagPerfVer     = 0u;
+volatile uint32_t gCpuDiagFlags[2]    = { 0u, 0u };
+volatile uint32_t gCpuDiagOpps[2]     = { 0u, 0u };
 
 struct CpuTelemetrySnapshot {
     uint32_t seq;
@@ -115,7 +120,7 @@ constexpr uint32_t kProfilePowersave   = 2u;
 // BEGIN_BALDUR_CPUFREQ_PURE_HELPERS
 constexpr uint32_t kDefaultBootBoostMs = 4000u;
 constexpr uint32_t kMaxBootBoostMs     = 30000u;
-constexpr unsigned kMaxDescribePages   = 16u;
+constexpr unsigned kMaxDescribePages   = 64u;
 constexpr unsigned kMaxDescribeRxWords = 24u;
 constexpr unsigned kMaxOpps            = 64u;
 constexpr uint32_t kScmiPerfV2         = 0x20000u;
@@ -910,8 +915,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
     probePanelHwRefresh();
 
     ScmiCtx ctx;
+    __atomic_store_n(&gCpuDiagStage, 1u, __ATOMIC_RELEASE);
     if (!mapWin(ctx.sram, kPdpSramBase, kPdpSramSize) ||
         !mapWin(ctx.txMbox, kPdpTxMboxBase, kPdpTxMboxSize)) {
+        __atomic_store_n(&gCpuDiagRc, -12, __ATOMIC_RELEASE);
         printf("BALDUR CpuFreq: MMIO map failed\n");
         thread_terminate(current_thread());
         return;
@@ -921,6 +928,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
     printf("BALDUR CpuFreq: SM8850P PDP-SCMI probe mode=%u cap=%uMHz shmem_st=0x%08x\n",
            mode, capMHz, initSt);
 
+    __atomic_store_n(&gCpuDiagStage, 2u, __ATOMIC_RELEASE);
     uint32_t rx[20] = {};
     unsigned rxN = 0;
     int rc = scmiXfer(ctx, kProtoBase, kMsgVersion, nullptr, 0, rx, 20, &rxN);
@@ -930,6 +938,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
         rc = scmiXfer(ctx, kProtoBase, kMsgVersion, nullptr, 0, rx, 20, &rxN);
     }
     if (rc != 0) {
+        __atomic_store_n(&gCpuDiagRc, rc, __ATOMIC_RELEASE);
         printf("BALDUR CpuFreq: PDP-SCMI BASE_VERSION failed rc=%d (st=0x%08x)\n",
                rc, rd32(ctx.sram.va + kPdpTxShmemOff + 0x04));
         thread_terminate(current_thread());
@@ -937,9 +946,11 @@ void cpufreqWorker(void *arg, wait_result_t) {
     }
     const uint32_t baseVer = rxN >= 1 ? rx[0] : 0;
 
+    __atomic_store_n(&gCpuDiagStage, 3u, __ATOMIC_RELEASE);
     uint32_t perfVer = 0, perfAttr = 0;
     const bool perfVerOk = (scmiXfer(ctx, kProtoPerf, kMsgVersion, nullptr, 0, rx, 20, &rxN) == 0 && rxN >= 1u);
     if (perfVerOk) perfVer = rx[0];
+    __atomic_store_n(&gCpuDiagPerfVer, perfVer, __ATOMIC_RELEASE);
     const bool scmiPerfWriteBlocked = !perfVerOk || (perfVer < kScmiPerfV2);
     rc = scmiXfer(ctx, kProtoPerf, kMsgAttributes, nullptr, 0, rx, 20, &rxN);
     if (rc == 0 && rxN >= 1) perfAttr = rx[0];
@@ -1119,6 +1130,13 @@ void cpufreqWorker(void *arg, wait_result_t) {
             domOppCount[d] = 0u;
             domValid[d] = false;
             domWriteDisabled[d] = true;
+        }
+
+        __atomic_store_n(&gCpuDiagStage, 4u + d, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCpuDiagFlags[d], domFlags, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCpuDiagOpps[d], domOppCount[d], __ATOMIC_RELEASE);
+        if (!domValid[d]) {
+            __atomic_store_n(&gCpuDiagRc, desc.malformed ? -74 : (desc.failed ? -5 : -22), __ATOMIC_RELEASE);
         }
 
         printf("BALDUR CpuFreq: dom%u '%s' ver=0x%x flags=0x%x idx=%u opps=%u complete=%u max=%u(%uMHz) sust=%u(%uMHz) target=%u(%uMHz) mult=%u cur=%u(%uMHz)%s\n",
@@ -1682,13 +1700,32 @@ static int baldur_power_profile_sysctl(struct sysctl_oid *, void *, int, struct 
 static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) return EPERM;
     const CpuTelemetrySnapshot snap = readCpuSnap();
-    char text[224];
-    int n = snprintf(text, sizeof(text),
+    const uint32_t diagStage = __atomic_load_n(&gCpuDiagStage, __ATOMIC_ACQUIRE);
+    const int32_t  diagRc    = __atomic_load_n(&gCpuDiagRc, __ATOMIC_ACQUIRE);
+    const uint32_t diagVer   = __atomic_load_n(&gCpuDiagPerfVer, __ATOMIC_ACQUIRE);
+    const uint32_t diagF0    = __atomic_load_n(&gCpuDiagFlags[0], __ATOMIC_ACQUIRE);
+    const uint32_t diagF1    = __atomic_load_n(&gCpuDiagFlags[1], __ATOMIC_ACQUIRE);
+    const uint32_t diagO0    = __atomic_load_n(&gCpuDiagOpps[0], __ATOMIC_ACQUIRE);
+    const uint32_t diagO1    = __atomic_load_n(&gCpuDiagOpps[1], __ATOMIC_ACQUIRE);
+    char text[320];
+    int n;
+    if (snap.ready) {
+        n = snprintf(text, sizeof(text),
                      "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
-                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u\n",
+                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u opps=%u/%u ver=0x%x\n",
                      snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
                      snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
-                     snap.profile, snap.panelHz, snap.ready);
+                     snap.profile, snap.panelHz, snap.ready, diagO0, diagO1, diagVer);
+    } else {
+        n = snprintf(text, sizeof(text),
+                     "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
+                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u "
+                     "stage=%u rc=%d ver=0x%x f=0x%x/0x%x opps=%u/%u\n",
+                     snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
+                     snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
+                     snap.profile, snap.panelHz, snap.ready,
+                     diagStage, diagRc, diagVer, diagF0, diagF1, diagO0, diagO1);
+    }
     if (n < 0) {
         text[0] = '\0';
         n = 0;
