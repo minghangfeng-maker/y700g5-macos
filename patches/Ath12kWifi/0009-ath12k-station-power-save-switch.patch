@@ -11,7 +11,7 @@ the vendor's driver, which sends it again each time power save goes on.
 diff --git a/mac.c b/mac.c
 --- a/mac.c
 +++ b/mac.c
-@@ -2009,8 +2009,11 @@
+@@ -2008,8 +2008,11 @@
  	arg->vdev_id = arvif->vdev_id;
  	arg->peer_associd = aid;
  	arg->auth_flag = true;
@@ -25,16 +25,55 @@ diff --git a/mac.c b/mac.c
  	arg->peer_nss = 1;
  
  	bss_conf = ath12k_mac_get_link_bss_conf(arvif);
-@@ -4483,6 +4486,65 @@
- 			    psmode, arvif->vdev_id, ret);
+@@ -4427,7 +4430,7 @@
  }
+ EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);
  
+-static void ath12k_mac_vif_setup_ps(struct ath12k_link_vif *arvif)
++static int ath12k_mac_vif_setup_ps(struct ath12k_link_vif *arvif)
+ {
+ 	struct ath12k *ar = arvif->ar;
+ 	struct ieee80211_vif *vif = arvif->ahvif->vif;
+@@ -4442,7 +4445,7 @@
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+ 	if (vif->type != NL80211_IFTYPE_STATION)
+-		return;
++		return -EINVAL;
+ 
+ 	enable_ps = arvif->ahvif->ps;
+ 	if (enable_ps) {
+@@ -4455,7 +4458,7 @@
+ 			if (!info) {
+ 				ath12k_warn(ar->ab, "unable to access bss link conf in setup ps for vif %pM link %u\n",
+ 					    vif->addr, arvif->link_id);
+-				return;
++				return -ENOENT;
+ 			}
+ 
+ 			/* firmware doesn't like 0 */
+@@ -4467,7 +4470,7 @@
+ 		if (ret) {
+ 			ath12k_warn(ar->ab, "failed to set inactivity time for vdev %d: %i\n",
+ 				    arvif->vdev_id, ret);
+-			return;
++			return ret;
+ 		}
+ 	} else {
+ 		psmode = WMI_STA_PS_MODE_DISABLED;
+@@ -4480,6 +4483,73 @@
+ 	if (ret)
+ 		ath12k_warn(ar->ab, "failed to set sta power save mode %d for vdev %d: %d\n",
+ 			    psmode, arvif->vdev_id, ret);
++	return ret;
++}
++
 +static struct ieee80211_hw *nw_ps_hw;
 +int nw_ath12k_power_save(u32 how);
 +
 +/* The board's switch for the firmware's station power save, which the
 + * mac80211 above never asks for: on while the display is off. Wireless
-+ * worker only, takes the wiphy lock. Returns the number of stations set.
++ * worker only, takes the wiphy lock. Returns stations submitted or the first error.
 + * A join makes the station anew, without it: the board asks again then.
 + *
 + * how: bit 1 on. Bits 16 to 23 the listen interval in beacons, 0 as 1, sent
@@ -51,7 +90,7 @@ diff --git a/mac.c b/mac.c
 +	struct ieee80211_hw *hw = nw_ps_hw;
 +	struct ath12k_link_vif *arvif;
 +	struct ath12k *ar;
-+	int i, n = 0;
++	int i, n = 0, ret = 0;
 +
 +	if (!hw)
 +		return -ENODEV;
@@ -65,33 +104,38 @@ diff --git a/mac.c b/mac.c
 +			    arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA ||
 +			    arvif->ahvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE)
 +				continue;
++			bool old_ps = arvif->ahvif->ps;
 +			arvif->ahvif->ps = on;
 +			if (on && (opm || opm_sent))
-+				ath12k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
++				ret = ath12k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
 +							    6 /* WMI_STA_PS_ENABLE_OPM */,
 +							    (opm ?: 2) - 1);
-+			ath12k_mac_vif_setup_ps(arvif);
-+			if (on)
-+				ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
++			if (!ret)
++				ret = ath12k_mac_vif_setup_ps(arvif);
++			if (!ret && on)
++				ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
 +							      WMI_VDEV_PARAM_LISTEN_INTERVAL,
 +							      how >> 16 & 0xff ?: 1);
-+			if (on && policy)
-+				ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
++			if (!ret && on && policy)
++				ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
 +							      WMI_VDEV_PARAM_DTIM_POLICY,
 +							      policy);
++			if (ret) {
++				arvif->ahvif->ps = old_ps;
++				goto out;
++			}
 +			n++;
 +		}
 +	}
++out:
 +	wiphy_unlock(hw->wiphy);
-+	if (n && on)
++	if (!ret && n && on)
 +		opm_sent = opm;
-+	return n;
-+}
-+
++	return ret ? (ret < 0 ? ret : -EIO) : n;
+ }
+ 
  static bool ath12k_mac_supports_tpc(struct ath12k *ar, struct ath12k_vif *ahvif,
- 				    const struct cfg80211_chan_def *chandef)
- {
-@@ -14448,6 +14510,7 @@
+@@ -14405,6 +14475,7 @@
  	struct ath12k *ar;
  	int i;
  
@@ -99,7 +143,7 @@ diff --git a/mac.c b/mac.c
  	for_each_ar(ah, ar, i) {
  		cancel_work_sync(&ar->regd_channel_update_work);
  		cancel_work_sync(&ar->regd_update_work);
-@@ -14787,6 +14850,7 @@
+@@ -14739,6 +14810,7 @@
  		ath12k_debugfs_register(ar);
  	}
  

@@ -96,8 +96,12 @@ volatile uint32_t gMsiSameRun = 0;
 volatile uint64_t gMsiWinStartMs = 0;
 volatile uint32_t gMsiWinIrqs = 0;
 volatile uint32_t gMsiWinConsumed = 0;
-bool gMsiChecked = false;
-uint64_t gMsiAttachedAt = 0;
+volatile int32_t gMsiAttachRc = -1;
+volatile uint32_t gMsiReadback = 0;
+volatile uint32_t gMsiHwStatus = 0;
+volatile uint32_t gMsiParfStatus = 0;
+volatile uint32_t gMsiParfMask = 0;
+volatile uint32_t gMsiTrustRevokes = 0;
 uint64_t gHealthAt = 0;
 
 volatile uint64_t gPollTicks = 0;
@@ -105,7 +109,7 @@ volatile uint64_t gDmaAllocations = 0;
 volatile uint64_t gLastActivityMs = 0;
 volatile uint32_t gPsMode = 0u;      /* baldur-wifi-ps: 0=off (default: reliable SSH/ARP on dark screen), 1=auto, 2=always on STA_UP */
 volatile uint32_t gPsNetHint = 0u;   /* Apple80211 kPowerSave hint (0..2) */
-volatile uint32_t gPsActive = 0u;    /* 1 when firmware STA power-save is currently applied */
+volatile uint32_t gPsActive = 0u;    /* last successful STA PS WMI submission, no firmware acknowledgement */
 volatile int32_t gPsStations = 0;
 volatile uint32_t gPsFailures = 0u;
 volatile int32_t gPsLastRc = 0;
@@ -133,6 +137,11 @@ struct WifiSnapshot {
     uint32_t msiIrqs;
     uint32_t msiBits;
     uint32_t msiStorms;
+    uint32_t msiReadback;
+    uint32_t msiHwStatus;
+    uint32_t msiParfMask;
+    uint32_t msiTrustRevokes;
+    int32_t msiAttachRc;
     uint32_t psMode;
     uint32_t psActive;
     uint32_t psFailures;
@@ -197,6 +206,11 @@ void publishSnapshot(uint32_t staState, uint32_t bssCount)
     s.msiIrqs = __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED);
     s.msiBits = __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED);
     s.msiStorms = __atomic_load_n(&gMsiStorms, __ATOMIC_RELAXED);
+    s.msiAttachRc = __atomic_load_n(&gMsiAttachRc, __ATOMIC_RELAXED);
+    s.msiReadback = __atomic_load_n(&gMsiReadback, __ATOMIC_RELAXED);
+    s.msiHwStatus = __atomic_load_n(&gMsiHwStatus, __ATOMIC_RELAXED);
+    s.msiParfMask = __atomic_load_n(&gMsiParfMask, __ATOMIC_RELAXED);
+    s.msiTrustRevokes = __atomic_load_n(&gMsiTrustRevokes, __ATOMIC_RELAXED);
     s.psMode = __atomic_load_n(&gPsMode, __ATOMIC_RELAXED);
     s.psActive = __atomic_load_n(&gPsActive, __ATOMIC_RELAXED);
     s.psFailures = __atomic_load_n(&gPsFailures, __ATOMIC_RELAXED);
@@ -288,10 +302,17 @@ void msiDisableHw(void)
     __atomic_store_n(&gMsiAttached, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gMsiTrusted, 0u, __ATOMIC_RELEASE);
     if (gDbi && baldur_wifi_hw_dbi_ok()) {
+        (void)baldur_wifi_hw_msi_parf_enable(0);
         gDbi[kMsiEnable0 / 4u] = 0u;
         gDbi[kMsiMask0 / 4u] = 0xffffffffu;
         gDbi[kMsiStatus0 / 4u] = 0xffffffffu;
+        (void)gDbi[kMsiStatus0 / 4u];
         __asm__ volatile("dsb sy" ::: "memory");
+        uint32_t parfSt = 0u, parfMk = 0u;
+        if (baldur_wifi_hw_msi_parf_diag(&parfSt, &parfMk) == 0) {
+            __atomic_store_n(&gMsiParfStatus, parfSt, __ATOMIC_RELAXED);
+            __atomic_store_n(&gMsiParfMask, parfMk, __ATOMIC_RELAXED);
+        }
     }
     /* Only mask GIC SPI 141 (INTID 173) if Wi-Fi actually attached and owns it. */
     if (__atomic_load_n(&gMsiSpiOwned, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
@@ -299,14 +320,14 @@ void msiDisableHw(void)
     }
 }
 
-/* Single atomic hardware teardown owner: guarantees DMA/MSI/SMMU/PERST isolation runs at most once. */
-void wifiStopHardwareOnce(bool assertReset, bool emergency, const char *reason)
+/* Admission and close share one atomic word. An already dispatched ISR that
+ * arrives after close cannot touch DBI. Never hold a reference across SPI attach. */
+constexpr uint32_t kMsiClosed = 1u << 31;
+constexpr uint32_t kMsiDeferred = 1u << 30;
+volatile uint32_t gMsiGate = 0u;
+
+void wifiFinishStop(bool assertReset, bool emergency, const char *reason)
 {
-    uint32_t expected = 0u;
-    if (!__atomic_compare_exchange_n(&gHwTeardownOwner, &expected, 1u,
-                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return;
-    }
     msiDisableHw();
     if (__atomic_load_n(&gHwTouched, __ATOMIC_ACQUIRE)) {
         const int err = baldur_wifi_hw_quiesce_ex(assertReset ? 1 : 0, emergency ? 1 : 0);
@@ -316,6 +337,46 @@ void wifiStopHardwareOnce(bool assertReset, bool emergency, const char *reason)
         }
     }
     __atomic_store_n(&gHwTeardownOwner, emergency ? 3u : 2u, __ATOMIC_RELEASE);
+}
+
+struct MsiAccess {
+    bool held = false;
+    MsiAccess() {
+        uint32_t v = __atomic_load_n(&gMsiGate, __ATOMIC_ACQUIRE);
+        while (!(v & kMsiClosed)) {
+            if (__atomic_compare_exchange_n(&gMsiGate, &v, v + 1u, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                held = true;
+                break;
+            }
+        }
+    }
+    ~MsiAccess() {
+        if (held && __atomic_fetch_sub(&gMsiGate, 1u, __ATOMIC_ACQ_REL) ==
+                        (kMsiClosed | kMsiDeferred | 1u))
+            wifiFinishStop(true, true, "deferred MSI drain");
+    }
+};
+
+void wifiStopHardwareOnce(bool assertReset, bool emergency, const char *reason)
+{
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gHwTeardownOwner, &expected, 1u,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    __atomic_fetch_or(&gMsiGate, kMsiClosed, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gMsiSpiOwned, __ATOMIC_ACQUIRE) && armcpu_spi_mask)
+        (void)armcpu_spi_mask(32u + kMsiSpi, true);
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if (__atomic_load_n(&gMsiGate, __ATOMIC_ACQUIRE) == kMsiClosed) {
+            wifiFinishStop(assertReset, emergency, reason);
+            return;
+        }
+        IODelay(1);
+    }
+    /* A preempted reader may share our CPU. Hand emergency teardown to the
+     * last reader instead of cutting its clocks or spinning indefinitely. */
+    if (__atomic_fetch_or(&gMsiGate, kMsiDeferred, __ATOMIC_ACQ_REL) == kMsiClosed)
+        wifiFinishStop(assertReset, emergency, reason);
 }
 
 void wifiFaultTerminate(const char *reason)
@@ -352,7 +413,13 @@ void boardHealth(void)
 
 void pPoll(void)
 {
-    nw_wifi_irq_mode(msiTrusted() ? 1 : 0);
+    /* lx_pump samples polling immediately after this callback. Force one
+     * full dispatch per second even if only RX lost its interrupt. */
+    static uint64_t nextSweepMs = 0;
+    const uint64_t now = pNowMs();
+    const bool sweep = now >= nextSweepMs;
+    if (sweep) nextSweepMs = now + 1000ull;
+    nw_wifi_irq_mode(msiTrusted() && !sweep ? 1 : 0);
     const uint32_t pending = __atomic_exchange_n(&gMsiPending, 0u, __ATOMIC_ACQ_REL);
     if (pending) {
         __atomic_fetch_add(&gMsiConsumed, 1u, __ATOMIC_RELEASE);
@@ -617,6 +684,196 @@ int pMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data)
     return 0;
 }
 
+/* ---- Pure MSI trust, idle polling backoff, and STA power-save policy helpers ---- */
+/* --- BEGIN PURE WIFI MSI/POWER POLICY HELPERS --- */
+constexpr uint64_t kMsiConfirmTimeoutMs = 10000ull;
+constexpr uint64_t kMsiStallRevokeMs    = 3000ull;
+constexpr uint32_t kMsiStormSameLimit   = 2000u;
+constexpr uint32_t kMsiStormWinLimit    = 4000u;
+constexpr uint64_t kMsiStormWinMs       = 100ull;
+constexpr uint32_t kMsiStormEmptyLimit  = 2000u;
+
+enum MsiTrustAction : uint32_t {
+    kMsiActionNone = 0u,
+    kMsiActionConfirmed = 1u,
+    kMsiActionTimeoutDisable = 2u,
+    kMsiActionRevoked = 3u,
+    kMsiActionRestored = 4u,
+};
+
+struct MsiTrustTracker {
+    bool checked = false;
+    bool trusted = false;
+    uint64_t attachedAtMs = 0ull;
+    uint32_t prevIrqCount = 0u;
+    uint64_t stallSinceMs = 0ull;
+    uint64_t lastDemandMs = 0ull;
+};
+
+MsiTrustAction msiTrustEvaluate(MsiTrustTracker &st,
+                                bool attached,
+                                uint64_t nowMs,
+                                uint32_t bits,
+                                uint32_t irqCount,
+                                uint32_t consumed,
+                                uint32_t staState,
+                                bool teardownPending,
+                                bool stepBusy)
+{
+    if (!attached) {
+        st.trusted = false;
+        st.stallSinceMs = 0ull;
+        return kMsiActionNone;
+    }
+    if (!st.checked) {
+        if (bits != 0u && irqCount != 0u && consumed != 0u) {
+            st.checked = true;
+            st.trusted = true;
+            st.prevIrqCount = irqCount;
+            st.stallSinceMs = 0ull;
+            return kMsiActionConfirmed;
+        }
+        if (nowMs < st.attachedAtMs + kMsiConfirmTimeoutMs) {
+            return kMsiActionNone;
+        }
+        st.checked = true;
+        st.trusted = false;
+        st.stallSinceMs = 0ull;
+        return kMsiActionTimeoutDisable;
+    }
+
+    if (irqCount != st.prevIrqCount) {
+        st.prevIrqCount = irqCount;
+        st.stallSinceMs = 0ull;
+        if (!st.trusted && bits != 0u && consumed != 0u) {
+            st.trusted = true;
+            return kMsiActionRestored;
+        }
+        return kMsiActionNone;
+    }
+
+    if (st.trusted) {
+        /* Only require timely IRQ progress when the state machine or workqueue is actively
+         * expecting hardware completions (never during quiet idle or post-scan dwell). */
+        const bool transient =
+            (staState != NW_STA_OFF && staState != NW_STA_IDLE && staState != NW_STA_UP);
+        if (transient || teardownPending || stepBusy) {
+            if (nowMs > st.lastDemandMs + 2000ull) st.stallSinceMs = 0ull;
+            st.lastDemandMs = nowMs;
+            if (st.stallSinceMs == 0ull) {
+                st.stallSinceMs = nowMs;
+            } else if (nowMs >= st.stallSinceMs + kMsiStallRevokeMs) {
+                st.trusted = false;
+                st.stallSinceMs = 0ull;
+                return kMsiActionRevoked;
+            }
+        } else if (nowMs > st.lastDemandMs + 2000ull) {
+            st.stallSinceMs = 0ull;
+        }
+    }
+    return kMsiActionNone;
+}
+
+/* Computes the upper-bound worker sleep (ms) when nw_wifi_step() returned idle (!busy).
+ * In trusted MSI mode, inbound RX/ARP/SSH wakes via GIC SPI 141 and TX/control wakes via
+ * baldur_wifi_runtime_wake(), so idle sleep can safely extend to 500-1000 ms (bounded by
+ * Ath12kWifi's next internal timer). In polling fallback mode, backoff is gentle on STA_UP
+ * (4/8/16 ms) and snaps back to 1 ms on the very first RX/TX frame. */
+unsigned wifiComputeIdleSleepCapMs(bool msiIsTrusted,
+                                   bool radioReady,
+                                   uint32_t staState,
+                                   bool scanOrAssocActive,
+                                   bool displayOff,
+                                   uint64_t idleMs)
+{
+    if (msiIsTrusted) {
+        if (!radioReady || scanOrAssocActive) return 20u;
+        if (staState == NW_STA_OFF || staState == NW_STA_IDLE) {
+            return (idleMs >= 2000ull) ? 1000u : 100u;
+        }
+        if (idleMs >= 15000ull || (displayOff && idleMs >= 5000ull)) return 1000u;
+        if (idleMs >= 2000ull) return 500u;
+        return 100u;
+    }
+
+    if (!radioReady || scanOrAssocActive || idleMs < 2000ull) return 1u;
+    if (staState == NW_STA_OFF || staState == NW_STA_IDLE) {
+        if (displayOff && idleMs >= 30000ull) return 50u;
+        if (idleMs >= 30000ull) return 20u;
+        return 10u;
+    }
+    if (staState == NW_STA_UP) {
+        if (displayOff && idleMs >= 10000ull) return 16u;
+        if (idleMs >= 30000ull) return 8u;
+        if (idleMs >= 5000ull) return 4u;
+    }
+    return 1u;
+}
+
+struct WifiPsTracker {
+    bool applied = false;
+    bool uncertain = false;
+    bool failedTarget = false;
+    uint64_t changedAtMs = 0ull;
+    uint64_t retryAtMs = 0ull;
+    uint32_t backoffMs = 2000u;
+};
+
+void wifiPsReset(WifiPsTracker &ps)
+{
+    ps.applied = false;
+    ps.uncertain = false;
+    ps.failedTarget = false;
+    ps.changedAtMs = 0ull;
+    ps.retryAtMs = 0ull;
+    ps.backoffMs = 2000u;
+}
+
+bool wifiComputeWantPs(uint32_t psMode, uint32_t psHint, bool displayOff, uint64_t idleMs)
+{
+    if (psMode == 2u) return true;
+    if (psMode == 1u) {
+        /* Require >=5s traffic idle even when displayOff so active SSH/ARP/TCP wakes STA PS cleanly. */
+        const bool linkIdle = (idleMs >= 5000ull);
+        return linkIdle && (displayOff || (psHint != 0u) || (idleMs >= 15000ull));
+    }
+    return false;
+}
+
+bool wifiPsShouldApply(const WifiPsTracker &ps, uint32_t psMode, bool wantPs, uint64_t nowMs)
+{
+    if (ps.uncertain) return wantPs != ps.failedTarget || nowMs >= ps.retryAtMs;
+    if (wantPs == ps.applied) return false;
+    if (nowMs < ps.retryAtMs) return false;
+    /* Separate failure backoff (retryAtMs) from post-success hysteresis (changedAtMs)
+     * so waking (!wantPs) or disabling (psMode==0) exits STA PS immediately without a 2s stall. */
+    const bool hysteresisOk =
+        (ps.changedAtMs == 0ull) || (nowMs >= ps.changedAtMs + 2000ull) ||
+        (psMode == 0u) || !wantPs;
+    return hysteresisOk;
+}
+
+void wifiPsRecordResult(WifiPsTracker &ps, bool wantPs, int nsta, uint64_t nowMs)
+{
+    if (nsta > 0) {
+        ps.uncertain = false;
+        ps.applied = wantPs;
+        ps.changedAtMs = nowMs;
+        ps.retryAtMs = 0ull;
+        ps.backoffMs = 2000u;
+    } else {
+        ps.uncertain = true;
+        ps.failedTarget = wantPs;
+        ps.retryAtMs = nowMs + ps.backoffMs;
+        if (ps.backoffMs < 30000u) {
+            ps.backoffMs = (ps.backoffMs * 2u > 30000u) ? 30000u : (ps.backoffMs * 2u);
+        }
+    }
+}
+/* --- END PURE WIFI MSI/POWER POLICY HELPERS --- */
+
+MsiTrustTracker gMsiTrust = {};
+
 /* ---- DesignWare PCIe0 iMSI on GIC SPI 141 ---- */
 
 void msiTripStorm(void)
@@ -625,6 +882,7 @@ void msiTripStorm(void)
         gDbi[kMsiEnable0 / 4u] = 0u;
         gDbi[kMsiMask0 / 4u] = 0xffffffffu;
         gDbi[kMsiStatus0 / 4u] = 0xffffffffu;
+        (void)gDbi[kMsiStatus0 / 4u];
         __asm__ volatile("dsb sy" ::: "memory");
     }
     if (__atomic_load_n(&gMsiSpiOwned, __ATOMIC_ACQUIRE) && armcpu_spi_mask) {
@@ -637,12 +895,15 @@ void msiTripStorm(void)
 
 void msiIrq(void *)
 {
+    MsiAccess access;
+    if (!access.held) return;
     if (!gDbi || !__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE)) return;
     const uint32_t status = gDbi[kMsiStatus0 / 4u];
     const uint32_t consumed = __atomic_load_n(&gMsiConsumed, __ATOMIC_ACQUIRE);
     const uint64_t nowMs = pNowMs();
     if (status) {
         gDbi[kMsiStatus0 / 4u] = status;
+        (void)gDbi[kMsiStatus0 / 4u]; /* drain posted W1C so level line drops before GIC EOI */
         __asm__ volatile("dsb sy" ::: "memory");
         __atomic_fetch_add(&gMsiCount, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_or(&gMsiBits, status, __ATOMIC_RELEASE);
@@ -663,7 +924,7 @@ void msiIrq(void *)
         const uint64_t winStart = __atomic_load_n(&gMsiWinStartMs, __ATOMIC_RELAXED);
         uint32_t winIrqs = 1u;
         uint32_t winCons = consumed;
-        if (nowMs >= winStart + 100ull) {
+        if (nowMs >= winStart + kMsiStormWinMs) {
             __atomic_store_n(&gMsiWinStartMs, nowMs, __ATOMIC_RELAXED);
             __atomic_store_n(&gMsiWinIrqs, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gMsiWinConsumed, consumed, __ATOMIC_RELAXED);
@@ -671,12 +932,12 @@ void msiIrq(void *)
             winIrqs = __atomic_add_fetch(&gMsiWinIrqs, 1u, __ATOMIC_RELAXED);
             winCons = __atomic_load_n(&gMsiWinConsumed, __ATOMIC_RELAXED);
         }
-        if (sameRun > 2000u || (winIrqs > 4000u && consumed == winCons)) {
+        if (sameRun > kMsiStormSameLimit || (winIrqs > kMsiStormWinLimit && consumed == winCons)) {
             msiTripStorm();
         }
     } else {
         const uint32_t empty = __atomic_add_fetch(&gMsiEmpty, 1u, __ATOMIC_RELAXED);
-        if (empty > 2000u) {
+        if (empty > kMsiStormEmptyLimit) {
             msiTripStorm();
         }
     }
@@ -688,10 +949,43 @@ int msiAttach(void)
 {
     uint32_t wantMsi = 1u;
     (void)PE_parse_boot_argn("baldur-wifi-msi", &wantMsi, sizeof(wantMsi));
-    if (!wantMsi || !armcpu_spi_attach || !gDbi || !baldur_wifi_hw_dbi_ok()) return -78;
+    bool dbiReady = false;
+    {
+        MsiAccess probe;
+        dbiReady = probe.held && gDbi && baldur_wifi_hw_dbi_ok();
+    }
+    if (!wantMsi || !armcpu_spi_attach || !armcpu_spi_mask || !dbiReady) {
+        const int skipRc = !wantMsi ? -78 : (!armcpu_spi_attach || !armcpu_spi_mask ? -79 : -19);
+        __atomic_store_n(&gMsiAttachRc, skipRc, __ATOMIC_RELEASE);
+        printf("[BALDUR-WIFI] iMSI SPI %u skipped (rc=%d want=%u api=%u dbi=%u)\n",
+               kMsiSpi, skipRc, wantMsi, armcpu_spi_attach ? 1u : 0u,
+               dbiReady ? 1u : 0u);
+        return skipRc;
+    }
 
-    /* Strict order: mask device -> program address -> register ISR -> publish attached ->
-     * clear stale W1C status -> unmask device. */
+    __atomic_store_n(&gMsiEmpty, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiSameRun, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiLastStatus, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiLastConsumed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiWinStartMs, pNowMs(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiWinIrqs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiWinConsumed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiTrusted, 0u, __ATOMIC_RELEASE);
+
+    uint32_t readback = 0u;
+    uint64_t router = 0ull;
+    const IOReturn rc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, &readback, &router);
+    __atomic_store_n(&gMsiAttachRc, static_cast<int32_t>(rc), __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiReadback, readback, __ATOMIC_RELEASE);
+    if (rc != kIOReturnSuccess) return static_cast<int>(rc);
+    __atomic_store_n(&gMsiSpiOwned, 1u, __ATOMIC_RELEASE);
+    MsiAccess access;
+    if (!access.held || __atomic_load_n(&gHwTeardownOwner, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gQuiescing, __ATOMIC_ACQUIRE) || !baldur_wifi_hw_dbi_ok()) {
+        (void)armcpu_spi_mask(32u + kMsiSpi, true);
+        __atomic_store_n(&gMsiAttachRc, -19, __ATOMIC_RELEASE);
+        return -19;
+    }
     gDbi[kMsiEnable0 / 4u] = 0u;
     gDbi[kMsiMask0 / 4u] = 0xffffffffu;
     gDbi[kMsiStatus0 / 4u] = 0xffffffffu;
@@ -699,85 +993,99 @@ int msiAttach(void)
     gDbi[kMsiAddrHi / 4u] = static_cast<uint32_t>(gArena.iova >> 32);
     __asm__ volatile("dsb sy" ::: "memory");
 
-    __atomic_store_n(&gMsiEmpty, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gMsiSameRun, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gMsiLastStatus, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gMsiWinStartMs, pNowMs(), __ATOMIC_RELEASE);
-    __atomic_store_n(&gMsiWinIrqs, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gMsiTrusted, 0u, __ATOMIC_RELEASE);
-
-    uint32_t readback = 0u;
-    uint64_t router = 0ull;
-    const IOReturn rc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, &readback, &router);
-    if (rc == kIOReturnSuccess) {
-        __atomic_store_n(&gMsiSpiOwned, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMsiAttached, 1u, __ATOMIC_RELEASE);
-        gDbi[kMsiStatus0 / 4u] = 0xffffffffu; /* clear any stale W1C before unmask */
-        __asm__ volatile("dsb sy" ::: "memory");
-        gDbi[kMsiMask0 / 4u] = 0u;
-        gDbi[kMsiEnable0 / 4u] = 0xffffffffu;
-        __asm__ volatile("dsb sy" ::: "memory");
-    } else {
-        __atomic_store_n(&gMsiSpiOwned, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMsiAttached, 0u, __ATOMIC_RELEASE);
+    const int parfErr = baldur_wifi_hw_msi_parf_enable(1);
+    if (parfErr) {
+        msiDisableHw();
+        __atomic_store_n(&gMsiAttachRc, -parfErr, __ATOMIC_RELEASE);
+        return -parfErr;
     }
-    gMsiAttachedAt = pNowMs();
-    printf("[BALDUR-WIFI] iMSI SPI %u attach=%d rb=%#x router=%#llx\n",
-           kMsiSpi, static_cast<int>(rc), readback, (unsigned long long)router);
+    __atomic_store_n(&gMsiAttached, 1u, __ATOMIC_RELEASE);
+    gDbi[kMsiStatus0 / 4u] = 0xffffffffu; /* clear any stale W1C before unmask */
+    (void)gDbi[kMsiStatus0 / 4u];
+    __asm__ volatile("dsb sy" ::: "memory");
+    gDbi[kMsiMask0 / 4u] = 0u;
+    gDbi[kMsiEnable0 / 4u] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    uint32_t parfSt = 0u, parfMk = 0u;
+    (void)baldur_wifi_hw_msi_parf_diag(&parfSt, &parfMk);
+    const uint32_t dbiSt = baldur_wifi_hw_dbi_ok() ? gDbi[kMsiStatus0 / 4u] : 0u;
+    __atomic_store_n(&gMsiParfStatus, parfSt, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMsiParfMask, parfMk, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMsiHwStatus, dbiSt, __ATOMIC_RELAXED);
+
+    gMsiTrust = {};
+    gMsiTrust.attachedAtMs = pNowMs();
+    printf("[BALDUR-WIFI] iMSI SPI %u attach=%d rb=%#x router=%#llx parf=%08x/%08x dbi_st=%08x\n",
+           kMsiSpi, static_cast<int>(rc), readback, (unsigned long long)router,
+           parfSt, parfMk, dbiSt);
     return static_cast<int>(rc);
 }
 
-void msiConfirm(uint64_t now, uint32_t staState, bool activityPending)
+void msiConfirm(uint64_t now, uint32_t staState, bool teardownPending, bool stepBusy)
 {
-    static uint32_t sPrevIrqCount = 0u;
-    static uint64_t sStallSinceMs = 0ull;
-    if (!msiAttached()) {
-        __atomic_store_n(&gMsiTrusted, 0u, __ATOMIC_RELEASE);
-        return;
+    MsiAccess access;
+    if (!access.held) return;
+    const bool attached = msiAttached();
+    static uint64_t nextProbeMs = 0;
+    if (attached && msiTrusted() && now >= nextProbeMs) {
+        nextProbeMs = now + 250ull;
+        if (gDbi && baldur_wifi_hw_dbi_ok() && gDbi[kMsiStatus0 / 4u] != 0u)
+            stepBusy = true;
     }
     const uint32_t bits = __atomic_load_n(&gMsiBits, __ATOMIC_ACQUIRE);
     const uint32_t cnt = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
     const uint32_t cons = __atomic_load_n(&gMsiConsumed, __ATOMIC_ACQUIRE);
-    if (!gMsiChecked) {
-        if (bits != 0u && cnt != 0u && cons != 0u) {
-            gMsiChecked = true;
-            __atomic_store_n(&gMsiTrusted, 1u, __ATOMIC_RELEASE);
-            sPrevIrqCount = cnt;
-            sStallSinceMs = 0ull;
-            printf("[BALDUR-WIFI] MSI confirmed: count=%u consumed=%u vectors=%08x\n", cnt, cons, bits);
-            return;
-        }
-        if (now < gMsiAttachedAt + 10000ull) return;
-        gMsiChecked = true;
-        const uint32_t status = (gDbi && baldur_wifi_hw_dbi_ok()) ? gDbi[kMsiStatus0 / 4u] : 0u;
-        msiDisableHw();
-        printf("[BALDUR-WIFI] no MSI on SPI %u in 10s (iMSI status=%08x); staying on polling\n",
-               kMsiSpi, status);
-        return;
-    }
 
-    /* Runtime trust monitoring: if IRQs stop arriving while active traffic/assoc/scan is ongoing,
-     * revoke msi_trusted and fall back to polling so RX/control never stalls. */
-    if (cnt != sPrevIrqCount) {
-        sPrevIrqCount = cnt;
-        sStallSinceMs = 0ull;
-        if (!msiTrusted() && bits != 0u && cons != 0u) {
-            __atomic_store_n(&gMsiTrusted, 1u, __ATOMIC_RELEASE);
-        }
-    } else if (msiTrusted()) {
-        const bool transient = (staState != NW_STA_OFF && staState != NW_STA_IDLE && staState != NW_STA_UP);
-        if (activityPending || transient) {
-            if (sStallSinceMs == 0ull) {
-                sStallSinceMs = now;
-            } else if (now >= sStallSinceMs + 2000ull) {
-                __atomic_store_n(&gMsiTrusted, 0u, __ATOMIC_RELEASE);
-                sStallSinceMs = 0ull;
-                printf("[BALDUR-WIFI] MSI delivery stalled during activity (cnt=%u); revoking trust -> polling\n",
-                       cnt);
+    const MsiTrustAction act = msiTrustEvaluate(
+        gMsiTrust, attached, now, bits, cnt, cons, staState, teardownPending, stepBusy);
+    __atomic_store_n(&gMsiTrusted, (attached && gMsiTrust.trusted) ? 1u : 0u, __ATOMIC_RELEASE);
+
+    switch (act) {
+        case kMsiActionConfirmed: {
+            uint32_t parfSt = 0u, parfMk = 0u;
+            if (baldur_wifi_hw_msi_parf_diag(&parfSt, &parfMk) == 0) {
+                __atomic_store_n(&gMsiParfStatus, parfSt, __ATOMIC_RELAXED);
+                __atomic_store_n(&gMsiParfMask, parfMk, __ATOMIC_RELAXED);
             }
-        } else {
-            sStallSinceMs = 0ull;
+            printf("[BALDUR-WIFI] MSI confirmed: SPI %u count=%u consumed=%u vectors=%08x parf_m=%08x\n",
+                   kMsiSpi, cnt, cons, bits, parfMk);
+            break;
         }
+        case kMsiActionTimeoutDisable: {
+            const uint32_t status = (gDbi && baldur_wifi_hw_dbi_ok()) ? gDbi[kMsiStatus0 / 4u] : 0u;
+            uint32_t parfSt = 0u, parfMk = 0u;
+            (void)baldur_wifi_hw_msi_parf_diag(&parfSt, &parfMk);
+            uint32_t page[2] = {};
+            if (gArena.va && gArena.bytes >= sizeof(page)) {
+                memcpy(page, gArena.va, sizeof(page));
+            }
+            __atomic_store_n(&gMsiHwStatus, status, __ATOMIC_RELAXED);
+            __atomic_store_n(&gMsiParfStatus, parfSt, __ATOMIC_RELAXED);
+            __atomic_store_n(&gMsiParfMask, parfMk, __ATOMIC_RELAXED);
+            msiDisableHw();
+            printf("[BALDUR-WIFI] no MSI on SPI %u in 10s (iMSI status=%08x parf=%08x/%08x "
+                   "page=%08x:%08x rb=%#x); staying on polling\n",
+                   kMsiSpi, status, parfSt, parfMk, page[0], page[1],
+                   __atomic_load_n(&gMsiReadback, __ATOMIC_RELAXED));
+            break;
+        }
+        case kMsiActionRevoked:
+            __atomic_fetch_add(&gMsiTrustRevokes, 1u, __ATOMIC_RELAXED);
+            if (gDbi && baldur_wifi_hw_dbi_ok()) {
+                __atomic_store_n(&gMsiHwStatus, gDbi[kMsiStatus0 / 4u], __ATOMIC_RELAXED);
+            }
+            printf("[BALDUR-WIFI] MSI delivery stalled during activity (cnt=%u sta=%u); "
+                   "revoking trust -> polling\n",
+                   cnt, staState);
+            break;
+        case kMsiActionRestored:
+            printf("[BALDUR-WIFI] MSI delivery resumed (cnt=%u vectors=%08x); restoring IRQ mode\n",
+                   cnt, bits);
+            break;
+        case kMsiActionNone:
+        default:
+            break;
     }
 }
 
@@ -792,22 +1100,25 @@ int wifiTelemetrySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
     uint64_t txFrames = 0, rxFrames = 0;
     uint32_t psHint = 0;
     baldur_wifi_net_stats(&txFrames, &rxFrames, &psHint);
-    char buf[352];
+    char buf[640];
     snprintf(buf, sizeof(buf),
              "stage=%u sta=%u msi_attached=%u msi_trusted=%u msi_irqs=%u msi_bits=%08x "
-             "msi_storms=%u poll_ticks=%llu ps_mode=%u ps_hint=%u ps_active=%u ps_sta=%d "
-             "ps_fail=%u dma_allocations=%llu tx=%llu rx=%llu dma_mb=%zu/%zu quiesced=%u seq=%llu",
+             "msi_storms=%u poll_ticks=%llu ps_mode=%u ps_hint=%u ps_submitted_on=%u ps_sta=%d ps_rc=%d "
+             "ps_fail=%u dma_allocations=%llu tx=%llu rx=%llu dma_mb=%zu/%zu quiesced=%u seq=%llu "
+             "msi_spi=%u msi_rc=%d msi_rb=%x msi_st=%08x parf_m=%08x msi_revokes=%u",
              snap.stage, snap.staState,
              snap.msiAttached, snap.msiTrusted,
              snap.msiIrqs, snap.msiBits, snap.msiStorms,
              (unsigned long long)snap.pollTicks,
-             snap.psMode, psHint, snap.psActive, snap.psStations, snap.psFailures,
+             snap.psMode, psHint, snap.psActive, snap.psStations, snap.psLastRc, snap.psFailures,
              (unsigned long long)snap.dmaAllocations,
              (unsigned long long)txFrames,
              (unsigned long long)rxFrames,
              snap.dmaUsedMb, snap.dmaTotalMb,
              snap.quiesced,
-             (unsigned long long)snap.seq);
+             (unsigned long long)snap.seq,
+             kMsiSpi, snap.msiAttachRc, snap.msiReadback, snap.msiHwStatus, snap.msiParfMask,
+             snap.msiTrustRevokes);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -1275,12 +1586,10 @@ void wifiWorker(void *, wait_result_t)
     uint32_t lastBssLogged = 0u;
     uint32_t lastScans = 0u;
     uint32_t lastFrames = 0u;
+    uint64_t lastTxFrames = 0ull;
     uint32_t lastStaState = NW_STA_OFF;
     uint8_t lastBssid[6] = {};
-    uint64_t psChangedAt = 0ull;
-    uint64_t psRetryAt = 0ull;
-    uint32_t psBackoffMs = 2000u;
-    bool psApplied = false;
+    WifiPsTracker psTracker = {};
     uint32_t autoScan = 0u;
     (void)PE_parse_boot_argn("baldur-wifi-autoscan", &autoScan, sizeof(autoScan));
     bool initialScanKicked = (autoScan == 0u);
@@ -1289,7 +1598,7 @@ void wifiWorker(void *, wait_result_t)
         if (stopRequested(startEpoch)) {
             printf("[BALDUR-WIFI] worker quiesce requested; stopping Ath12kWifi cleanly\n");
             gNetRadioReady = false;
-            msiDisableHw();
+            { MsiAccess access; if (access.held) msiDisableHw(); }
             nw_wifi_stop();
             wifiStopHardwareOnce(true, false, "worker-quiesce");
             publishSnapshot(0u, 0u);
@@ -1327,36 +1636,48 @@ void wifiWorker(void *, wait_result_t)
         }
 
         const uint64_t now = pNowMs();
-        bool activityNow = (busy != 0);
+        const bool displayOff = (baldur_display_is_on != nullptr) && !baldur_display_is_on();
+        uint64_t txFramesNow = 0ull;
+        baldur_wifi_net_stats(&txFramesNow, nullptr, nullptr);
+        const bool traffic = nw_wifi_stats.frames != lastFrames || txFramesNow != lastTxFrames ||
+            __atomic_load_n(&gLastActivityMs, __ATOMIC_ACQUIRE) > lastTrafficMs;
         if (nw_wifi_stats.frames != lastFrames) {
             lastFrames = nw_wifi_stats.frames;
             lastTrafficMs = now;
-            activityNow = true;
+            __atomic_store_n(&gLastActivityMs, now, __ATOMIC_RELEASE);
+        }
+        if (txFramesNow != lastTxFrames) {
+            lastTxFrames = txFramesNow;
+            lastTrafficMs = now;
             __atomic_store_n(&gLastActivityMs, now, __ATOMIC_RELEASE);
         }
         if (nw_wifi_stats.scans != lastScans) {
             lastScans = nw_wifi_stats.scans;
             lastTrafficMs = now;
             lastScanMs = now;
-            activityNow = true;
             __atomic_store_n(&gLastActivityMs, now, __ATOMIC_RELEASE);
         }
         const uint64_t extActivity = __atomic_load_n(&gLastActivityMs, __ATOMIC_ACQUIRE);
         if (extActivity > lastTrafficMs) {
             lastTrafficMs = extActivity;
-            activityNow = true;
         }
 
         nw_wifi_status st = {};
         if (gNetRadioReady) {
             nw_wifi_status_get(&st);
         }
+        const bool teardownPending = (nw_wifi_teardown_pending() != 0);
+        const bool transientState =
+            (st.state != NW_STA_OFF && st.state != NW_STA_IDLE && st.state != NW_STA_UP);
+        if (transientState || teardownPending) {
+            lastTrafficMs = now;
+        }
         const bool scanOrAssocActive =
-            (st.state != NW_STA_OFF && st.state != NW_STA_IDLE && st.state != NW_STA_UP) ||
-            nw_wifi_teardown_pending() ||
+            transientState || teardownPending ||
             (lastScanMs != 0ull && now < lastScanMs + 5000ull);
 
-        msiConfirm(now, st.state, activityNow || scanOrAssocActive);
+        msiConfirm(now, st.state, teardownPending, busy != 0 || traffic);
+        nw_wifi_irq_mode(msiTrusted() ? 1 : 0);
 
         /* Refresh DMA allocation telemetry on worker. */
         if (gNetRadioReady && now >= nextStatsSample) {
@@ -1366,17 +1687,17 @@ void wifiWorker(void *, wait_result_t)
             __atomic_store_n(&gDmaAllocations, bs.dma_allocations, __ATOMIC_RELEASE);
         }
 
-        if (gNetRadioReady && !nw_wifi_teardown_pending()) {
+        const uint64_t idleMs = (now >= lastTrafficMs) ? (now - lastTrafficMs) : 0ull;
+
+        if (gNetRadioReady && !teardownPending) {
             const bool staUp = (st.state == NW_STA_UP);
             const bool newJoin = staUp && (lastStaState != NW_STA_UP || memcmp(lastBssid, st.bssid, 6u) != 0);
-            if (newJoin || (!staUp && (psApplied || lastStaState == NW_STA_UP))) {
+            if (newJoin || (!staUp && (psTracker.applied || lastStaState == NW_STA_UP))) {
                 if (newJoin) memcpy(lastBssid, st.bssid, 6u);
                 else memset(lastBssid, 0, sizeof(lastBssid));
                 /* Reset PS state & retry backoff cleanly on reconnect or disconnect. */
-                psApplied = false;
-                psChangedAt = 0ull;
-                psRetryAt = 0ull;
-                psBackoffMs = 2000u;
+                wifiPsReset(psTracker);
+                __atomic_store_n(&gPsLastRc, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&gPsActive, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gPsStations, 0, __ATOMIC_RELEASE);
             }
@@ -1385,42 +1706,22 @@ void wifiWorker(void *, wait_result_t)
             if (staUp) {
                 const uint32_t psMode = __atomic_load_n(&gPsMode, __ATOMIC_ACQUIRE);
                 const uint32_t psHint = __atomic_load_n(&gPsNetHint, __ATOMIC_ACQUIRE);
-                const bool displayOff = (baldur_display_is_on != nullptr) && !baldur_display_is_on();
-                const bool linkIdle = (now >= lastTrafficMs) && ((now - lastTrafficMs) >= 5000ull);
-                bool wantPs = false;
-                if (psMode == 2u) {
-                    wantPs = true;
-                } else if (psMode == 1u) {
-                    /* Require linkIdle even when displayOff so active SSH/ARP traffic wakes STA PS cleanly. */
-                    wantPs = linkIdle && (displayOff || (psHint != 0u) || ((now - lastTrafficMs) >= 15000ull));
-                }
-                /* Separate failure backoff (psRetryAt) from post-success hysteresis (psChangedAt)
-                 * so waking (!wantPs) or psMode==0 immediately disables STA PS without a 2s stall. */
-                const bool retryAllowed = (now >= psRetryAt);
-                const bool hysteresisOk = (psChangedAt == 0ull) || (now >= psChangedAt + 2000ull) ||
-                                          (psMode == 0u) || !wantPs;
-                if (wantPs != psApplied && retryAllowed && hysteresisOk) {
+                const bool wantPs = wifiComputeWantPs(psMode, psHint, displayOff, idleMs);
+                if (wifiPsShouldApply(psTracker, psMode, wantPs, now)) {
                     /* bit 1 = ON, bits 16..23 = listen interval 1 beacon (zero missed DTIM/mDNS). */
                     const uint32_t how = wantPs ? ((1u << 16) | 2u) : 0u;
                     const int nsta = nw_ath12k_power_save(how);
                     __atomic_store_n(&gPsLastRc, nsta, __ATOMIC_RELEASE);
+                    wifiPsRecordResult(psTracker, wantPs, nsta, now);
                     if (nsta > 0) {
-                        psApplied = wantPs;
-                        psChangedAt = now;
-                        psRetryAt = 0ull;
-                        psBackoffMs = 2000u;
-                        __atomic_store_n(&gPsActive, psApplied ? 1u : 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gPsActive, psTracker.applied ? 1u : 0u, __ATOMIC_RELEASE);
                         __atomic_store_n(&gPsStations, nsta, __ATOMIC_RELEASE);
-                        printf("[BALDUR-WIFI] firmware STA PS -> %s (mode=%u hint=%u dark=%u sta=%d)\n",
-                               psApplied ? "ON" : "OFF", psMode, psHint, displayOff ? 1u : 0u, nsta);
+                        printf("[BALDUR-WIFI] STA PS WMI submitted -> %s (mode=%u hint=%u dark=%u sta=%d)\n",
+                               psTracker.applied ? "ON" : "OFF", psMode, psHint, displayOff ? 1u : 0u, nsta);
                     } else {
                         /* Never mark enable/disable as succeeded on error or 0-STA; apply bounded backoff. */
                         __atomic_fetch_add(&gPsFailures, 1u, __ATOMIC_RELAXED);
-                        __atomic_store_n(&gPsStations, nsta, __ATOMIC_RELEASE);
-                        psRetryAt = now + psBackoffMs;
-                        if (psBackoffMs < 30000u) {
-                            psBackoffMs = (psBackoffMs * 2u > 30000u) ? 30000u : (psBackoffMs * 2u);
-                        }
+                        __atomic_store_n(&gPsStations, 0, __ATOMIC_RELEASE);
                     }
                 }
             }
@@ -1434,38 +1735,26 @@ void wifiWorker(void *, wait_result_t)
 
         if (!busy) {
             __atomic_fetch_add(&gPollTicks, 1u, __ATOMIC_RELAXED);
-            const uint64_t idleMs = (now >= lastTrafficMs) ? (now - lastTrafficMs) : 0ull;
-            if (msiTrusted()) {
-                unsigned maxWait = scanOrAssocActive ? 10u : ((idleMs >= 2000ull) ? 100u : 50u);
-                if (gNetRadioReady && !scanOrAssocActive && idleMs >= 2000ull &&
-                    (st.state == NW_STA_OFF || st.state == NW_STA_IDLE)) {
-                    maxWait = 500u;
-                }
-                const unsigned wait = nw_wifi_wait_ms(maxWait);
+            const bool trusted = msiTrusted();
+            const unsigned capMs = wifiComputeIdleSleepCapMs(
+                trusted, gNetRadioReady, st.state, scanOrAssocActive, displayOff, idleMs);
+            if (trusted) {
+                const unsigned wait = nw_wifi_wait_ms(capMs);
                 if (wait) msiWait(wait);
             } else {
                 unsigned waitMs = 1u;
-                if (gNetRadioReady && !scanOrAssocActive && idleMs >= 2000ull) {
-                    if (st.state == NW_STA_OFF || st.state == NW_STA_IDLE) {
-                        nw_wifi_irq_mode(1);
-                        const unsigned maxW = (idleMs >= 30000ull) ? 20u : 10u;
-                        const unsigned w = nw_wifi_wait_ms(maxW);
-                        nw_wifi_irq_mode(0);
-                        if (w > 1u) waitMs = w;
-                    } else if (st.state == NW_STA_UP && idleMs >= 5000ull) {
-                        /* Gentle idle backoff on polling fallback; instant wake on TX/scan/disassoc.
-                         * Keep lastTrafficMs untouched during 2s..5s so 5s idle backoff & auto-PS trigger! */
-                        nw_wifi_irq_mode(1);
-                        const unsigned w = nw_wifi_wait_ms(4u);
-                        nw_wifi_irq_mode(0);
-                        if (w > 1u) waitMs = w;
-                    }
+                if (capMs > 1u) {
+                    nw_wifi_irq_mode(1);
+                    const unsigned w = nw_wifi_wait_ms(capMs);
+                    nw_wifi_irq_mode(0);
+                    if (w > 1u) waitMs = w;
                 }
                 msiWait(waitMs);
             }
             sliceStarted = pNowNs();
         } else {
-            lastTrafficMs = now;
+            /* Keep draining queued work immediately without falsely resetting traffic idle time
+             * on background beacons/housekeeping timers. */
             if (pNowNs() - sliceStarted >= 4000000ull) {
                 thread_yield_to_preemption();
                 sliceStarted = pNowNs();

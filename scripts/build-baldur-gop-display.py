@@ -405,7 +405,10 @@ def transform_display(source):
     if text.count(request_include) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp request include changed')
     text = text.replace(request_include,
-                        request_include + '#include "GopDisplayLayout.h"\n', 1)
+                        request_include + '#include "GopDisplayLayout.h"\n'
+                        '#define BALDUR_DPU_VB_FSM_ONLY 1\n'
+                        '#include "BaldurDpu.h"\n'
+                        '#undef BALDUR_DPU_VB_FSM_ONLY\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -459,7 +462,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    void completeCurrentSwap() override {native_legacy_parent_complete_current_swap(this);}\n'
                   '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
                   '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
-                  '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
+                  '        if(rc==0 && request && !request->skipPowered){publishVblankPower(1u,!request->powered);native_legacy_power_transition(request->powered!=0);}\n'
                   '        return rc;\n'
                   '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
@@ -591,7 +594,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(status==kIOReturnSuccess) {\n'
          '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
          '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}\n'
-         '            native_legacy_power_transition(ordinal!=0);\n'
+         '            publishVblankPower(1u,ordinal==0);native_legacy_power_transition(ordinal!=0);\n'
          '        }\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
@@ -630,10 +633,113 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
          'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'
          'extern "C" bool native_legacy_gpu_offer_meta(void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);\n'
-         'extern "C" void baldur_dpu_note_skip_notfull(const uint32_t *,const uint32_t *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,bool);\n'),
+         'extern "C" void baldur_dpu_note_skip_notfull(const uint32_t *,const uint32_t *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,bool);\n'
+         'extern "C" bool baldur_dpu_vblank_healthy(void) __attribute__((weak_import));\n'
+         'extern "C" bool baldur_dpu_vblank_stormed(void) __attribute__((weak_import));\n'),
+        ('    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n',
+         '    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n'
+         '''    struct baldur_dpu_vb_fallback_state hwVblankFb;
+    // PM and validation can run outside the gate. Publish only an epoch and
+    // independent off/blank bits. The workloop owns the watchdog state.
+    uint32_t vbPower, vbSeen;
+    uint64_t vbFloor;
+    bool vbWatching, vbBlocked;
+    void armPresentVblank() {
+        if(gopHwVblank && &sheng_dpu_vblank_arm &&
+           !__atomic_load_n(&vbBlocked,__ATOMIC_ACQUIRE) &&
+           !(__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE)&3u))sheng_dpu_vblank_arm(true);
+    }
+    void publishVblankPower(uint32_t bit,bool off) {
+        uint32_t old=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);
+        while(bool(old&bit)!=off) {
+            const uint32_t next=(old^bit)+4u;
+            if(__atomic_compare_exchange_n(&vbPower,&old,next,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))break;
+        }
+    }
+    baldur_dpu_vb_action vblankTimerMode(bool expired) {
+        const uint32_t power=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);
+        const bool capable=gopHwVblank && &sheng_dpu_vblank_arm;
+        if(!capable || (power&3u) || (&baldur_dpu_vblank_healthy && !baldur_dpu_vblank_healthy())) {
+            vbWatching=false;
+            return capable?BALDUR_VB_FALLBACK_DISARM:BALDUR_VB_USE_SW_TIMER;
+        }
+        if(power!=vbSeen) {
+            vbSeen=power;
+            vbWatching=false;
+            baldur_dpu_vb_on_display_resume(&hwVblankFb,&baldur_dpu_vblank_stormed && baldur_dpu_vblank_stormed());
+        }
+        // A software tick after resume is not a missed hardware deadline.
+        const auto act=expired && vbWatching?
+            baldur_dpu_vb_on_watchdog(&hwVblankFb,true,true):
+            baldur_dpu_vb_on_arm(&hwVblankFb,true,true);
+        vbWatching=act==BALDUR_VB_USE_HW_WATCHDOG;
+        __atomic_store_n(&vbBlocked,!vbWatching,__ATOMIC_RELEASE);
+        vbFloor=mach_absolute_time();
+        return act;
+    }
+'''),
+        ('if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n                        return;',
+         'armPresentVblank();\n                        return;'),
+        ('        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n    }',
+         '        armPresentVblank();\n    }'),
+        ('if(reason==5){gPanelBlanked=true;', 'if(reason==5){publishVblankPower(2u,true);gPanelBlanked=true;'),
+        ('else if(reason==0){const bool wasBlanked=gPanelBlanked;', 'else if(reason==0){publishVblankPower(2u,false);const bool wasBlanked=gPanelBlanked;'),
+        ('    void hwVblankTick() {\n'
+         '        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;\n',
+         '    void hwVblankTick() {\n'
+         '''        const uint32_t power=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);
+        if(!gopHwVblank || hwVblankFb.fell_back || power!=vbSeen || (power&3u) ||
+           (&baldur_dpu_vblank_healthy && !baldur_dpu_vblank_healthy()))return;
+        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
+        if(hwTs<=vbFloor)return;
+        vbFloor=hwTs;
+        baldur_dpu_vb_on_irq(&hwVblankFb);
+'''),
+        ('    void armVsync() {\n'
+         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n'
+         '        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
+         '        if(gopHwVblank && &sheng_dpu_vblank_arm) {\n'
+         '            sheng_dpu_vblank_arm(true);\n'
+         '            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);\n'
+         '            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);\n'
+         '        } else {\n'
+         '            vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '        }\n'
+         '        native_legacy_vsync_observed(0,vsyncHz);\n'
+         '    }\n',
+         '    void armVsync() {\n'
+         '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n'
+         '        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
+         '        const auto act=vblankTimerMode(false);\n'
+         '        if(act==BALDUR_VB_USE_HW_WATCHDOG) {\n'
+         '            sheng_dpu_vblank_arm(true);\n'
+         '            uint64_t wd=0;nanoseconds_to_absolutetime(uint64_t(BALDUR_DPU_VB_WATCHDOG_MS)*1000000ull,&wd);\n'
+         '            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);\n'
+         '        } else {\n'
+         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+         '            vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '        }\n'
+         '        native_legacy_vsync_observed(0,vsyncHz);\n'
+         '    }\n'),
+        ('        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
+         '    }\n',
+         '        vsyncArmed=true;\n'
+         '        const auto act=vblankTimerMode(true);\n'
+         '        if(act==BALDUR_VB_USE_HW_WATCHDOG) {\n'
+         '            sheng_dpu_vblank_arm(true);\n'
+         '            uint64_t wd=0;nanoseconds_to_absolutetime(uint64_t(BALDUR_DPU_VB_WATCHDOG_MS)*1000000ull,&wd);\n'
+         '            vsyncTimer->wakeAtTime(now+wd);\n'
+         '        } else {\n'
+         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+         '            vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '        }\n'
+         '        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
+         '    }\n'),
         ('    void stopVsync() {\n'
          '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n',
          '    void stopVsync() {\n'
+         '        hwVblankFb={0u,0u};vbWatching=false;__atomic_store_n(&vbBlocked,false,__ATOMIC_RELEASE);\n'
          '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
          '        if(gopHwVblank && &sheng_dpu_vblank_register)sheng_dpu_vblank_register(nullptr,nullptr);\n'
          '        gopHwVblank=false;\n'

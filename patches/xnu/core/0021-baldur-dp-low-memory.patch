@@ -1,0 +1,154 @@
+From: Baldur M16 Track 5 <baldur@unixnu.local>
+Subject: [PATCH] baldur: reserve low-memory external DP scanout buffers (wuji-dp-low=1)
+
+Ports upstream wuji macos-0113-wuji-dp-low-memory.patch onto XNU 12377.121.6
++ UniXNU ae0b6c4 + baldur 0001..0020 (specifically 0016's DDR bank range
+checks and strict outside table bounds) with an explicit in-kernel fail-closed
+overlap guard against /chosen/darwinboot-memory-outside-kept.
+
+When boot-arg wuji-dp-low=1 is set:
+- Validates that /chosen/darwinboot-memory-outside has a valid 16-byte-pair
+  size and is strictly ordered and non-overlapping (rejecting the entire
+  outside table and refusing the DP carveout if malformed or out of order).
+- Reserves [0xe0000000, 0xe7080000) (112.5 MiB = 2 x 5120x2880x4) only if a
+  single valid low-DRAM run below 4 GiB / gPhysBase contains the entire range
+  AND no entry in /chosen/darwinboot-memory-outside-kept overlaps it (also
+  failing closed on malformed or wrapped kept entries).
+- Carves [0xe0000000, 0xe7080000) out before arm_vm_outside_add() so no
+  vm_page, physmap mapping, or pmap_valid_page() bit is ever created for it.
+- Exports uint64_t arm_vm_dp_low(uint64_t *bytes) (NULL-safe) returning
+  0xe0000000 / 117964800 when reserved, or 0 / 0 otherwise.
+
+When wuji-dp-low is omitted or != 1, arm_vm_outside_init() behavior is
+unchanged and arm_vm_dp_low() returns 0 (bytes = 0).
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 782fb58f..2d03b9d6 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -405,6 +405,21 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
+ SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t) arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
+ SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
+ 
++/*
++ * External display low-memory scanout buffers (boot-arg wuji-dp-low=1): two
++ * contiguous 5120x2880x4 pictures (112.5 MiB total) below 4 GiB for the DPU
++ * display controller. Reserved only when a single run in
++ * /chosen/darwinboot-memory-outside holds the entire range, the outside table
++ * is strictly ordered and non-overlapping, and the range does not overlap any
++ * entry in /chosen/darwinboot-memory-outside-kept. Cut out of the outside runs
++ * before adoption so nothing maps or creates vm_page entries for it; inert
++ * (returns 0, 0) unless wuji-dp-low=1.
++ */
++#define ARM_VM_DP_LOW_BASE      0xe0000000ULL
++#define ARM_VM_DP_LOW_BYTES     (2ULL * 5120 * 2880 * 4)
++SECURITY_READ_ONLY_LATE(static uint64_t)                arm_vm_dp_low_base;
++uint64_t arm_vm_dp_low(uint64_t *bytes);
++
+ /*
+  * Bounds of the kernelcache; used for accounting.
+  */
+@@ -688,6 +703,29 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigne
+ 	arm_vm_outside_count++;
+ }
+ 
++/* True if [base, end) overlaps any entry in reserved (fail closed on malformed entries). */
++static bool
++arm_vm_outside_overlaps_reserved(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size)
++{
++	uint64_t r_base, r_end;
++
++	if (reserved == NULL || reserved_size == 0) {
++		return false;
++	}
++	if ((reserved_size % (2 * sizeof(uint64_t))) != 0) {
++		return true;
++	}
++	for (unsigned int i = 0; arm_vm_outside_pair(reserved, reserved_size, i, &r_base, &r_end); i++) {
++		if (r_end == r_base) {
++			continue;
++		}
++		if (r_end < r_base || (r_base < end && r_end > base)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /*
+  * Read the loader's runs of free memory outside the span. Only memory below the span and inside the DRAM the
+  * device tree names counts: the page numbers of such pages lie between pmap_first_pnum and the page array.
+@@ -698,15 +736,31 @@ arm_vm_outside_init(void)
+ 	DTEntry chosen;
+ 	const uint8_t *pairs, *reserved = NULL;
+ 	unsigned int pairs_size, reserved_size = 0;
+-	uint32_t wanted = 1;
+-	uint64_t base, end;
++	uint32_t wanted = 1, pictures = 0;
++	uint64_t base, end, last = 0;
+ 	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
+ 
+ 	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));
+-	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	PE_parse_boot_argn("wuji-dp-low", &pictures, sizeof(pictures));
++	if ((!wanted && pictures != 1) || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
+ 		return;
+ 	}
++	/* The loader sorts and merges its table. In one that is not in order or malformed, neither DP low nor outside memory is taken. */
++	if (pictures == 1) {
++		if ((pairs_size % (2 * sizeof(uint64_t))) != 0) {
++			return;
++		}
++		for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++			if (end == base) {
++				continue;
++			}
++			if (end < base || base < last) {
++				return;
++			}
++			last = end;
++		}
++	}
+ 	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
+ 		reserved = NULL;
+ 		reserved_size = 0;
+@@ -715,7 +769,20 @@ arm_vm_outside_init(void)
+ 		if (end <= base || end > gPhysBase || end > ((uint64_t)4 << 30) || !is_dram_range(base, end)) {
+ 			continue;
+ 		}
+-		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++		if (pictures == 1 && base <= ARM_VM_DP_LOW_BASE &&
++		    end >= ARM_VM_DP_LOW_BASE + ARM_VM_DP_LOW_BYTES &&
++		    !arm_vm_outside_overlaps_reserved(ARM_VM_DP_LOW_BASE,
++		    ARM_VM_DP_LOW_BASE + ARM_VM_DP_LOW_BYTES, reserved, reserved_size)) {
++			arm_vm_dp_low_base = ARM_VM_DP_LOW_BASE;
++			if (!wanted) {
++				return;
++			}
++			arm_vm_outside_add(base, ARM_VM_DP_LOW_BASE, reserved, reserved_size, 0);
++			base = ARM_VM_DP_LOW_BASE + ARM_VM_DP_LOW_BYTES;
++		}
++		if (wanted) {
++			arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++		}
+ 	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+@@ -750,6 +817,16 @@ arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end)
+ 	return true;
+ }
+ 
++/* Where the external display's two pictures lie, one behind the other, and the bytes of both; 0 and 0 if there is no memory for them. */
++uint64_t
++arm_vm_dp_low(uint64_t *bytes)
++{
++	if (bytes != NULL) {
++		*bytes = arm_vm_dp_low_base != 0 ? ARM_VM_DP_LOW_BYTES : 0;
++	}
++	return arm_vm_dp_low_base;
++}
++
+ /* allocate a page for a page table: we support static and dynamic mappings.
+  *
+  * returns a virtual address for the allocated page

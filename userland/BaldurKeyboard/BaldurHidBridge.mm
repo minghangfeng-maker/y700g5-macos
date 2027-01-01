@@ -508,8 +508,29 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         double ny = (double)firstY / kTouchLogicalMax;
         if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
         if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
-        _lastTouchNormX = nx;
-        _lastTouchNormY = ny;
+        // BaldurTouch outputs coordinates in the HID descriptor's logical orientation
+        // (portrait when baldur-rotate=0). macOS WindowServer applies CGDisplayRotation
+        // on top of HID coordinates, so apply _displayRotDeg here to match upright screen space.
+        double lx = nx;
+        double ly = ny;
+        switch (baldur_kbd::normalizeRotationDeg((int)_displayRotDeg)) {
+            case 90:
+                lx = 1.0 - ny;
+                ly = nx;
+                break;
+            case 180:
+                lx = 1.0 - nx;
+                ly = 1.0 - ny;
+                break;
+            case 270:
+                lx = ny;
+                ly = 1.0 - nx;
+                break;
+            default:
+                break;
+        }
+        _lastTouchNormX = lx;
+        _lastTouchNormY = ly;
         _emittedSingleDown = YES;
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(YES, _lastTouchNormX, _lastTouchNormY);

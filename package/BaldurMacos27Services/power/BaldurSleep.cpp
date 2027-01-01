@@ -61,6 +61,7 @@ int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__(
 void armcpu_sleep_unregister(void) __attribute__((weak_import));
 
 bool baldur_internal_display_is_on(void) __attribute__((weak_import));
+bool baldur_ext_display_active(void) __attribute__((weak_import));
 void native_legacy_power_transition(bool on) __attribute__((weak_import));
 bool baldur_backlight_is_hw_off(void) __attribute__((weak_import));
 bool baldur_backlight_is_dark(void) __attribute__((weak_import));
@@ -70,6 +71,7 @@ bool baldur_backlight_power(bool on) __attribute__((weak_import));
 void baldur_dpu_power(bool on) __attribute__((weak_import));
 int wuji_dpout_quiesce(uint32_t ms) __attribute__((weak_import));
 void wuji_dpout_resume(void) __attribute__((weak_import));
+bool wuji_dpout_busy(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -82,7 +84,6 @@ constexpr uint32_t kBacklightOffWaitMs   = 80u;
 
 volatile uint32_t gStarted = 0u;
 volatile uint32_t gEnabled = 0u;
-volatile int32_t  gStage   = 0;   // 0=off, 1=init, 2=ready, <0=error
 volatile uint32_t gDpQuiesceFailures = 0u;
 uint32_t gWakeAfterS = 0u;
 
@@ -91,6 +92,7 @@ uintptr_t gTlmmVa = 0u;
 bool gTlmmMaskEnabled = true;
 
 // Trivially zero-initialized POD state (emits zero __mod_init_func constructors).
+SleepInitStageMachine gStageMachine = {};
 TlmmSleepContext gTlmmCtx = {};
 SleepDisplayCycleState gCycle = {};
 
@@ -189,23 +191,28 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     switch (message) {
     case kIOMessageSystemWillSleep: {
         int32_t preBlStage = 0;
-        uint32_t preBlLvl = 0u, preBlWrites = 0u, preBlErrs = 0u;
         if (baldur_backlight_diag) {
-            baldur_backlight_diag(&preBlStage, &preBlLvl, &preBlWrites, &preBlErrs);
+            baldur_backlight_diag(&preBlStage, nullptr, nullptr, nullptr);
         }
 
-        const bool entered = gCycle.on_will_sleep(
+        const bool entered = gCycle.on_will_sleep_coordinated(
             &wuji_sleep_hold,
             []() -> bool {
-                return baldur_internal_display_is_on ? baldur_internal_display_is_on() : true;
-            },
-            []() {
+                const bool on = baldur_internal_display_is_on ? baldur_internal_display_is_on() : true;
                 const bool pwrArmed = baldur_buttons_sleep_irq_ready();
                 printf("BALDUR Sleep: entering system sleep (wake_irq=%u internal_on=%u tlmm_mask=%u hold=%u)\n",
-                       pwrArmed ? 1u : 0u,
-                       __atomic_load_n(&gCycle.saved_internal_on, __ATOMIC_ACQUIRE),
+                       pwrArmed ? 1u : 0u, on ? 1u : 0u,
                        gTlmmMaskEnabled ? 1u : 0u,
                        __atomic_load_n(&wuji_sleep_hold, __ATOMIC_ACQUIRE));
+                return on;
+            },
+            [](bool savedInternalOn) -> bool {
+                const bool hasCoord = (native_legacy_power_transition != nullptr);
+                const bool extActive = baldur_ext_display_active ? baldur_ext_display_active() : false;
+                const bool dpBusy = wuji_dpout_busy ? wuji_dpout_busy() : false;
+                return sleep_needs_explicit_dp_quiesce(savedInternalOn, hasCoord, extActive, dpBusy);
+            },
+            []() {
                 if (wuji_dpout_quiesce) {
                     const int qrc = wuji_dpout_quiesce(kDpQuiesceTimeoutMs);
                     if (qrc != 0) {
@@ -217,20 +224,13 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             },
             [](bool on) { setInternalDisplayPower(on); },
             [&]() {
+                if (baldur_backlight_diag && preBlStage < 2) {
+                    return;  // Backlight driver disabled or failed probe.
+                }
                 bool confirmed = false;
                 for (unsigned waited = 0u; waited < kBacklightOffWaitMs; waited += 5u) {
                     if (baldur_backlight_is_hw_off) {
                         if (baldur_backlight_is_hw_off()) {
-                            confirmed = true;
-                            break;
-                        }
-                    } else if (baldur_backlight_diag && preBlStage >= 2) {
-                        int32_t curStage = 0;
-                        uint32_t curLvl = 0u, curWrites = 0u, curErrs = 0u;
-                        baldur_backlight_diag(&curStage, &curLvl, &curWrites, &curErrs);
-                        const bool writeOk = (curWrites > preBlWrites) &&
-                                             ((curWrites - preBlWrites) > (curErrs - preBlErrs));
-                        if (writeOk && baldur_backlight_is_dark && baldur_backlight_is_dark()) {
                             confirmed = true;
                             break;
                         }
@@ -332,7 +332,7 @@ void sleepInitThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "baldur sleep");
 
     if (!waitAllCpusCompleted()) {
-        __atomic_store_n(&gStage, -6, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-6);
         thread_terminate(current_thread());
         return;
     }
@@ -351,7 +351,7 @@ void sleepInitThread(void *, wait_result_t) {
         IOSleep(250);
     }
     if (!wakeIrqReady && gWakeAfterS == 0u) {
-        __atomic_store_n(&gStage, -7, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-7);
         printf("BALDUR Sleep: power-key wake IRQ (INTID %u) unavailable and wake-after=0; refusing sleep\n",
                kPowerWakeIntid);
         thread_terminate(current_thread());
@@ -375,7 +375,7 @@ void sleepInitThread(void *, wait_result_t) {
     }
     if (!notifier) {
         baldur_buttons_sleep_disarm();
-        __atomic_store_n(&gStage, -4, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-4);
         printf("BALDUR Sleep: registerSleepWakeInterest failed -> rolled back wake IRQ\n");
         thread_terminate(current_thread());
         return;
@@ -384,7 +384,7 @@ void sleepInitThread(void *, wait_result_t) {
     if (!baldur_buttons_sleep_irq_ready() && gWakeAfterS == 0u) {
         notifier->remove();
         baldur_buttons_sleep_disarm();
-        __atomic_store_n(&gStage, -8, __ATOMIC_RELEASE);
+        gStageMachine.mark_wake_irq_lost();
         printf("BALDUR Sleep: wake IRQ lost before board register -> rolled back\n");
         thread_terminate(current_thread());
         return;
@@ -401,7 +401,7 @@ void sleepInitThread(void *, wait_result_t) {
     if (rc != 0) {
         notifier->remove();
         baldur_buttons_sleep_disarm();
-        __atomic_store_n(&gStage, -3, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-3);
         printf("BALDUR Sleep: armcpu_sleep_register failed rc=%d\n", rc);
         thread_terminate(current_thread());
         return;
@@ -412,27 +412,27 @@ void sleepInitThread(void *, wait_result_t) {
         armcpu_sleep_unregister();
         notifier->remove();
         baldur_buttons_sleep_disarm();
-        __atomic_store_n(&gStage, -8, __ATOMIC_RELEASE);
+        gStageMachine.mark_wake_irq_lost();
         printf("BALDUR Sleep: wake IRQ lost during init -> rolled back sleep registration\n");
         thread_terminate(current_thread());
         return;
     }
 
-    int32_t expectedStage = 1;
-    if (!__atomic_compare_exchange_n(&gStage, &expectedStage, 2, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        // Concurrent storm handler already moved gStage to -8; ensure full teardown.
+    int32_t finalStage = 0;
+    const volatile uint32_t *boardReadyPtr = (&armcpu_sleep_board_ready != nullptr) ? &armcpu_sleep_board_ready : nullptr;
+    if (!gStageMachine.try_publish_ready(boardReadyPtr, &finalStage)) {
+        // Concurrent storm handler already moved stage to -8 or revoked board_ready; tear down cleanly.
         armcpu_sleep_unregister();
         notifier->remove();
         baldur_buttons_sleep_disarm();
-        printf("BALDUR Sleep: aborted READY transition (stage=%d)\n", expectedStage);
+        printf("BALDUR Sleep: aborted READY transition (stage=%d board_ready=%u)\n",
+               finalStage, boardReadyPtr ? __atomic_load_n(boardReadyPtr, __ATOMIC_ACQUIRE) : 0u);
         thread_terminate(current_thread());
         return;
     }
-    printf("BALDUR Sleep: READY wake_intid=%u wake_after=%us tlmm_mask=%u wake_irq=%s board_ready=%u\n",
+    printf("BALDUR Sleep: READY wake_intid=%u wake_after=%us tlmm_mask=%u wake_irq=%s board_ready=1\n",
            kPowerWakeIntid, gWakeAfterS, gTlmmMaskEnabled ? 1u : 0u,
-           baldur_buttons_sleep_irq_ready() ? "ready" : "timer-only",
-           (&armcpu_sleep_board_ready) ? __atomic_load_n(&armcpu_sleep_board_ready, __ATOMIC_ACQUIRE) : 0u);
+           baldur_buttons_sleep_irq_ready() ? "ready" : "timer-only");
     thread_terminate(current_thread());
 }
 
@@ -447,7 +447,7 @@ int baldurSleepSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
 
     SleepTelemetrySnapshot snap = {};
     snap.enabled = __atomic_load_n(&gEnabled, __ATOMIC_ACQUIRE);
-    snap.stage = __atomic_load_n(&gStage, __ATOMIC_ACQUIRE);
+    snap.stage = gStageMachine.load();
     snap.hold = __atomic_load_n(&wuji_sleep_hold, __ATOMIC_ACQUIRE);
     snap.wake_source = __atomic_load_n(&gCycle.last_wake_source, __ATOMIC_ACQUIRE);
     snap.masked_gpios = gTlmmCtx.last_masked_count;
@@ -499,7 +499,7 @@ extern "C" void baldur_sleep_on_wake_irq_lost(void) {
         if (armcpu_sleep_unregister) {
             armcpu_sleep_unregister();
         }
-        __atomic_store_n(&gStage, -8, __ATOMIC_RELEASE);
+        gStageMachine.mark_wake_irq_lost();
     }
 }
 
@@ -520,10 +520,10 @@ extern "C" void baldur_sleep_start(void) {
     gWakeAfterS = wakeAfter;
 
     __atomic_store_n(&gEnabled, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gStage, 1, __ATOMIC_RELEASE);
+    gStageMachine.set_init();
 
     if (!armcpu_sleep_register || !armcpu_sleep_unregister || !armcpu_complete_cpu_init_once) {
-        __atomic_store_n(&gStage, -1, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-1);
         printf("BALDUR Sleep: ArmCpu sleep/once-init API absent\n");
         return;
     }
@@ -540,7 +540,7 @@ extern "C" void baldur_sleep_start(void) {
         }
         gTlmmVa = gTlmmMap ? static_cast<uintptr_t>(gTlmmMap->getVirtualAddress()) : 0u;
         if (gTlmmVa == 0u) {
-            __atomic_store_n(&gStage, -2, __ATOMIC_RELEASE);
+            gStageMachine.set_error(-2);
             printf("BALDUR Sleep: TLMM MMIO map failed\n");
             return;
         }
@@ -550,7 +550,7 @@ extern "C" void baldur_sleep_start(void) {
     if (kernel_thread_start(sleepInitThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     } else {
-        __atomic_store_n(&gStage, -5, __ATOMIC_RELEASE);
+        gStageMachine.set_error(-5);
         printf("BALDUR Sleep: failed to start init thread\n");
     }
 }

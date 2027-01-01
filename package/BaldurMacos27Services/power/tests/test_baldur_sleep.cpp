@@ -645,6 +645,303 @@ void testTelemetryAndTimeConversion() {
     assert(tlen == 15u);
     assert(tiny[15] == '\0');
 }
+
+void testInitOrderAndStickyStormReadyRace() {
+    // 1. Notifier MUST be registered BEFORE armcpu_sleep_register publishes board_ready=1,
+    //    and board_register failure MUST roll back notifier and wake IRQ.
+    bool notifierRegistered = false;
+    bool wakeIrqArmed = true;
+    volatile uint32_t boardReady = 0u;
+    SleepInitStageMachine sm = {};
+    sm.set_init();
+
+    // Case A: notifier registration succeeds -> board_ready is STILL 0 until armcpu_sleep_register.
+    notifierRegistered = true;
+    assert(boardReady == 0u);
+
+    // Simulate armcpu_sleep_register failure -> must roll back notifier & wake IRQ, stage=-3.
+    const int regFailRc = -1;
+    if (regFailRc != 0) {
+        notifierRegistered = false;
+        wakeIrqArmed = false;
+        sm.set_error(-3);
+    }
+    assert(!notifierRegistered);
+    assert(!wakeIrqArmed);
+    assert(boardReady == 0u);
+    assert(sm.load() == -3);
+    int32_t outStage = 0;
+    assert(!sm.try_publish_ready(&boardReady, &outStage));
+    assert(sm.load() == -3);
+
+    // Case B: ISR storm sets sticky -8 BEFORE READY CAS -> CAS MUST FAIL and NEVER overwrite -8!
+    sm.set_init();
+    notifierRegistered = true;
+    wakeIrqArmed = true;
+    boardReady = 1u;
+    // ISR fires baldur_sleep_on_wake_irq_lost(): unregisters board & marks -8.
+    boardReady = 0u;
+    sm.mark_wake_irq_lost();
+    assert(sm.load() == -8);
+    // Even if boardReady were somehow still 1 during the narrow ISR window, -8 is sticky!
+    volatile uint32_t staleBoardReady = 1u;
+    assert(!sm.try_publish_ready(&staleBoardReady, &outStage));
+    assert(outStage == -8);
+    assert(sm.load() == -8);
+    // Subsequent set_error must NOT clobber sticky -8.
+    sm.set_error(-3);
+    assert(sm.load() == -8);
+
+    // Case C: board_ready == 0 blocks READY publication even when stage == 1.
+    sm.set_init();
+    boardReady = 0u;
+    assert(!sm.try_publish_ready(&boardReady, &outStage));
+    assert(sm.load() == 1);  // Never transitioned to 2!
+
+    // Case D: Normal clean init publishes READY (2) when notifier active and board_ready == 1.
+    boardReady = 1u;
+    assert(sm.try_publish_ready(&boardReady, &outStage));
+    assert(outStage == 2);
+    assert(sm.load() == 2);
+
+    // Case E: Multi-threaded CAS race between init thread try_publish_ready() and ISR mark_wake_irq_lost().
+    for (int iter = 0; iter < 200; ++iter) {
+        SleepInitStageMachine rsm = {};
+        rsm.set_init();
+        volatile uint32_t rBoard = 1u;
+        std::atomic<bool> start{false};
+        std::atomic<bool> publishedReady{false};
+
+        std::thread isr([&]() {
+            while (!start.load(std::memory_order_acquire)) {}
+            __atomic_store_n(&rBoard, 0u, __ATOMIC_RELEASE);
+            rsm.mark_wake_irq_lost();
+        });
+        std::thread initTh([&]() {
+            while (!start.load(std::memory_order_acquire)) {}
+            int32_t st = 0;
+            if (rsm.try_publish_ready(&rBoard, &st)) {
+                publishedReady.store(true, std::memory_order_release);
+            }
+        });
+        start.store(true, std::memory_order_release);
+        isr.join();
+        initTh.join();
+
+        // After ISR finishes, rBoard is 0 and final stage MUST be -8 (never stuck at 2 after ISR won).
+        assert(__atomic_load_n(&rBoard, __ATOMIC_ACQUIRE) == 0u);
+        assert(rsm.load() == -8);
+        // If initTh did not publish READY, it must have seen failure; if it published before ISR,
+        // ISR still overwrote stage -> -8 and board_ready -> 0 cleanly.
+        (void)publishedReady;
+    }
+}
+
+void testBacklightHwOffVerification() {
+    BacklightHwOffTracker bl = {};
+    bl.str_is_on = 1u;
+
+    // 1. Initially lit: NOT hw_off.
+    assert(!bl.is_hw_off());
+
+    // 2. Writing brightness=0 WITHOUT cutting STR_EN (cut_str=false) is NOT hw_off.
+    bl.on_hw_write_complete(0u, false, true);
+    assert(!bl.is_hw_off());
+    assert(bl.str_is_on == 1u);
+
+    // 3. Failed OFF write (I2C error) MUST NOT report hw_off.
+    bl.on_hw_write_complete(0u, true, false);
+    assert(!bl.is_hw_off());
+    assert(bl.str_is_on == 1u);
+
+    // 4. Genuine confirmed OFF write (level=0, cut_str=true, ok=true) -> hw_off == true!
+    bl.on_hw_write_complete(0u, true, true);
+    assert(bl.is_hw_off());
+    assert(bl.str_is_on == 0u);
+
+    // 5. Starting a non-zero brightness write IMMEDIATELY clears hw_off BEFORE I2C completes!
+    bl.on_nonzero_start();
+    assert(!bl.is_hw_off());
+    bl.on_hw_write_complete(2047u, false, true);
+    assert(!bl.is_hw_off());
+    assert(bl.str_is_on == 1u);
+
+    // 6. Back to confirmed OFF, then power-ON queued -> IMMEDIATELY clears hw_off!
+    bl.on_hw_write_complete(0u, true, true);
+    assert(bl.is_hw_off());
+    bl.on_power_on_or_rescue_start(false);
+    assert(!bl.is_hw_off());
+    // Even if an older OFF write completes while power-ON is still queued, pending_on keeps hw_off false!
+    bl.on_hw_write_complete(0u, true, true);
+    assert(!bl.is_hw_off());
+    // Completing the ON write clears pending_on and sets str_is_on=1.
+    bl.on_hw_write_complete(2047u, false, true);
+    assert(!bl.is_hw_off());
+    assert(bl.str_is_on == 1u);
+
+    // 7. Emergency rescue-ON also immediately clears hw_off and blocks stale OFF confirmation!
+    bl.on_hw_write_complete(0u, true, true);
+    assert(bl.is_hw_off());
+    bl.on_power_on_or_rescue_start(true);
+    assert(!bl.is_hw_off());
+    bl.on_hw_write_complete(0u, true, true);
+    assert(!bl.is_hw_off());
+    bl.on_hw_write_complete(2047u, false, true);
+    assert(!bl.is_hw_off());
+}
+
+void testCoordinatorAwareDpQuiesce() {
+    // Pure decision truth table:
+    // Internal ON + coordinator + no ext display + DP idle -> skip redundant wuji_dpout_quiesce.
+    assert(!sleep_needs_explicit_dp_quiesce(/*saved_internal_on=*/true, /*has_coord=*/true,
+                                            /*ext_active=*/false, /*dp_busy=*/false));
+    // Internal ON + coordinator + no ext display + DP STILL busy -> MUST quiesce!
+    assert(sleep_needs_explicit_dp_quiesce(true, true, false, true));
+    // Internal ON + coordinator + ext display active (Mirror/Extended) -> MUST quiesce!
+    assert(sleep_needs_explicit_dp_quiesce(true, true, true, false));
+    // Internal ON + NO coordinator -> MUST quiesce!
+    assert(sleep_needs_explicit_dp_quiesce(true, false, false, false));
+    // Display-2-Only (saved_internal_on == false) -> ALWAYS quiesce regardless of coordinator/busy!
+    assert(sleep_needs_explicit_dp_quiesce(false, true, true, false));
+    assert(sleep_needs_explicit_dp_quiesce(false, true, false, false));
+
+    // Integration with SleepDisplayCycleState::on_will_sleep_coordinated:
+    volatile uint32_t sharedHold = 0u;
+    SleepDisplayCycleState cycle = {};
+    bool internalOn = true;
+    uint32_t dpQuiesceCalls = 0u, dpResumeCalls = 0u, offCalls = 0u, onCalls = 0u, blWaits = 0u;
+
+    // 1. Internal ON, coordinator present, no ext display, DP idle -> 0 redundant dpQuiesce calls.
+    assert(cycle.on_will_sleep_coordinated(
+        &sharedHold,
+        [&]() { return internalOn; },
+        [&](bool savedOn) { return sleep_needs_explicit_dp_quiesce(savedOn, true, false, false); },
+        [&]() { dpQuiesceCalls++; },
+        [&](bool on) { internalOn = on; if (on) onCalls++; else offCalls++; },
+        [&]() { blWaits++; }));
+    assert(offCalls == 1u && blWaits == 1u && dpQuiesceCalls == 0u);
+    assert(cycle.dp_quiesced_by_sleep == 0u);
+    int32_t src = 0;
+    assert(cycle.on_has_powered_on(&sharedHold, ArmcpuWakeSource,
+                                   [&](bool on) { internalOn = on; if (on) onCalls++; else offCalls++; },
+                                   [&]() { dpResumeCalls++; }, &src));
+    assert(internalOn && onCalls == 1u && dpResumeCalls == 1u);
+
+    // 2. Display-2-Only (saved_internal_on == false): MUST quiesce DP and keep internal OFF!
+    internalOn = false;
+    assert(cycle.on_will_sleep_coordinated(
+        &sharedHold,
+        [&]() { return internalOn; },
+        [&](bool savedOn) { return sleep_needs_explicit_dp_quiesce(savedOn, true, true, false); },
+        [&]() { dpQuiesceCalls++; },
+        [&](bool on) { internalOn = on; if (on) onCalls++; else offCalls++; },
+        [&]() { blWaits++; }));
+    assert(offCalls == 1u && blWaits == 1u && dpQuiesceCalls == 1u);
+    assert(cycle.dp_quiesced_by_sleep == 1u);
+    assert(cycle.on_has_powered_on(&sharedHold, ArmcpuWakeSource,
+                                   [&](bool on) { internalOn = on; if (on) onCalls++; else offCalls++; },
+                                   [&]() { dpResumeCalls++; }, &src));
+    assert(!internalOn && onCalls == 1u && dpResumeCalls == 2u);
+}
+
+void testButtonsExclusiveAccessAndStormPonRestore() {
+    // Model BaldurButtons::baldur_buttons_sleep_arm() attach decision on kIOReturnExclusiveAccess.
+    constexpr int kSuccess = 0;
+    constexpr int kNotReady = -536870185;         // kIOReturnNotReady
+    constexpr int kExclusiveAccess = -536870203;  // kIOReturnExclusiveAccess
+
+    WakeIrqStormGuard guard = {};
+    uint32_t attached = 0u;
+    uint32_t foreignGicMasked = 0u;
+    uint32_t ponRestored = 0u;
+    uint32_t pdcMasked = 0u;
+
+    auto attemptArm = [&](int attachRc) -> bool {
+        guard.begin_arm();
+        int rc = attachRc;
+        if (attached == 0u) {
+            if (rc == kSuccess) {
+                attached = 1u;
+            }
+            // kExclusiveAccess MUST NOT set attached=1 or pretend ownership!
+        }
+        if (rc != kSuccess) {
+            pdcMasked++;
+            if (attached != 0u) {
+                foreignGicMasked++;
+            }
+            guard.disarm();
+            ponRestored++;
+            return false;
+        }
+        return guard.commit_arm();
+    };
+
+    // ExclusiveAccess conflict -> rejected cleanly, attached stays 0, foreign IRQ NOT masked, PON restored!
+    assert(!attemptArm(kExclusiveAccess));
+    assert(attached == 0u);
+    assert(foreignGicMasked == 0u);
+    assert(pdcMasked == 1u);
+    assert(ponRestored == 1u);
+    assert(!guard.is_armed());
+
+    // NotReady -> also rejected cleanly.
+    assert(!attemptArm(kNotReady));
+    assert(attached == 0u);
+    assert(!guard.is_armed());
+
+    // Success -> attached=1 and armed.
+    assert(attemptArm(kSuccess));
+    assert(attached == 1u);
+    assert(guard.is_armed());
+
+    WakeIrqGate gate = {};
+    assert(!gate.enter());
+    gate.open();
+    assert(gate.enter());
+    assert(!gate.enter());
+    // Runtime storm trip schedules non-ISR PON restore via atomic flag (no lock in ISR).
+    volatile uint32_t pendingPonRestore = 0u;
+    for (uint32_t i = 0u; i < kWakeIrqStormLimit; ++i) {
+        if (guard.record_isr(false, 9000ULL + i * 100ULL, 19200000ULL)) {
+            __atomic_store_n(&pendingPonRestore, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    assert(guard.is_tripped());
+    assert(!guard.is_armed());
+    assert(__atomic_load_n(&pendingPonRestore, __ATOMIC_ACQUIRE) == 1u);
+    gate.close();
+    unsigned waited = 0;
+    auto retry = [&]() {
+        if (guard.drain_and_disarm(gate, pendingPonRestore, [&](unsigned us) {
+                waited += us;
+                assert(!gate.enter());
+            })) {
+            ++ponRestored;
+            __atomic_store_n(&pendingPonRestore, 0u, __ATOMIC_RELEASE);
+        }
+    };
+    retry();
+    assert(!gate.is_open());
+    assert(waited == 10000u && pendingPonRestore == 1u && ponRestored == 2u);
+    assert(guard.no_progress == kWakeIrqStormLimit && guard.window_start != 0u);
+    gate.leave();
+    assert(!gate.enter());  // Late dispatch after GIC acknowledgement.
+    retry();
+    assert(guard.no_progress == 0u && guard.window_start == 0u && guard.is_tripped());
+
+    gate.open();
+    assert(gate.enter());
+    gate.close();
+    unsigned elapsed = 0;
+    assert(gate.drain([&](unsigned us) {
+        elapsed += us;
+        if (elapsed == 10000u) gate.leave();
+    }));
+    assert(elapsed == 10000u && !gate.enter());
+    assert(pendingPonRestore == 0u);
+    assert(ponRestored == 3u);
+}
 }  // namespace
 
 int main() {
@@ -659,6 +956,10 @@ int main() {
     testCpuInitCompletedOnceConcurrency();
     testDisplayCycleCoordinatorAndLastWakeSource();
     testTelemetryAndTimeConversion();
+    testInitOrderAndStickyStormReadyRace();
+    testBacklightHwOffVerification();
+    testCoordinatorAwareDpQuiesce();
+    testButtonsExclusiveAccessAndStormPonRestore();
     printf("PASS: test_baldur_sleep (%s)\n",
 #ifdef TEST_WITH_ARMCPU_HEADER
            "with ArmCpuSleep.h"

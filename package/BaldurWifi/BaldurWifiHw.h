@@ -41,6 +41,8 @@ int baldur_wifi_hw_master(int on);
 void baldur_wifi_hw_quiesce(int assert_reset);
 int baldur_wifi_hw_quiesce_ex(int assert_reset, int emergency);
 int baldur_wifi_hw_dbi_ok(void);
+int baldur_wifi_hw_msi_parf_enable(int on);
+int baldur_wifi_hw_msi_parf_diag(uint32_t *status, uint32_t *mask);
 int baldur_wifi_hw_cfg_read(int off, int size, uint32_t *v);
 int baldur_wifi_hw_cfg_write(int off, int size, uint32_t v);
 int baldur_wifi_hw_health(void);

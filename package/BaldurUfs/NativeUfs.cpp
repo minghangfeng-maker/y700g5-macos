@@ -2042,7 +2042,24 @@ static bool gBootARoOpen = false;
 static uint64_t gBootBFirst = 0, gBootBBlocks = 0;
 static bool gBootBOpen = false;
 
+// BootSwitch keeps a direct buffer wired and inaccessible on this result.
+static constexpr int kBootDmaPending = -4;
+static constexpr int kBootTransportStopped = -5;
+
+static int bootIoFailure ()
+{
+  return gHost.poisoned ? kBootTransportStopped : -2;
+}
+
+static int bootWindowRead (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  bool pending = false;
+  const IOReturn rc = hostRead4k (lun, lba, blocks, dst, &pending);
+  return pending ? kBootDmaPending : (rc == kIOReturnSuccess ? 0 : bootIoFailure ());
+}
+
 /* Full Primary + Backup GPT integrity, CRC32, non-overlap, and strict active-slot verifier for LUN 4. */
+// GPT scratch is freed even on failed verification. Keep it off the PRDT.
 static bool verifyLun4GptPartition (const char *targetName, bool requireActiveBootA,
                                     uint64_t *outFirst, uint64_t *outBlocks, const char **why)
 {
@@ -2061,7 +2078,7 @@ static bool verifyLun4GptPartition (const char *targetName, bool requireActiveBo
 
   bool ok = false;
   do {
-    if (hostRead4k (4U, 1ULL, 1U, pri) != kIOReturnSuccess) { fail ("primary GPT header read"); break; }
+    if (hostRead4k (4U, 1ULL, 1U, pri, nullptr, false) != kIOReturnSuccess) { fail ("primary GPT header read"); break; }
     if (baldurLe32 (pri) != 0x20494645U || baldurLe32 (pri + 4) != 0x54524150U) { fail ("primary GPT magic"); break; }
     if (baldurLe32 (pri + 8) != 0x00010000U || baldurLe32 (pri + 12) != kBaldurGptHeaderSize || baldurLe32 (pri + 20) != 0U) {
       fail ("primary GPT revision/size"); break;
@@ -2087,7 +2104,7 @@ static bool verifyLun4GptPartition (const char *targetName, bool requireActiveBo
       fail ("primary GPT usable range"); break;
     }
 
-    if (hostRead4k (4U, lastLba, 1U, bak) != kIOReturnSuccess) { fail ("backup GPT header read"); break; }
+    if (hostRead4k (4U, lastLba, 1U, bak, nullptr, false) != kIOReturnSuccess) { fail ("backup GPT header read"); break; }
     if (baldurLe32 (bak) != 0x20494645U || baldurLe32 (bak + 4) != 0x54524150U ||
         baldurLe32 (bak + 8) != 0x00010000U || baldurLe32 (bak + 12) != kBaldurGptHeaderSize || baldurLe32 (bak + 20) != 0U ||
         baldurCrc32 (bak, kBaldurGptHeaderSize, true) != baldurLe32 (bak + 16) ||
@@ -2103,11 +2120,11 @@ static bool verifyLun4GptPartition (const char *targetName, bool requireActiveBo
       fail ("backup GPT entries LBA"); break;
     }
 
-    if (hostRead4k (4U, priEntriesLba, entryBlocks, pri) != kIOReturnSuccess ||
+    if (hostRead4k (4U, priEntriesLba, entryBlocks, pri, nullptr, false) != kIOReturnSuccess ||
         baldurCrc32 (pri, entryBytes) != priEntriesCrc) {
       fail ("primary GPT entries read/CRC"); break;
     }
-    if (hostRead4k (4U, bakEntriesLba, entryBlocks, bak) != kIOReturnSuccess ||
+    if (hostRead4k (4U, bakEntriesLba, entryBlocks, bak, nullptr, false) != kIOReturnSuccess ||
         baldurCrc32 (bak, entryBytes) != priEntriesCrc ||
         !baldurBytesEqual (pri, bak, entryBytes)) {
       fail ("backup GPT entries mismatch/CRC"); break;
@@ -2196,7 +2213,7 @@ extern "C" void baldur_ufs_boota_close (void)
 extern "C" int baldur_ufs_boota_read (uint64_t relLba, uint32_t sectors, void *dst)
 {
   if (!gBootARoOpen || !dst || !sectors || relLba >= gBootARoBlocks || sectors > gBootARoBlocks - relLba) return -1;
-  return native_ufs_part_read (4U, gBootARoFirst + relLba, sectors, dst) ? 0 : -2;
+  return bootWindowRead (4U, gBootARoFirst + relLba, sectors, dst);
 }
 
 extern "C" int baldur_ufs_boota_write (uint64_t relLba, uint32_t sectors, const void *src, int fua)
@@ -2206,7 +2223,7 @@ extern "C" int baldur_ufs_boota_write (uint64_t relLba, uint32_t sectors, const 
   const uint8_t *p = static_cast<const uint8_t *> (src);
   while (sectors) {
     const uint32_t chunk = sectors > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : sectors;
-    if (hostWrite4kLun4BootA (gBootAFirst + relLba, chunk, p, true) != kIOReturnSuccess) return -2;
+    if (hostWrite4kLun4BootA (gBootAFirst + relLba, chunk, p, true) != kIOReturnSuccess) return bootIoFailure ();
     p += static_cast<uint64_t> (chunk) * 4096ULL;
     relLba += chunk;
     sectors -= chunk;
@@ -2240,7 +2257,7 @@ extern "C" int baldur_ufs_bootb_init (uint64_t *outFirst, uint64_t *outBlocks)
 extern "C" int baldur_ufs_bootb_read (uint64_t relLba, uint32_t sectors, void *dst)
 {
   if (!gBootBOpen || !dst || !sectors || relLba >= gBootBBlocks || sectors > gBootBBlocks - relLba) return -1;
-  return native_ufs_part_read (4U, gBootBFirst + relLba, sectors, dst) ? 0 : -2;
+  return bootWindowRead (4U, gBootBFirst + relLba, sectors, dst);
 }
 
 // ---- Strictly bounded LUN 0 baldur_esp (rw) access for ESP self-update ----
@@ -2270,7 +2287,7 @@ static bool verifyLun0EspPartition (BaldurEspWindow *out, const char **why)
     ufsRootPartition (),
   };
   auto readBlocks = [] (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) -> bool {
-    return hostRead4k (lun, lba, blocks, dst) == kIOReturnSuccess;
+    return hostRead4k (lun, lba, blocks, dst, nullptr, false) == kIOReturnSuccess;
   };
   const char *detail = "";
   const bool ok = baldurVerifyEspPartition (spec, readBlocks, scratch, kBaldurVerifyScratchBytes, out, &detail);
@@ -2328,7 +2345,7 @@ extern "C" void baldur_ufs_esp_close (void)
 extern "C" int baldur_ufs_esp_read (uint64_t relLba, uint32_t sectors, void *dst)
 {
   if (!dst || !baldurEspValidateBlockRange (gEspRoOpen, gEspRoBlocks, relLba, sectors)) return -1;
-  return native_ufs_part_read (kBaldurEspLun, gEspRoFirst + relLba, sectors, dst) ? 0 : -2;
+  return bootWindowRead (kBaldurEspLun, gEspRoFirst + relLba, sectors, dst);
 }
 
 extern "C" int baldur_ufs_esp_write (uint64_t relLba, uint32_t sectors, const void *src, int fua)
@@ -2338,9 +2355,13 @@ extern "C" int baldur_ufs_esp_write (uint64_t relLba, uint32_t sectors, const vo
     return -1;
   }
   const uint8_t *p = static_cast<const uint8_t *> (src);
+  const uint32_t maxChunkSecs = static_cast<uint32_t> (kXferMax / 4096U);
   while (sectors) {
-    const uint32_t chunk = sectors > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : sectors;
-    if (hostWrite4kLun0Esp (gEspFirst + relLba, chunk, p, true) != kIOReturnSuccess) return -2;
+    const uint32_t chunk = sectors > maxChunkSecs ? maxChunkSecs : sectors;
+    bool pending = false;
+    const IOReturn rc = hostWrite4kLun0Esp (gEspFirst + relLba, chunk, p, true, &pending);
+    if (pending) return kBootDmaPending;
+    if (rc != kIOReturnSuccess) return bootIoFailure ();
     p += static_cast<uint64_t> (chunk) * 4096ULL;
     relLba += chunk;
     sectors -= chunk;

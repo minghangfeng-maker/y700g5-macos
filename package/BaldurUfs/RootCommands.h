@@ -544,19 +544,20 @@ static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
 
 // Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: one command of up to kXferMax straight into dst when it
 // qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
-static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst,
+                               bool *dmaPending = nullptr, bool direct = true)
 {
   if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
     return kIOReturnBadArgument;
   }
   UfsPrd prd[kMaxPrds];
-  const unsigned prds = blocks <= kXferMax / 4096 ? hostBuildPrds (dst, uint64_t (blocks) * 4096, prd) : 0;
+  const unsigned prds = direct && blocks <= kXferMax / 4096 ? hostBuildPrds (dst, uint64_t (blocks) * 4096, prd) : 0;
   if (!prds && blocks > kDataMax / 4096) {
     // Beyond one command: pieces of kXferMax (each tried for zero copy again), or of kDataMax through the data area.
     const uint32_t step = blocks > kXferMax / 4096 ? kXferMax / 4096 : kDataMax / 4096;
     for (uint32_t done = 0; done < blocks; done += step) {
       const uint32_t chunk = blocks - done > step ? step : blocks - done;
-      IOReturn status = hostRead4k (lun, lba + done, chunk, static_cast<uint8_t *> (dst) + uint64_t (done) * 4096);
+      IOReturn status = hostRead4k (lun, lba + done, chunk, static_cast<uint8_t *> (dst) + uint64_t (done) * 4096, dmaPending, direct);
       if (status != kIOReturnSuccess) return status;
     }
     return kIOReturnSuccess;
@@ -576,6 +577,9 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   if (status == kIOReturnSuccess && !prds) {
     memcpy (dst, slot.data, blocks * 4096U);
   }
+  // Inspect this slot before handoff. Only confirmed completion clears its bit.
+  if (dmaPending && prds && (__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & slot.bit))
+    *dmaPending = true;
   hostSlotGive (slot, pooled);
   return status;
 }
@@ -810,26 +814,45 @@ static void hostEspClose (void)
   gEspBlocks = 0;
 }
 
-static IOReturn hostWrite4kLun0Esp (uint64_t lba, uint32_t blocks, const void *src, bool fua)
+static IOReturn hostWrite4kLun0Esp (uint64_t lba, uint32_t blocks, const void *src, bool fua,
+                               bool *dmaPending = nullptr)
 {
   if (!gHost.ready || !__atomic_load_n (&gEspOpen, __ATOMIC_ACQUIRE) || !src || !blocks ||
-      blocks > kDataMax / 4096 || !fua) {
+      blocks > kXferMax / 4096 || !fua) {
     return kIOReturnBadArgument;
   }
   if (lba < gEspFirst || blocks > gEspBlocks || lba - gEspFirst > gEspBlocks - blocks) {
     return kIOReturnNotPermitted;
   }
+  UfsPrd prd[kMaxPrds];
+  const uint64_t totalBytes = uint64_t (blocks) * 4096ULL;
+  const unsigned prds = hostBuildPrds (src, totalBytes, prd);
+  if (!prds && blocks > kDataMax / 4096) {
+    for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
+      const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
+      const IOReturn st = hostWrite4kLun0Esp (
+          lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096ULL, fua, dmaPending);
+      if (st != kIOReturnSuccess) return st;
+    }
+    return kIOReturnSuccess;
+  }
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
-  memcpy (slot.data, src, blocks * 4096U);
+  gRootDiagnostic.lba = lba;
+  __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+  if (!prds) memcpy (slot.data, src, static_cast<size_t> (totalBytes));
   uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
   uint32_t scsi = 0;
   IOReturn status;
   for (unsigned attempt = 0;; ++attempt) {
-    status = hostScsiDir (slot, kBaldurEspLun, cdb, 10, 1, blocks * 4096U, 30000000, &scsi);
+    status = hostScsiDir (slot, kBaldurEspLun, cdb, 10, 1, static_cast<uint32_t> (totalBytes), 30000000, &scsi,
+                          prds ? prd : nullptr, prds, prds ? src : nullptr);
     if (!hostRetryable (status, scsi, attempt)) break;
   }
+  // Inspect this slot before handoff. Only confirmed completion clears its bit.
+  if (dmaPending && prds && (__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & slot.bit))
+    *dmaPending = true;
   hostSlotGive (slot, pooled);
   return status;
 }

@@ -162,6 +162,126 @@ enum WakeSource : int {
     WakeTimer = 2,
 };
 
+// ---- Init stage machine with sticky ISR storm loss (-8) and READY CAS ----
+// Prevents ISR baldur_sleep_on_wake_irq_lost() (-8) from ever being overwritten
+// back to READY (2), and requires armcpu_sleep_board_ready != 0 both before and
+// after the atomic 1 -> 2 publication.
+struct SleepInitStageMachine {
+    volatile int32_t stage;  // 0=off, 1=init, 2=ready, <0=error (-8=wake_irq_lost sticky)
+
+    void set_init() {
+        __atomic_store_n(&stage, 1, __ATOMIC_RELEASE);
+    }
+
+    // ISR-safe, lock-free sticky failure when wake IRQ storm breaker trips.
+    void mark_wake_irq_lost() {
+        __atomic_store_n(&stage, -8, __ATOMIC_RELEASE);
+    }
+
+    // Records a non-storm init error without clobbering a sticky -8 state.
+    void set_error(int32_t err) {
+        int32_t cur = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
+        while (cur != -8) {
+            if (__atomic_compare_exchange_n(&stage, &cur, err, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        }
+    }
+
+    bool try_publish_ready(const volatile uint32_t *board_ready, int32_t *out_stage = nullptr) {
+        if (!board_ready || __atomic_load_n(board_ready, __ATOMIC_ACQUIRE) == 0u) {
+            if (out_stage) *out_stage = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
+            return false;
+        }
+        int32_t expected = 1;
+        if (!__atomic_compare_exchange_n(&stage, &expected, 2, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (out_stage) *out_stage = expected;
+            return false;
+        }
+        if (__atomic_load_n(board_ready, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&stage, __ATOMIC_ACQUIRE) != 2) {
+            if (out_stage) *out_stage = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
+            return false;
+        }
+        if (out_stage) *out_stage = 2;
+        return true;
+    }
+
+    int32_t load() const {
+        return __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
+    }
+};
+
+// ---- Confirmed hardware backlight-off state machine (mirrors BaldurBacklight.cpp) ----
+// True ONLY after a brightness==0 + STR_EN==0 hardware write succeeds, and
+// immediately cleared when any non-zero brightness, power-on, or rescue starts.
+struct BacklightHwOffTracker {
+    volatile uint32_t hw_confirmed_off;
+    volatile uint32_t str_is_on;
+    volatile uint32_t pending_on;
+    volatile uint32_t pending_rescue;
+
+    void on_power_on_or_rescue_start(bool is_rescue) {
+        __atomic_store_n(&hw_confirmed_off, 0u, __ATOMIC_RELEASE);
+        if (is_rescue) {
+            __atomic_store_n(&pending_rescue, 1u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&pending_on, 1u, __ATOMIC_RELEASE);
+        }
+    }
+
+    void on_nonzero_start() {
+        __atomic_store_n(&hw_confirmed_off, 0u, __ATOMIC_RELEASE);
+    }
+
+    void on_hw_write_complete(uint32_t level, bool cut_str, bool ok) {
+        const bool want_on = (level > 0u) || !cut_str;
+        if (ok) {
+            __atomic_store_n(&str_is_on, want_on ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        if (ok && level == 0u && !want_on) {
+            __atomic_store_n(&hw_confirmed_off, 1u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&hw_confirmed_off, 0u, __ATOMIC_RELEASE);
+        }
+        if (want_on) {
+            __atomic_store_n(&pending_on, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&pending_rescue, 0u, __ATOMIC_RELEASE);
+        }
+    }
+
+    bool is_hw_off() const {
+        if (__atomic_load_n(&pending_on, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&pending_rescue, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        return (__atomic_load_n(&hw_confirmed_off, __ATOMIC_ACQUIRE) != 0u) &&
+               (__atomic_load_n(&str_is_on, __ATOMIC_ACQUIRE) == 0u);
+    }
+};
+
+// ---- Decision helper for whether BaldurSleep must explicitly quiesce DP ----
+// Avoids redundant concurrent wuji_dpout_quiesce when GopDisplaySupport's
+// coordinator already handles DP quiesce (internal display transitioned OFF
+// with no active external display and DP already idle under wuji_sleep_hold),
+// while ALWAYS quiescing DP when saved_internal_on == false (Display-2-Only),
+// when an external display is active, when no coordinator exists, or when DP
+// is still busy.
+inline bool sleep_needs_explicit_dp_quiesce(bool saved_internal_on,
+                                            bool has_coordinator,
+                                            bool ext_display_active,
+                                            bool dp_busy) {
+    if (!saved_internal_on) {
+        return true;  // Display-2-Only (or internal already off): coordinator won't transition internal.
+    }
+    if (!has_coordinator || ext_display_active || dp_busy) {
+        return true;
+    }
+    return false;
+}
+
 // ---- Single atomic once-entry helper (mirrors ArmCpu::armcpu_complete_cpu_init_once) ----
 struct CpuInitOnceMachine {
     uint32_t state;      // 0 = not started, 1 = in progress, 2 = done
@@ -193,6 +313,32 @@ enum WakeIrqState : uint32_t {
     WakeIrqTripped  = 3u,
 };
 
+// Zero initialization closes admission. A single CAS also excludes overlapping
+// handlers from the shared command channel and non-atomic storm counters.
+struct WakeIrqGate {
+    enum : uint32_t { Busy = 1u, Open = 2u };
+    uint32_t bits;
+
+    bool is_open() const { return (__atomic_load_n(&bits, __ATOMIC_ACQUIRE) & Open) != 0u; }
+    void open() { __atomic_store_n(&bits, Open, __ATOMIC_RELEASE); }
+    void close() { __atomic_fetch_and(&bits, Busy, __ATOMIC_ACQ_REL); }
+    bool enter() {
+        uint32_t expected = Open;
+        return __atomic_compare_exchange_n(&bits, &expected, Open | Busy, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    void leave() { __atomic_fetch_and(&bits, Open, __ATOMIC_RELEASE); }
+
+    template <typename Delay>
+    bool drain(Delay delay) const {
+        for (unsigned i = 0; i < 100u; ++i) {
+            if (__atomic_load_n(&bits, __ATOMIC_ACQUIRE) == 0u) return true;
+            delay(100u);
+        }
+        return __atomic_load_n(&bits, __ATOMIC_ACQUIRE) == 0u;
+    }
+};
+
 struct WakeIrqStormGuard {
     uint32_t state;         // WakeIrqState
     uint32_t tripped;       // 1 once storm breaker tripped
@@ -214,6 +360,18 @@ struct WakeIrqStormGuard {
         uint32_t expected = WakeIrqArming;
         return __atomic_compare_exchange_n(&state, &expected, WakeIrqArmed, false,
                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    // Admission must already be closed. Leave counters untouched and the
+    // request outstanding until the last handler releases the channel.
+    template <typename Delay>
+    bool drain_and_disarm(WakeIrqGate &gate, volatile uint32_t &pending, Delay delay) {
+        if (!gate.drain(delay)) {
+            __atomic_store_n(&pending, 1u, __ATOMIC_RELEASE);
+            return false;
+        }
+        disarm();
+        return true;
     }
 
     void disarm() {
@@ -477,8 +635,35 @@ inline const char *wake_reason_name(uint32_t armcpu_reason, int wake_source) {
 struct SleepDisplayCycleState {
     SleepHoldMachine hold;
     uint32_t saved_internal_on;
+    uint32_t dp_quiesced_by_sleep;
     int32_t wake_source;
     int32_t last_wake_source;
+
+    template <typename IsInternalOnFn, typename ShouldQuiesceDpFn, typename QuiesceDpFn,
+              typename SetInternalPowerFn, typename WaitBlOffFn>
+    bool on_will_sleep_coordinated(volatile uint32_t *shared_hold,
+                                   IsInternalOnFn &&is_internal_on,
+                                   ShouldQuiesceDpFn &&should_quiesce_dp,
+                                   QuiesceDpFn &&quiesce_dp,
+                                   SetInternalPowerFn &&set_internal_power,
+                                   WaitBlOffFn &&wait_bl_off) {
+        if (!hold.enter_sleep(shared_hold)) {
+            return false;
+        }
+        __atomic_store_n(&wake_source, WakeNone, __ATOMIC_RELEASE);
+        __atomic_store_n(&dp_quiesced_by_sleep, 0u, __ATOMIC_RELEASE);
+        const bool internalOn = is_internal_on();
+        __atomic_store_n(&saved_internal_on, internalOn ? 1u : 0u, __ATOMIC_RELEASE);
+        if (internalOn) {
+            set_internal_power(false);
+            wait_bl_off();
+        }
+        if (should_quiesce_dp(internalOn)) {
+            quiesce_dp();
+            __atomic_store_n(&dp_quiesced_by_sleep, 1u, __ATOMIC_RELEASE);
+        }
+        return true;
+    }
 
     template <typename IsInternalOnFn, typename QuiesceDpFn, typename SetInternalPowerFn, typename WaitBlOffFn>
     bool on_will_sleep(volatile uint32_t *shared_hold,
@@ -486,18 +671,13 @@ struct SleepDisplayCycleState {
                        QuiesceDpFn &&quiesce_dp,
                        SetInternalPowerFn &&set_internal_power,
                        WaitBlOffFn &&wait_bl_off) {
-        if (!hold.enter_sleep(shared_hold)) {
-            return false;
-        }
-        __atomic_store_n(&wake_source, WakeNone, __ATOMIC_RELEASE);
-        const bool internalOn = is_internal_on();
-        __atomic_store_n(&saved_internal_on, internalOn ? 1u : 0u, __ATOMIC_RELEASE);
-        quiesce_dp();
-        if (internalOn) {
-            set_internal_power(false);
-            wait_bl_off();
-        }
-        return true;
+        return on_will_sleep_coordinated(
+            shared_hold,
+            is_internal_on,
+            [](bool) -> bool { return true; },
+            quiesce_dp,
+            set_internal_power,
+            wait_bl_off);
     }
 
     template <typename SetInternalPowerFn, typename ResumeDpFn>

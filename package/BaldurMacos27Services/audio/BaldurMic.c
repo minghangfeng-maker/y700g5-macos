@@ -260,12 +260,20 @@ give_reads(struct mic *m)
 }
 
 static void
-run(struct mic *m, uint64_t now)
+run(struct mic *m, uint64_t now, int quiet)
 {
 	if (!m->running) {
+		if (quiet) {
+			return;
+		}
 		run_begin(m, now);
 	}
-	if (!m->settled && now - m->dec_at >= MIC_HPF_MS) {
+	/*
+	 * The HPF settle strobes a TX macro register and busy-waits 1 ms. While the speaker is
+	 * starting/stopping (quiet) only capture buffers may be serviced, so defer the settle
+	 * until the quiet window ends; the startup 150 Hz corner simply stays a little longer.
+	 */
+	if (!m->settled && !quiet && now - m->dec_at >= MIC_HPF_MS) {
 		baldur_mic_hw_hpf_settle();
 		m->hpf_at = now;
 		m->settled = true;
@@ -481,6 +489,9 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 		}
 		switch (m->step) {
 		case StHwBringup: {
+			if (quiet) {
+				return;
+			}
 			const int rc = baldur_mic_hw_bringup();
 			if (rc != 0) {
 				WUJI_LOG("audio: mic: WCD9395 bringup failed rc=%d\n", rc);
@@ -491,6 +502,9 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 			continue;
 		}
 		case StStartDec: {
+			if (quiet) {
+				return;
+			}
 			const int rc = baldur_mic_hw_start_dec();
 			if (rc != 0) {
 				WUJI_LOG("audio: mic: TX DEC0 start failed rc=%d\n", rc);
@@ -502,7 +516,7 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 			continue;
 		}
 		case StRun:
-			run(m, now);
+			run(m, now, quiet);
 			if (m->error) continue;
 			return;
 		case StDrain:
@@ -517,6 +531,9 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 			go(m, m->step + 1u);
 			continue;
 		case StHwMute:
+			if (quiet) {
+				return;
+			}
 			if (!m->locked) {
 				baldur_mic_hw_set_mute(1);
 			}
@@ -646,6 +663,10 @@ mic_command(int value)
 	int err = wuji_mic_prepare();
 	if (err) return err;
 	if (!lck_mtx_try_lock(&baldur_mic_test_lock)) {
+		return EBUSY;
+	}
+	if (wuji_audio_asleep()) {
+		lck_mtx_unlock(&baldur_mic_test_lock);
 		return EBUSY;
 	}
 	__atomic_store_n(&m->result, -1, __ATOMIC_RELAXED);

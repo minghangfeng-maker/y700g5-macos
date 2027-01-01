@@ -2723,6 +2723,21 @@ uint32_t oppLevelForHz(uint64_t hz, uint32_t top)
     return l;
 }
 
+// BEGIN_BALDUR_A840_BOOST_HELPER
+constexpr uint32_t kDefaultInputBoostFloorMHz = 850u;
+
+inline uint64_t clampGpuInputBoostFloorHz(uint32_t mhz, uint32_t top)
+{
+    const uint32_t effTop = (top < 1u) ? 1u : (top >= kNGpu ? (kNGpu - 1u) : top);
+    const uint64_t minHz = kGpuOpps[0].hz;
+    const uint64_t maxHz = kGpuOpps[effTop - 1u].hz;
+    const uint64_t wantHz = uint64_t(mhz) * 1000000ull;
+    if (wantHz < minHz) return minHz;
+    if (wantHz > maxHz) return maxHz;
+    return wantHz;
+}
+// END_BALDUR_A840_BOOST_HELPER
+
 void checkSmmuFaults(void)
 {
     const uint32_t fsr = mmioRd(gSmmuVa, gGpuCbOff + A840_SMMU_CB_FSR);
@@ -2765,6 +2780,14 @@ void serviceThread(void *, wait_result_t)
     (void)PE_parse_boot_argn("baldur-a840-perf-max", &top, sizeof(top));
     if (top < 1u) top = 1u;
     if (top >= kNGpu) top = kNGpu - 1u;
+    uint32_t boostFloorMHz = kDefaultInputBoostFloorMHz;
+    (void)PE_parse_boot_argn("baldur-a840-boost-mhz", &boostFloorMHz, sizeof(boostFloorMHz));
+    const uint64_t inputBoostFloorHz = clampGpuInputBoostFloorHz(boostFloorMHz, top);
+    const uint32_t inputBoostOpp = oppLevelForHz(inputBoostFloorHz, top);
+    printf("BALDUR TurnipGpu: DCVS ready (fixed=%u top=%u/%uMHz boost_floor=%uMHz->opp%u/%uMHz)\n",
+           fixed ? 1u : 0u, top, kGpuOpps[top - 1u].hz / 1000000u,
+           static_cast<uint32_t>(inputBoostFloorHz / 1000000ull),
+           inputBoostOpp, kGpuOpps[inputBoostOpp - 1u].hz / 1000000u);
     uint32_t hangMs = 2000u;
     (void)PE_parse_boot_argn("baldur-turnip-hang-ms", &hangMs, sizeof(hangMs));
     if (hangMs < 50u) hangMs = 50u;
@@ -2891,7 +2914,7 @@ void serviceThread(void *, wait_result_t)
             if (boostMs < 50u) boostMs = 50u;
             if (boostMs > 200u) boostMs = 200u;
             const uint64_t twoX = 2ull * kGpuOpps[cur - 1u].hz;
-            boostHz = twoX > 578000000ull ? twoX : 578000000ull;
+            boostHz = twoX > inputBoostFloorHz ? twoX : inputBoostFloorHz;
             const uint64_t candUntil = nowNs + uint64_t(boostMs) * 1000000ull;
             if (candUntil > boostUntil) {
                 boostUntil = candUntil;

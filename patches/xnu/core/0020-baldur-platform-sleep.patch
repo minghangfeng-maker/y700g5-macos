@@ -61,18 +61,19 @@ index 4b42199..12305a0 100644
  		if (gSleepDisabledFlag) {
  			err = kPMConfigPreventSystemSleep;
  			break;
-@@ -8507,6 +8527,21 @@ IOPMrootDomain::dispatchPowerEvent(
+@@ -8507,6 +8527,22 @@ IOPMrootDomain::dispatchPowerEvent(
  				}
  			}
  
 +#if defined(__arm64__)
 +			/* baldur: platform-sleep=1 lifts /defaults/sleep-disabled only when ArmCpu's
-+			 * sleep hook and board wake source are both ready. */
-+			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
++			 * sleep hook and board wake source are both ready. Always latch opt-in so
++			 * checkSystemSleepAllowed() still enforces board_ready even if sleep-disabled=0. */
++			if (arm64_platform_sleep_hook != NULL) {
 +				uint32_t platformSleep = 0;
 +				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
 +					gBaldurPlatformSleepOptIn = true;
-+					if (&armcpu_sleep_board_ready != NULL &&
++					if (gSleepDisabledFlag && &armcpu_sleep_board_ready != NULL &&
 +					    __atomic_load_n(&armcpu_sleep_board_ready, __ATOMIC_ACQUIRE) != 0u) {
 +						gSleepDisabledFlag = 0;
 +						IOLog("PMRD: sleep enabled by platform-sleep\n");
@@ -308,7 +309,7 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 3e35085..43ed40d 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -1060,6 +1060,39 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
+@@ -1060,6 +1060,40 @@ processor_wait_for_start(processor_t processor, processor_start_kind_t start_kin
  
  		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
  		if (wait_result == THREAD_TIMED_OUT) {
@@ -322,6 +323,7 @@ index 3e35085..43ed40d 100644
 +				struct baldur_sleep_stats_view {
 +					uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
 +				};
++				_Static_assert(sizeof(struct baldur_sleep_stats_view) == 24, "baldur_sleep_stats_view prefix size");
 +				extern volatile struct baldur_sleep_stats_view armcpu_sleep_stats __attribute__((weak_import));
 +				uint32_t st[8] = { 0 }, fl[8] = { 0 };
 +				int32_t rc[8] = { 0 };

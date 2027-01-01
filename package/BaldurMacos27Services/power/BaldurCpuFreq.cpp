@@ -21,6 +21,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -40,6 +41,7 @@ uint32_t baldur_panel_hw_hz(void);
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern void *processor_array[] __attribute__((weak_import));
 extern void processor_cpu_load_info(void *processor, uint32_t ticks[4]) __attribute__((weak_import));
+int baldur_sched_bg_mcore(int enable) __attribute__((weak_import));
 }
 
 namespace {
@@ -56,6 +58,7 @@ volatile uint32_t gCpuLiveUtilPct[2]  = { 0u, 0u };
 volatile int32_t  gCpuLiveTempDeci[2] = { -1000, -1000 };
 volatile uint32_t gPanelHwHz          = 0u;
 volatile uint32_t gPowerProfile       = 0u;  // 0=balanced (default), 1=performance, 2=powersave
+volatile int32_t gBgMcoreActive = -1;  // -1 unavailable, 0 unrestricted, 1 prefer idle M cores
 volatile uint32_t gCpuDiagStage       = 0u;
 volatile int32_t  gCpuDiagRc          = 0;
 volatile uint32_t gCpuDiagPerfVer     = 0u;
@@ -79,7 +82,7 @@ CpuTelemetrySnapshot gCpuSnap = {
 
 void publishCpuSnap(uint32_t ready, const uint32_t mhz[2], const uint32_t maxMHz[2],
                     const uint32_t util[2], const int32_t tempDeci[2],
-                    uint32_t profile, uint32_t panelHz) {
+                    uint32_t panelHz) {
     if (!gCpuSnapLock) return;
     IOSimpleLockLock(gCpuSnapLock);
     gCpuSnap.seq++;
@@ -92,7 +95,7 @@ void publishCpuSnap(uint32_t ready, const uint32_t mhz[2], const uint32_t maxMHz
     gCpuSnap.utilPct[1] = util[1];
     gCpuSnap.tempDeci[0] = tempDeci[0];
     gCpuSnap.tempDeci[1] = tempDeci[1];
-    gCpuSnap.profile = profile;
+    gCpuSnap.profile = __atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE);
     gCpuSnap.panelHz = panelHz;
     IOSimpleLockUnlock(gCpuSnapLock);
 }
@@ -759,7 +762,63 @@ bool setDomainLevelWithFallback(unsigned d, uint32_t lvl, bool verifyGet,
     }
     return false;
 }
+
+// Prefer idle M cores for Utility/Background dispatch. Clutch shares a run queue.
+// Default is 1 in Balanced/Powersave and 0 in Performance (so SSH benchmarks aren't capped),
+// unless explicitly overridden via baldur-bg-mcore=<0|1> boot-arg.
+struct BgMcorePolicy {
+    bool     bootOverride;
+    uint32_t bootValue;
+    uint32_t active;
+    int32_t  applied;
+};
+
+inline uint32_t bgMcoreDefaultForProfile(uint32_t profile) {
+    return (profile == kProfilePerformance) ? 0u : 1u;
+}
+
+inline BgMcorePolicy bgMcoreInit(uint32_t profile, bool hasBootArg, uint32_t bootArgVal) {
+    BgMcorePolicy p = { false, 0u, bgMcoreDefaultForProfile(profile), -1 };
+    if (hasBootArg && bootArgVal <= 1u) {
+        p.bootOverride = true;
+        p.bootValue = bootArgVal;
+        p.active = bootArgVal;
+    }
+    return p;
+}
+
+inline void bgMcoreOnProfileChange(BgMcorePolicy &p, uint32_t newProfile) {
+    if (!p.bootOverride) {
+        p.active = bgMcoreDefaultForProfile(newProfile);
+    }
+}
+
+inline bool bgMcoreSetManual(BgMcorePolicy &p, uint32_t val) {
+    if (val > 1u) return false;
+    p.active = val;
+    return true;
+}
+
+inline bool bgMcoreInheritFromTg(uint32_t bgMcore) {
+    return (bgMcore == 0u);
+}
 // END_BALDUR_CPUFREQ_PURE_HELPERS
+
+IOLock *gBgMcoreLock = nullptr;
+BgMcorePolicy gBgMcorePolicy = { false, 0u, 1u, -1 };
+bool gBgMcoreSymWarned = false;
+
+void applyBgMcorePolicyLocked() {
+    const uint32_t want = gBgMcorePolicy.active;
+    if (gBgMcorePolicy.applied == (int32_t)want) return;
+    const bool ok = &baldur_sched_bg_mcore != nullptr && baldur_sched_bg_mcore((int)want);
+    gBgMcorePolicy.applied = ok ? (int32_t)want : -1;
+    __atomic_store_n(&gBgMcoreActive, gBgMcorePolicy.applied, __ATOMIC_RELEASE);
+    if (!ok && !gBgMcoreSymWarned) {
+        gBgMcoreSymWarned = true;
+        printf("BALDUR CpuFreq: M-core preference unavailable (requested=%u)\n", want);
+    }
+}
 
 uint64_t nowNs() {
     uint64_t ns = 0;
@@ -1375,7 +1434,6 @@ void cpufreqWorker(void *arg, wait_result_t) {
                __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
         __atomic_store_n(&gCpuWorkerReady, 1u, __ATOMIC_RELEASE);
         publishCpuSnap(1u, initMHz, initMaxMHz, lastUtil, lastTempDeci,
-                       __atomic_load_n(&gPowerProfile, __ATOMIC_ACQUIRE),
                        __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
 
         for (;;) {
@@ -1616,7 +1674,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
             };
             const uint32_t maxMHz[2]  = { domMHz(0, domTarget[0]), domMHz(1, domTarget[1]) };
             publishCpuSnap(1u, liveMHz, maxMHz, lastUtil, lastTempDeci,
-                           profile, __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
+                           __atomic_load_n(&gPanelHwHz, __ATOMIC_ACQUIRE));
         }
     }
 
@@ -1684,22 +1742,55 @@ static int baldur_power_profile_sysctl(struct sysctl_oid *, void *, int, struct 
     if (inErr) return inErr;
     if (val < (int)kProfileBalanced || val > (int)kProfilePowersave) return EINVAL;
     if (__atomic_load_n(&gCpuWorkerReady, __ATOMIC_ACQUIRE) == 0u) return ENXIO;
+    if (!gBgMcoreLock) return ENXIO;
+    IOLockLock(gBgMcoreLock);
     __atomic_store_n(&gPowerProfile, (uint32_t)val, __ATOMIC_RELEASE);
     if (gCpuSnapLock) {
         IOSimpleLockLock(gCpuSnapLock);
         gCpuSnap.profile = (uint32_t)val;
         IOSimpleLockUnlock(gCpuSnapLock);
     }
+    bgMcoreOnProfileChange(gBgMcorePolicy, (uint32_t)val);
+    applyBgMcorePolicyLocked();
+    const int applied = gBgMcorePolicy.applied;
+    IOLockUnlock(gBgMcoreLock);
     thread_wakeup(event_t(&gBoostWait));
-    printf("BALDUR CpuFreq: power_profile=%d (%s)\n",
+    printf("BALDUR CpuFreq: power_profile=%d (%s) bg_mcore=%d\n",
            val, val == (int)kProfilePerformance ? "performance"
-              : val == (int)kProfilePowersave   ? "powersave" : "balanced");
+              : val == (int)kProfilePowersave   ? "powersave" : "balanced",
+           applied);
+    return 0;
+}
+
+static int baldur_bg_mcore_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int val = (int)__atomic_load_n(&gBgMcoreActive, __ATOMIC_ACQUIRE);
+    const int err = SYSCTL_OUT(req, &val, sizeof(val));
+    if (err || !req->newptr) return err;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (req->newlen != sizeof(val)) return EINVAL;
+    const int inErr = SYSCTL_IN(req, &val, sizeof(val));
+    if (inErr) return inErr;
+    if (val < 0 || val > 1) return EINVAL;
+    if (!gBgMcoreLock) return ENXIO;
+    IOLockLock(gBgMcoreLock);
+    (void)bgMcoreSetManual(gBgMcorePolicy, (uint32_t)val);
+    applyBgMcorePolicyLocked();
+    const bool available = gBgMcorePolicy.applied >= 0;
+    const bool bootOvr = gBgMcorePolicy.bootOverride;
+    IOLockUnlock(gBgMcoreLock);
+    if (!available) return ENOTSUP;
+    printf("BALDUR CpuFreq: bg_mcore=%d (%s, boot_override=%u)\n",
+           val, val ? "idle M-core preferred" : "P-core allowed", bootOvr ? 1u : 0u);
     return 0;
 }
 
 static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) return EPERM;
+    if (gBgMcoreLock) IOLockLock(gBgMcoreLock);
     const CpuTelemetrySnapshot snap = readCpuSnap();
+    const uint32_t requested = gBgMcorePolicy.active;
+    const int bgMcore = gBgMcorePolicy.applied;
+    if (gBgMcoreLock) IOLockUnlock(gBgMcoreLock);
     const uint32_t diagStage = __atomic_load_n(&gCpuDiagStage, __ATOMIC_ACQUIRE);
     const int32_t  diagRc    = __atomic_load_n(&gCpuDiagRc, __ATOMIC_ACQUIRE);
     const uint32_t diagVer   = __atomic_load_n(&gCpuDiagPerfVer, __ATOMIC_ACQUIRE);
@@ -1707,24 +1798,24 @@ static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysct
     const uint32_t diagF1    = __atomic_load_n(&gCpuDiagFlags[1], __ATOMIC_ACQUIRE);
     const uint32_t diagO0    = __atomic_load_n(&gCpuDiagOpps[0], __ATOMIC_ACQUIRE);
     const uint32_t diagO1    = __atomic_load_n(&gCpuDiagOpps[1], __ATOMIC_ACQUIRE);
-    char text[320];
+    char text[448];
     int n;
     if (snap.ready) {
         n = snprintf(text, sizeof(text),
                      "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
-                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u opps=%u/%u ver=0x%x\n",
+                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u opps=%u/%u ver=0x%x bg_mcore=%d bg_mcore_requested=%u\n",
                      snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
                      snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
-                     snap.profile, snap.panelHz, snap.ready, diagO0, diagO1, diagVer);
+                     snap.profile, snap.panelHz, snap.ready, diagO0, diagO1, diagVer, bgMcore, requested);
     } else {
         n = snprintf(text, sizeof(text),
                      "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
                      "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u "
-                     "stage=%u rc=%d ver=0x%x f=0x%x/0x%x opps=%u/%u\n",
+                     "stage=%u rc=%d ver=0x%x f=0x%x/0x%x opps=%u/%u bg_mcore=%d bg_mcore_requested=%u\n",
                      snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
                      snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
                      snap.profile, snap.panelHz, snap.ready,
-                     diagStage, diagRc, diagVer, diagF0, diagF1, diagO0, diagO1);
+                     diagStage, diagRc, diagVer, diagF0, diagF1, diagO0, diagO1, bgMcore, requested);
     }
     if (n < 0) {
         text[0] = '\0';
@@ -1735,6 +1826,7 @@ static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysct
 }
 
 static struct sysctl_oid gPowerProfileOid;
+static struct sysctl_oid gBgMcoreOid;
 static struct sysctl_oid gCpuInfoOid;
 static bool gCpuSysctlsReg = false;
 
@@ -1749,6 +1841,16 @@ static void registerCpuSysctls() {
     gPowerProfileOid.oid_descr = "BALDUR CPU power profile (0=balanced, 1=performance, 2=powersave)";
     gPowerProfileOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gPowerProfileOid);
+
+    gBgMcoreOid.oid_parent = &sysctl__kern_children;
+    gBgMcoreOid.oid_number = OID_AUTO;
+    gBgMcoreOid.oid_kind = (int)(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gBgMcoreOid.oid_name = "baldur_bg_mcore";
+    gBgMcoreOid.oid_handler = baldur_bg_mcore_sysctl;
+    gBgMcoreOid.oid_fmt = "I";
+    gBgMcoreOid.oid_descr = "Utility/Background dispatch (-1 unavailable, 0 unrestricted, 1 prefer idle M cores)";
+    gBgMcoreOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gBgMcoreOid);
 
     gCpuInfoOid.oid_parent = &sysctl__kern_children;
     gCpuInfoOid.oid_number = OID_AUTO;
@@ -1767,6 +1869,7 @@ extern "C" void baldur_cpufreq_probe(void) {
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
 
     if (!gCpuSnapLock) gCpuSnapLock = IOSimpleLockAlloc();
+    if (!gBgMcoreLock) gBgMcoreLock = IOLockAlloc();
     unsigned profArg = 0u;
     if (PE_parse_boot_argn("baldur-power-profile", &profArg, sizeof(profArg)) &&
         profArg <= kProfilePowersave) {
@@ -1776,6 +1879,18 @@ extern "C" void baldur_cpufreq_probe(void) {
             gCpuSnap.profile = profArg;
             IOSimpleLockUnlock(gCpuSnapLock);
         }
+    } else {
+        profArg = kProfileBalanced;
+    }
+    uint32_t bgArg = 0u;
+    const bool hasBgArg = (PE_parse_boot_argn("baldur-bg-mcore", &bgArg, sizeof(bgArg)) != 0);
+    if (gBgMcoreLock) {
+        IOLockLock(gBgMcoreLock);
+        gBgMcorePolicy = bgMcoreInit(profArg, hasBgArg, bgArg);
+        applyBgMcorePolicyLocked();
+        IOLockUnlock(gBgMcoreLock);
+    } else {
+        gBgMcorePolicy = bgMcoreInit(profArg, hasBgArg, bgArg);
     }
     registerCpuSysctls();
 

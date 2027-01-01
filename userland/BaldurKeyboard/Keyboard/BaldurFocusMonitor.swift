@@ -71,6 +71,7 @@ final class BaldurFocusMonitor {
     private var lastFocusedElement: AXUIElement?
     private var lastFocusedPID: pid_t = 0
     private var lastTapScreenLoc: NSPoint?
+    private var lastTapScreenLocSequence: UInt64 = 0
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: BaldurInputContextKind = .normal
     var onFocusedElementChanged: ((BaldurInputContextKind) -> Void)?
@@ -92,6 +93,8 @@ final class BaldurFocusMonitor {
     private var directTouchMonitor: Any?
     private var lastTouchOrMouseDownTime: CFTimeInterval = -1.0
     private var lastHidTouchDownTime: CFTimeInterval = -1.0
+    private var lastHidTouchSequence: UInt64 = 0
+    private var tapSequence: UInt64 = 0
     private var manualAxEnabledPIDs: Set<pid_t> = []
     #if DEBUG
     var debugLogging: Bool = false
@@ -306,12 +309,7 @@ final class BaldurFocusMonitor {
             let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, let kbd = self.keyboard else { return }
-                let loc: NSPoint = {
-                    if let tloc = self.lastTapScreenLoc, (CACurrentMediaTime() - self.lastTapDownTime) < 0.8 {
-                        return tloc
-                    }
-                    return mouseLoc
-                }()
+                let loc: NSPoint = mouseLoc
                 guard !kbd.containsScreenPoint(loc) else {
                     self.pendingDoubleTapUpCheck = false
                     return
@@ -370,6 +368,8 @@ final class BaldurFocusMonitor {
         bridge?.onTouchScreenEdge = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
+        tapSequence &+= 1
+        doubleTapGeneration &+= 1
     }
 
     func noteManualDismiss() {
@@ -561,6 +561,7 @@ final class BaldurFocusMonitor {
         if isSessionLockedOrOffConsole() {
             cancelPendingDebounces()
             doubleTapDetector.reset()
+            doubleTapGeneration &+= 1
             return
         }
         #if DEBUG
@@ -568,25 +569,42 @@ final class BaldurFocusMonitor {
             baldurKbdPerfLog(String(format: "[kbd-focus] mouseDown loc=(%.0f,%.0f) cc=%d local=%d hid=%d vis=%d dt=%.3f", loc.x, loc.y, clickCount, isLocal ? 1 : 0, fromHidTouch ? 1 : 0, (keyboard?.isVisible ?? false) ? 1 : 0, timestamp - lastTouchOrMouseDownTime))
         }
         #endif
-        if !fromHidTouch && !isLocal && (timestamp - lastHidTouchDownTime) < 0.14 {
+        guard timestamp >= lastTouchOrMouseDownTime else { return }
+        let nearby = lastTapScreenLocSequence == tapSequence && (lastTapScreenLoc.map {
+            hypot($0.x - loc.x, $0.y - loc.y) <= 52.0
+        } ?? false)
+        // Match at most one nearby WindowServer echo to this HID press. A distant
+        // click starts a new sequence even inside the duplicate suppression window.
+        if !fromHidTouch && !isLocal && nearby && lastHidTouchSequence == tapSequence &&
+            timestamp - lastHidTouchDownTime < 0.14 && !(keyboard?.containsScreenPoint(loc) ?? false) {
+            lastHidTouchSequence = 0
+            lastTapScreenLoc = loc
             return
         }
-        if (timestamp - lastTouchOrMouseDownTime) < 0.035 && clickCount == 1 {
+        if nearby && (timestamp - lastTouchOrMouseDownTime) < 0.035 && clickCount == 1 {
             return
         }
         lastTouchOrMouseDownTime = timestamp
         if fromHidTouch {
             lastHidTouchDownTime = timestamp
         }
+        // A new independent press invalidates the previous double-tap gesture: cancel its pending
+        // follow-up checks and any in-flight AX evaluation bound to the previous tap sequence.
+        tapSequence &+= 1
+        if fromHidTouch {
+            lastHidTouchSequence = tapSequence
+        }
+        doubleTapGeneration &+= 1
+        cancelDoubleTapBurst()
+        pendingDoubleTapUpCheck = false
         guard let kbd = keyboard else { return }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
-            cancelDoubleTapBurst()
-            pendingDoubleTapUpCheck = false
             return
         }
         lastTapDownTime = timestamp
         lastTapScreenLoc = loc
+        lastTapScreenLocSequence = tapSequence
         if suppressedElementHash != 0 {
             suppressedElementHash = 0
         }
@@ -609,8 +627,8 @@ final class BaldurFocusMonitor {
             cancelDoubleTapBurst()
             pendingDoubleTapUpCheck = !isLocal
             pendingDoubleTapIsLocal = isLocal
-            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false)
-            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, delays: [0.055, 0.16, 0.32, 0.52])
+            evaluateDoubleTapShowAsync(at: loc, allowSelfPid: isLocal, isFollowup: false, sequence: tapSequence)
+            scheduleDoubleTapBurst(at: loc, allowSelfPid: isLocal, sequence: tapSequence, delays: [0.055, 0.16, 0.32, 0.52])
             return
         }
 
@@ -629,11 +647,14 @@ final class BaldurFocusMonitor {
         doubleTapBurstWorks.removeAll()
     }
 
-    private func scheduleDoubleTapBurst(at loc: NSPoint, allowSelfPid: Bool, delays: [TimeInterval]) {
+    private func scheduleDoubleTapBurst(at loc: NSPoint, allowSelfPid: Bool, sequence: UInt64, delays: [TimeInterval]) {
         for delay in delays {
             let work = DispatchWorkItem { [weak self] in
-                guard let self, let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
-                self.evaluateDoubleTapShowAsync(at: loc, allowSelfPid: allowSelfPid, isFollowup: true)
+                guard let self else { return }
+                guard self.tapSequence == sequence, self.lastTapScreenLocSequence == sequence else { return }
+                guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
+                let effectiveLoc = self.lastTapScreenLoc ?? loc
+                self.evaluateDoubleTapShowAsync(at: effectiveLoc, allowSelfPid: allowSelfPid, isFollowup: true, sequence: sequence)
             }
             doubleTapBurstWorks.append(work)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -642,9 +663,13 @@ final class BaldurFocusMonitor {
 
     private func scheduleDoubleTapUpFollowup(at loc: NSPoint, allowSelfPid: Bool) {
         doubleTapUpWork?.cancel()
+        let sequence = tapSequence
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
-            self.evaluateDoubleTapShowAsync(at: loc, allowSelfPid: allowSelfPid, isFollowup: true)
+            guard let self else { return }
+            guard self.tapSequence == sequence, self.lastTapScreenLocSequence == sequence else { return }
+            guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else { return }
+            let effectiveLoc = self.lastTapScreenLoc ?? loc
+            self.evaluateDoubleTapShowAsync(at: effectiveLoc, allowSelfPid: allowSelfPid, isFollowup: true, sequence: sequence)
         }
         doubleTapUpWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
@@ -693,12 +718,13 @@ final class BaldurFocusMonitor {
         kbd.show(animated: true, perfContext: ctx)
     }
 
-    private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool) {
+    private func evaluateDoubleTapShowAsync(at clickLoc: NSPoint, allowSelfPid: Bool, isFollowup: Bool, sequence: UInt64) {
         if isSessionLockedOrOffConsole() {
             pendingDoubleTapUpCheck = false
             cancelDoubleTapBurst()
             return
         }
+        guard sequence == tapSequence else { return }
         guard let kbd = keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
             pendingDoubleTapUpCheck = false
             return
@@ -835,7 +861,9 @@ final class BaldurFocusMonitor {
                 if didEnableManualAx {
                     self.manualAxEnabledPIDs.insert(fallbackPid)
                 }
-                guard self.doubleTapGeneration == gen, !isSessionLockedOrOffConsole() else { return }
+                guard self.tapSequence == sequence,
+                      self.doubleTapGeneration == gen,
+                      !isSessionLockedOrOffConsole() else { return }
                 guard let kbd = self.keyboard, kbd.doubleTapToShowEnabled, !kbd.isVisible else {
                     self.pendingDoubleTapUpCheck = false
                     self.cancelDoubleTapBurst()

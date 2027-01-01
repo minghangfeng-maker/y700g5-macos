@@ -12,6 +12,8 @@
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 #include <vm/pmap.h>
@@ -28,6 +30,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern void IOSleep(unsigned int milliseconds);
+extern boolean_t preemption_enabled(void);
 extern bool sm8850_apps_smmu_lock(void);
 extern void sm8850_apps_smmu_unlock(void);
 extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -344,8 +347,13 @@ static struct {
 	struct sc_pipe pipes[SC_MAX_PIPES];
 	struct sc_slot_info slots[SC_SLOTS];
 	struct sc_cursor_state cur;
+	int wait_sleep_chan;
 	uint64_t shows, latches, latch_us, latch_max_us, timeouts, faults, maps, map_failures, ubwc_flips;
 } sc;
+
+static bool dpu_vb_wait_begin(uint32_t *out_seq, uint64_t *out_irqs);
+static void dpu_vb_wait_end(void);
+static bool dpu_vb_wait_sleep_step(uint32_t *io_seq, uint64_t *io_irqs, uint32_t timeout_us);
 
 static inline uint32_t
 sc_rd(uint32_t off)
@@ -1110,9 +1118,25 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 		return addr == 0u && sc.panel_confirmed;
 	}
 	const uint64_t t0 = mach_absolute_time();
-	for (unsigned step = 0; step < 40u + 4u * limit_ms; step++) {
+	uint64_t limit_ticks = 0;
+	nanoseconds_to_absolutetime((uint64_t)limit_ms * 1000000ull, &limit_ticks);
+	const uint64_t deadline = t0 + limit_ticks;
+	const bool can_sleep = !ml_at_interrupt_context() && ml_get_interrupts_enabled() && preemption_enabled();
+
+	uint32_t vb_seq = 0u;
+	uint64_t vb_irqs = 0u;
+	bool vb_armed = false;
+	if (can_sleep) {
+		vb_armed = dpu_vb_wait_begin(&vb_seq, &vb_irqs);
+	}
+
+	unsigned spin_steps = 0u;
+	for (;;) {
 		const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
 		if (fsr & SC_FSR_FAULT) {
+			if (vb_armed) {
+				dpu_vb_wait_end();
+			}
 			sc.faults++;
 			printf("BALDUR DPU: FAULT fsr=%08x far=%08x%08x fsynr0=%08x shows=%llu -> fallback CPU copy\n",
 			       fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u),
@@ -1123,6 +1147,9 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			return false;
 		}
 		if (sc_pipes_at(addr)) {
+			if (vb_armed) {
+				dpu_vb_wait_end();
+			}
 			uint64_t ns = 0;
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 			const uint64_t us = ns / 1000u;
@@ -1136,7 +1163,51 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			}
 			return true;
 		}
-		delay(step < 40u ? 50 : 250);
+		const uint64_t now = mach_absolute_time();
+		if (now >= deadline) {
+			break;
+		}
+		if (vb_armed) {
+			uint64_t rem_ns = 0;
+			absolutetime_to_nanoseconds(deadline - now, &rem_ns);
+			uint32_t step_us = (rem_ns > 2000000ull) ? 2000u : (uint32_t)(rem_ns / 1000ull);
+			if (step_us < 100u) {
+				step_us = 100u;
+			}
+			const uint32_t prev_seq = vb_seq;
+			if (!dpu_vb_wait_sleep_step(&vb_seq, &vb_irqs, step_us)) {
+				dpu_vb_wait_end();
+				vb_armed = false;
+				continue;
+			}
+			/* On VBlank wakeup, short micro-poll lets CTL_FLUSH drain within microseconds. */
+			if (vb_seq != prev_seq) {
+				for (unsigned u = 0u; u < 16u; u++) {
+					if (sc_pipes_at(addr)) {
+						break;
+					}
+					delay(25);
+				}
+			}
+		} else if (can_sleep && spin_steps >= 8u) {
+			/* Software-timer fallback: yield CPU in 500 us increments instead of busy-spinning. */
+			uint64_t rem_ns = 0;
+			absolutetime_to_nanoseconds(deadline - now, &rem_ns);
+			uint32_t sleep_us = (rem_ns > 500000ull) ? 500u : (uint32_t)(rem_ns / 1000ull);
+			if (sleep_us >= 100u) {
+				(void)assert_wait_timeout((event_t)(uintptr_t)&sc.wait_sleep_chan,
+				                          THREAD_UNINT, sleep_us, NSEC_PER_USEC);
+				thread_block(THREAD_CONTINUE_NULL);
+			} else {
+				delay(50);
+			}
+		} else {
+			delay(spin_steps < 40u ? 50 : 250);
+			spin_steps++;
+		}
+	}
+	if (vb_armed) {
+		dpu_vb_wait_end();
 	}
 	sc.timeouts++;
 	if (sc.timeouts <= 4u) {
@@ -1569,9 +1640,15 @@ static struct {
 	uint32_t vsync_bit;
 	uint32_t intf_idx;
 	uint32_t client_armed;
+	uint32_t wait_armed;
+	uint32_t wait_seq;
+	struct baldur_dpu_vb_wait_state wait_fb;
+	uint32_t wait_fb_logged;
 	uint32_t display_off;
 	uint32_t armed;
 	uint32_t stray;
+	uint32_t burst_count;
+	uint64_t burst_start;
 	uint32_t storm;
 	uint32_t attached;
 	uint32_t sanitized;
@@ -1597,7 +1674,7 @@ dpu_vb_irq_unlock(boolean_t prev_ie)
 	ml_set_interrupts_enabled(prev_ie);
 }
 
-/* Synchronize MDP_INTR_EN and GIC SPI 83 mask with (client_armed, display_off, storm, cb).
+/* Synchronize MDP_INTR_EN and GIC SPI 83 mask with (client_armed, wait_armed, display_off, storm, cb).
  * Caller MUST hold dpu_vb_irq_lock(). */
 static void
 dpu_vb_sync_hw_locked(void)
@@ -1606,8 +1683,10 @@ dpu_vb_sync_hw_locked(void)
 	if (!dpu_va || !bit || !dpu_vb.attached) {
 		return;
 	}
-	const bool want = (dpu_vb.client_armed != 0u) && (dpu_vb.display_off == 0u) &&
-	                  (dpu_vb.storm == 0u) && (dpu_vb.cb != NULL);
+	const bool client_want = (dpu_vb.client_armed != 0u) && (dpu_vb.cb != NULL);
+	const bool wait_want = (dpu_vb.wait_armed != 0u);
+	const bool want = (client_want || wait_want) && (dpu_vb.display_off == 0u) &&
+	                  (dpu_vb.storm == 0u);
 	const uint32_t was_armed = dpu_vb.armed;
 	const uint32_t en = dpu_rd(DPU_MDP_INTR_EN);
 	if (want) {
@@ -1628,6 +1707,81 @@ dpu_vb_sync_hw_locked(void)
 			(void)armcpu_spi_mask(DPU_GIC_INTID, true);
 		}
 	}
+}
+
+static bool
+dpu_vb_wait_begin(uint32_t *out_seq, uint64_t *out_irqs)
+{
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	if (!dpu_vb.attached || dpu_vb.storm != 0u || dpu_vb.display_off != 0u || dpu_vb.wait_fb.fell_back) {
+		dpu_vb_irq_unlock(prev_ie);
+		return false;
+	}
+	dpu_vb.wait_armed = 1u;
+	dpu_vb_sync_hw_locked();
+	const uint32_t seq = __atomic_load_n(&dpu_vb.wait_seq, __ATOMIC_ACQUIRE);
+	const uint64_t irqs = dpu_vb.irqs;
+	const bool ok = (dpu_vb.armed != 0u);
+	if (!ok) {
+		dpu_vb.wait_armed = 0u;
+	}
+	dpu_vb_irq_unlock(prev_ie);
+	if (ok) {
+		if (out_seq) *out_seq = seq;
+		if (out_irqs) *out_irqs = irqs;
+	}
+	return ok;
+}
+
+static void
+dpu_vb_wait_end(void)
+{
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	if (dpu_vb.wait_armed != 0u) {
+		dpu_vb.wait_armed = 0u;
+		dpu_vb_sync_hw_locked();
+	}
+	dpu_vb_irq_unlock(prev_ie);
+}
+
+static bool
+dpu_vb_wait_sleep_step(uint32_t *io_seq, uint64_t *io_irqs, uint32_t timeout_us)
+{
+	const uint32_t seen = *io_seq;
+	const uint64_t t_before = mach_absolute_time();
+	(void)assert_wait_timeout((event_t)(uintptr_t)&dpu_vb.wait_seq,
+	                          THREAD_UNINT, timeout_us, NSEC_PER_USEC);
+	if (__atomic_load_n(&dpu_vb.wait_seq, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	uint64_t dt_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t_before, &dt_ns);
+
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	const uint32_t cur_seq = __atomic_load_n(&dpu_vb.wait_seq, __ATOMIC_ACQUIRE);
+	const uint64_t cur_irqs = dpu_vb.irqs;
+	const bool irq_adv = (cur_irqs != *io_irqs);
+	const bool keep_hw = baldur_dpu_vb_wait_step(&dpu_vb.wait_fb, irq_adv, dt_ns,
+	                                             dpu_vb.storm != 0u, dpu_vb.display_off != 0u);
+	bool log_fb = false;
+	uint32_t snap_storm = 0u, snap_stall = 0u;
+	if (!keep_hw && dpu_vb.wait_fb.fell_back && !dpu_vb.wait_fb_logged) {
+		dpu_vb.wait_fb_logged = 1u;
+		snap_storm = dpu_vb.storm;
+		snap_stall = dpu_vb.wait_fb.stall_ns / 1000000u;
+		log_fb = true;
+	}
+	dpu_vb_irq_unlock(prev_ie);
+
+	*io_seq = cur_seq;
+	*io_irqs = cur_irqs;
+	if (log_fb) {
+		printf("BALDUR DPU: hw vblank wait fallback engaged (storm=%u stall_ms=%u irqs=%llu)\n",
+		       snap_storm, snap_stall, (unsigned long long)cur_irqs);
+	}
+	return keep_hw;
 }
 
 /* One-shot boot sanitization of stale UEFI/ABL MDSS, MDP, INTF, and DSI0/DSI1
@@ -1702,8 +1856,19 @@ dpu_vblank_irq(void *ctx)
 	const uint32_t en = dpu_rd(DPU_MDP_INTR_EN);
 	const uint32_t st = dpu_rd(DPU_MDP_INTR_ST);
 	/* Only inspect and clear our own VSYNC bit; never clear foreign MDP/INTR2/HIST bits at runtime. */
-	if (!(hw & DPU_MDSS_INTR_MDP) || !(st & en & bit)) {
-		if (++dpu_vb.stray >= 64u) {
+	/* Even a stuck, enabled VSYNC bit must trip the fuse. 64 entries in
+	 * 50 ms leaves ample margin above the fastest supported panel. */
+	const uint64_t ts = mach_absolute_time();
+	uint64_t elapsed_ns = 0;
+	absolutetime_to_nanoseconds(ts - dpu_vb.burst_start, &elapsed_ns);
+	if (!dpu_vb.burst_count || elapsed_ns >= 50000000ull) {
+		dpu_vb.burst_start = ts;
+		dpu_vb.burst_count = 0u;
+	}
+	const bool flood = ++dpu_vb.burst_count >= 64u;
+	if (flood || !(hw & DPU_MDSS_INTR_MDP) || !(st & en & bit)) {
+		bool wake_storm = false;
+		if (flood || ++dpu_vb.stray >= 64u) {
 			dpu_wr(DPU_MDP_INTR_EN, en & ~bit);
 			__asm__ volatile ("dsb sy" ::: "memory");
 			dpu_vb.armed = 0u;
@@ -1711,28 +1876,43 @@ dpu_vblank_irq(void *ctx)
 			if (armcpu_spi_mask) {
 				(void)armcpu_spi_mask(DPU_GIC_INTID, true);
 			}
+			if (dpu_vb.wait_armed != 0u) {
+				__atomic_add_fetch(&dpu_vb.wait_seq, 1u, __ATOMIC_RELEASE);
+				wake_storm = true;
+			}
 		}
 		dpu_vb_irq_unlock(prev_ie);
+		if (wake_storm) {
+			thread_wakeup((event_t)(uintptr_t)&dpu_vb.wait_seq);
+		}
 		return;
 	}
 
 	dpu_wr(DPU_MDP_INTR_CLR, bit);
 	__asm__ volatile ("dsb sy" ::: "memory");
 
-	const uint64_t ts = mach_absolute_time();
+	/* Progress between short waits also breaks a continuous stall. */
+	if (!dpu_vb.wait_fb.fell_back) dpu_vb.wait_fb.stall_ns = 0u;
 	__atomic_store_n(&dpu_vb.last_abs, ts, __ATOMIC_RELEASE);
 	dpu_vb.irqs++;
 	dpu_vb.stray = 0u;
+	const bool wake_waiter = (dpu_vb.wait_armed != 0u);
+	if (wake_waiter) {
+		__atomic_add_fetch(&dpu_vb.wait_seq, 1u, __ATOMIC_RELEASE);
+	}
 
 	void (*cb)(void *) = NULL;
 	void *cb_ctx = NULL;
-	if (dpu_vb.armed != 0u && dpu_vb.cb != NULL) {
+	if (dpu_vb.client_armed != 0u && dpu_vb.armed != 0u && dpu_vb.cb != NULL) {
 		cb = dpu_vb.cb;
 		cb_ctx = dpu_vb.ctx;
 		__atomic_fetch_add(&dpu_vb.in_cb, 1u, __ATOMIC_ACQ_REL);
 	}
 	dpu_vb_irq_unlock(prev_ie);
 
+	if (wake_waiter) {
+		thread_wakeup((event_t)(uintptr_t)&dpu_vb.wait_seq);
+	}
 	if (cb) {
 		cb(cb_ctx);
 		__atomic_fetch_sub(&dpu_vb.in_cb, 1u, __ATOMIC_RELEASE);
@@ -1841,6 +2021,7 @@ sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
 	dpu_vb.cb = cb;
 	dpu_vb.armed = 0u;
 	dpu_vb.storm = 0u;
+	dpu_vb.burst_count = 0u;
 	dpu_vb.stray = 0u;
 	dpu_wr(DPU_MDP_INTR_EN, dpu_rd(DPU_MDP_INTR_EN) & ~bit);
 	dpu_wr(DPU_MDP_INTR_CLR, bit);
@@ -1893,8 +2074,47 @@ baldur_dpu_vblank_suspend(bool off)
 {
 	const boolean_t prev_ie = dpu_vb_irq_lock();
 	dpu_vb.display_off = off ? 1u : 0u;
+	if (!off && dpu_vb.storm == 0u) {
+		dpu_vb.wait_fb.stall_ns = 0u;
+		dpu_vb.wait_fb.fell_back = 0u;
+		dpu_vb.wait_fb_logged = 0u;
+	}
+	const bool wake_waiter = off && (dpu_vb.wait_armed != 0u);
+	if (wake_waiter) {
+		__atomic_add_fetch(&dpu_vb.wait_seq, 1u, __ATOMIC_RELEASE);
+	}
 	dpu_vb_sync_hw_locked();
 	dpu_vb_irq_unlock(prev_ie);
+	if (wake_waiter) {
+		thread_wakeup((event_t)(uintptr_t)&dpu_vb.wait_seq);
+	}
+}
+
+bool
+baldur_dpu_vblank_healthy(void)
+{
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	const bool ok = (dpu_vb.attached != 0u) && (dpu_vb.storm == 0u) && (dpu_vb.display_off == 0u);
+	dpu_vb_irq_unlock(prev_ie);
+	return ok;
+}
+
+bool
+baldur_dpu_vblank_stormed(void)
+{
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	const bool stormed = (dpu_vb.storm != 0u);
+	dpu_vb_irq_unlock(prev_ie);
+	return stormed;
+}
+
+uint32_t
+baldur_dpu_vblank_wait_fallback(void)
+{
+	const boolean_t prev_ie = dpu_vb_irq_lock();
+	const uint32_t fb = dpu_vb.wait_fb.fell_back ? 1u : 0u;
+	dpu_vb_irq_unlock(prev_ie);
+	return fb;
 }
 
 uint64_t

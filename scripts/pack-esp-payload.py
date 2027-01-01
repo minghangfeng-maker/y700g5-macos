@@ -731,13 +731,55 @@ def run_self_test() -> None:
         (bad_no_rep / "report.json").unlink()
         _expect_compat_reject("missing-report", bad_no_rep)
 
-        # 6b. report.json built=false
+        # 6b. report.json missing/wrong built, target, page_size
         bad_built_false = tmp / "ids-built-false"
         shutil.copytree(ids_dir, bad_built_false)
         rep_bf = json.loads((bad_built_false / "report.json").read_text(encoding="utf-8"))
         rep_bf["built"] = False
         (bad_built_false / "report.json").write_text(json.dumps(rep_bf), encoding="utf-8")
         _expect_compat_reject("built-false", bad_built_false)
+
+        bad_no_built = tmp / "ids-missing-built"
+        shutil.copytree(ids_dir, bad_no_built)
+        rep_nb = json.loads((bad_no_built / "report.json").read_text(encoding="utf-8"))
+        del rep_nb["built"]
+        (bad_no_built / "report.json").write_text(json.dumps(rep_nb), encoding="utf-8")
+        _expect_compat_reject("missing-built", bad_no_built)
+
+        bad_no_target = tmp / "ids-missing-target"
+        shutil.copytree(ids_dir, bad_no_target)
+        rep_nt = json.loads((bad_no_target / "report.json").read_text(encoding="utf-8"))
+        del rep_nt["target"]
+        (bad_no_target / "report.json").write_text(json.dumps(rep_nt), encoding="utf-8")
+        _expect_compat_reject("missing-target", bad_no_target)
+
+        bad_wrong_target = tmp / "ids-wrong-target"
+        shutil.copytree(ids_dir, bad_wrong_target)
+        rep_wt = json.loads((bad_wrong_target / "report.json").read_text(encoding="utf-8"))
+        rep_wt["target"] = "macos26"
+        (bad_wrong_target / "report.json").write_text(json.dumps(rep_wt), encoding="utf-8")
+        _expect_compat_reject("wrong-target", bad_wrong_target)
+
+        bad_no_pagesize = tmp / "ids-missing-pagesize"
+        shutil.copytree(ids_dir, bad_no_pagesize)
+        rep_np = json.loads((bad_no_pagesize / "report.json").read_text(encoding="utf-8"))
+        del rep_np["page_size"]
+        (bad_no_pagesize / "report.json").write_text(json.dumps(rep_np), encoding="utf-8")
+        _expect_compat_reject("missing-pagesize", bad_no_pagesize)
+
+        bad_wrong_pagesize = tmp / "ids-wrong-pagesize"
+        shutil.copytree(ids_dir, bad_wrong_pagesize)
+        rep_wp = json.loads((bad_wrong_pagesize / "report.json").read_text(encoding="utf-8"))
+        rep_wp["page_size"] = 16384
+        (bad_wrong_pagesize / "report.json").write_text(json.dumps(rep_wp), encoding="utf-8")
+        _expect_compat_reject("wrong-pagesize", bad_wrong_pagesize)
+
+        bad_float_pagesize = tmp / "ids-float-pagesize"
+        shutil.copytree(ids_dir, bad_float_pagesize)
+        rep_fp = json.loads((bad_float_pagesize / "report.json").read_text(encoding="utf-8"))
+        rep_fp["page_size"] = 4096.0
+        (bad_float_pagesize / "report.json").write_text(json.dumps(rep_fp), encoding="utf-8")
+        _expect_compat_reject("float-pagesize", bad_float_pagesize)
 
         # 6c. report.json missing cdhash / wrong cdhash type / mismatched cdhash
         bad_no_cdh = tmp / "ids-no-cdhash"
@@ -776,7 +818,31 @@ def run_self_test() -> None:
         }), encoding="utf-8")
         _expect_compat_reject("mh-execute", bad_exec)
 
-        # 6e. Symlink dylib (and symlink report.json)
+        # 6e. Symlink compat_dir (both direct and end-to-end via stage_and_pack_esp), symlink subdir, symlink dylib, symlink report.json
+        bad_sym_dir = tmp / "ids-symlink-dir"
+        bad_sym_dir.symlink_to(ids_dir, target_is_directory=True)
+        _expect_compat_reject("symlink-dir", bad_sym_dir)
+
+        for field_name, sym_path in (("ids_compat_dir", bad_sym_dir), ("airdrop_compat_dir", tmp / "airdrop-symlink-dir")):
+            if not sym_path.is_symlink():
+                sym_path.symlink_to(airdrop_dir, target_is_directory=True)
+            ns_sym = argparse.Namespace(**{
+                **vars(ns),
+                field_name: sym_path,
+                "out": tmp / f"baldur_esp_{field_name}_sym.img",
+            })
+            try:
+                stage_and_pack_esp(ns_sym, work_dir=tmp / f"work-sym-{field_name}")
+                raise AssertionError(f"Expected stage_and_pack_esp to reject directory symlink for {field_name}")
+            except SystemExit:
+                pass
+
+        bad_sym_subdir = tmp / "ids-symlink-subdir"
+        bad_sym_subdir.mkdir()
+        shutil.copy2(ids_dir / "report.json", bad_sym_subdir / "report.json")
+        (bad_sym_subdir / "lib").symlink_to(ids_dir / "lib", target_is_directory=True)
+        _expect_compat_reject("symlink-subdir", bad_sym_subdir)
+
         bad_sym_dylib = tmp / "ids-symlink-dylib"
         (bad_sym_dylib / "lib").mkdir(parents=True)
         shutil.copy2(ids_dir / "report.json", bad_sym_dylib / "report.json")

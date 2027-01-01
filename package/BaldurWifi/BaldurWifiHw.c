@@ -367,6 +367,15 @@ static struct wifi_window wifi_windows[W_NWIN] = {
 #define WIFI_DMA_LIMIT   0x30000000ull /* 256 MiB IOVA budget above BALDUR_WIFI_IOVA */
 #define WIFI_TABLE_BYTES 0x50000u      /* 80 pages (1 L1 + 1 L2 + up to 64 L3 = 66 pages for 128 MiB) */
 
+/* SM8850P PCIe0 PARF interrupt control (Linux pcie-qcom.c v2.7+ / v3.x).
+ * PARF_INT_ALL_MASK is an enable mask (1 = forward to GIC, 0 = blocked).
+ * PARF_INT_MSI_DEV_0_7 (GENMASK(30, 23)) routes DWC iMSI groups 0..7 to GIC SPI 141..148. */
+#define WIFI_PARF_INT_ALL_STATUS  0x224u
+#define WIFI_PARF_INT_ALL_CLEAR   0x228u
+#define WIFI_PARF_INT_ALL_MASK    0x22cu
+#define WIFI_PARF_INT_MSI_DEV_0   (1u << 23)
+#define WIFI_PARF_INT_MSI_DEV_0_7 0x7f800000u
+
 static int wifi_fault, wifi_link_faulted, wifi_wait;
 static unsigned wifi_phase, wifi_bank, wifi_slot;
 static unsigned wifi_msi_cap, wifi_pcie_cap, wifi_pm_cap;
@@ -697,7 +706,9 @@ wifi_pcie_link(void)
 	WIFI_TRY(wifi_modify(W_PARF, 0x40, 1, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0, 0x365e));
 	WIFI_TRY(wifi_modify(W_PARF, 0x174, 0, 1u << 4));
-	WIFI_TRY(wifi_wr(W_PARF, 0x22c, 0));
+	/* Keep forwarding closed until the worker owns SPI 141. */
+	WIFI_TRY(wifi_wr(W_PARF, WIFI_PARF_INT_ALL_MASK, 0u));
+	WIFI_TRY(wifi_wr(W_PARF, WIFI_PARF_INT_ALL_CLEAR, 0xffffffffu));
 	WIFI_TRY(wifi_wr(W_PARF, 0x508, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0x350, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0x354, 4));
@@ -1117,6 +1128,43 @@ baldur_wifi_hw_dbi_ok(void)
 	return wifi_dbi_clock_ok() ? 1 : 0;
 }
 
+int
+baldur_wifi_hw_msi_parf_enable(int on)
+{
+	if (!wifi_dbi_clock_ok()) return ENODEV;
+	if (on) {
+		if (wifi_fault) return EIO;
+		uint64_t val = WIFI_PARF_INT_MSI_DEV_0_7;
+		if (wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_CLEAR, &val, 1, 0, 0) != 0) return EIO;
+		val = WIFI_PARF_INT_MSI_DEV_0;
+		if (wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_MASK, &val, 1, 0, 0) != 0) return EIO;
+		uint64_t rb = 0;
+		if (wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_MASK, &rb, 0, 0, 0) != 0) return EIO;
+		return ((uint32_t)rb & WIFI_PARF_INT_MSI_DEV_0) != 0u ? 0 : EIO;
+	}
+	uint64_t zero = 0u;
+	(void)wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_MASK, &zero, 1, 0, 1);
+	uint64_t clr = WIFI_PARF_INT_MSI_DEV_0_7;
+	(void)wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_CLEAR, &clr, 1, 0, 1);
+	return 0;
+}
+
+int
+baldur_wifi_hw_msi_parf_diag(uint32_t *status, uint32_t *mask)
+{
+	if (status) *status = 0u;
+	if (mask) *mask = 0u;
+	if (!wifi_dbi_clock_ok()) return ENODEV;
+	uint64_t st = 0, mk = 0;
+	if (wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_STATUS, &st, 0, 0, 1) != 0 ||
+	    wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_MASK, &mk, 0, 0, 1) != 0) {
+		return EIO;
+	}
+	if (status) *status = (uint32_t)st;
+	if (mask) *mask = (uint32_t)mk;
+	return 0;
+}
+
 static bool
 wifi_link_up_now(void)
 {
@@ -1303,14 +1351,19 @@ baldur_wifi_hw_quiesce_ex(int assert_reset, int emergency)
 
 	const bool dbi_ok = wifi_dbi_clock_ok();
 
-	/* 1. Disable DesignWare PCIe0 DBI iMSI generation (only if DBI clock is verified on). */
+	/* 1. Disable PARF MSI forwarding + DesignWare PCIe0 DBI iMSI generation (only if DBI clock is verified on). */
 	if (dbi_ok) {
+		raw = 0u;
+		(void)wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_MASK, &raw, 1, 0, 1);
+		raw = WIFI_PARF_INT_MSI_DEV_0_7;
+		(void)wifi_access_impl(W_PARF, WIFI_PARF_INT_ALL_CLEAR, &raw, 1, 0, 1);
 		raw = 0u;
 		(void)wifi_access_impl(W_DBI, 0x828u, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_EN = 0 */
 		raw = 0xffffffffu;
 		(void)wifi_access_impl(W_DBI, 0x82cu, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_MASK = all */
 		raw = 0xffffffffu;
 		(void)wifi_access_impl(W_DBI, 0x830u, &raw, 1, 0, 1); /* MSI_CTRL_INT_0_STATUS W1C */
+		(void)wifi_access_impl(W_DBI, 0x830u, &raw, 0, 0, 1); /* readback drain */
 	}
 
 	/* 2. Clear endpoint BME + disable INTx ONLY if PCIe link is confirmed up (skip W_CFG on link-down). */

@@ -145,6 +145,9 @@ volatile uint32_t gReadErrors = 0;
 volatile uint32_t gDisplayRecoverSeq = 0;
 volatile uint32_t gRescueReady = 0;
 volatile uint32_t gSleepIrqAttached = 0;
+baldur_sleep::WakeIrqGate gIrqGate = {};
+IOLock *gWakeLock = nullptr;  // Serializes arm, rollback, disarm and worker retries.
+volatile uint32_t gPendingPonRestore = 0;
 volatile uint32_t gSleepIrqCount = 0;
 volatile uint32_t gSleepForeignCleared = 0;
 volatile uint32_t gSleepSpuriousCount = 0;
@@ -311,10 +314,13 @@ void maskPdcPin1() {
 }
 
 void tripWakeIrqStorm() {
+    gIrqGate.close();
+    // Primary-IRQ-safe: pure MMIO + atomic stores only (zero lock, alloc, IOLog, or sleep).
     maskPdcPin1();
     if (armcpu_spi_mask) {
         (void)armcpu_spi_mask(kSpmi0Intid, true);
     }
+    __atomic_store_n(&gPendingPonRestore, 1u, __ATOMIC_RELEASE);
     baldur_sleep_on_wake_irq_lost();
 }
 
@@ -357,6 +363,30 @@ void restorePonPowerIrqLocked(int apid) {
     sleepMmioBarrier();
 }
 
+// Caller holds gWakeLock. A late, already acknowledged interrupt cannot
+// acquire the channel after close(), even if GIC masking has not taken effect.
+bool stopWakeLocked() {
+    gIrqGate.close();
+    maskPdcPin1();
+    if (armcpu_spi_mask && __atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE))
+        (void)armcpu_spi_mask(kSpmi0Intid, true);
+    return gWakeIrq.drain_and_disarm(gIrqGate, gPendingPonRestore,
+                                     [](unsigned us) { IODelay(us); });
+}
+
+void restoreWakeLocked() {
+    if (!stopWakeLocked()) return;
+    IOLock *lock = spmiLock();
+    if (!lock) {
+        __atomic_store_n(&gPendingPonRestore, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLockLock(lock);
+    restorePonPowerIrqLocked(gPonApid);
+    IOLockUnlock(lock);
+    __atomic_store_n(&gPendingPonRestore, 0u, __ATOMIC_RELEASE);
+}
+
 int armPonPowerIrqLocked(int apid) {
     for (unsigned attempt = 0; attempt < 4u; ++attempt) {
         uint8_t type = 0, high = 0, low = 0, en = 0;
@@ -395,7 +425,11 @@ int armPonPowerIrqLocked(int apid) {
 // the 1000/s storm breaker, which masks BOTH PDC pin 1 and GIC INTID 778 and revokes
 // the wake source via baldur_sleep_on_wake_irq_lost().
 void buttonsSleepIrq(void *) {
-    if (!gBus0Intr.va || !gChnls.va) return;
+    if (!gIrqGate.enter()) return;
+    if (!gBus0Intr.va || !gChnls.va) {
+        gIrqGate.leave();
+        return;
+    }
     bool madeProgress = false;
     const uint32_t eeWords = (0x1000u * kEe) / 4u;
     for (uint32_t word = 0; word * 32u < gApids; ++word) {
@@ -433,9 +467,11 @@ void buttonsSleepIrq(void *) {
         if (tripped) {
             tripWakeIrqStorm();
         }
+        gIrqGate.leave();
         return;
     }
     __atomic_fetch_add(&gSleepIrqCount, 1u, __ATOMIC_RELAXED);
+    gIrqGate.leave();
 }
 
 bool setupHardware() {
@@ -481,6 +517,7 @@ bool setupHardware() {
 
     const uint32_t ctl = gTlmm.va[0];
     gVolUpAvailable = ((ctl & 0x3cu) == 0u) && ((ctl & 0x200u) == 0u);
+    __atomic_store_n(&gWakeLock, IOLockAlloc(), __ATOMIC_RELEASE);
     __atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
     printf("BALDUR Buttons: SPMI v0x%x apids=%u pon_apid=%d rt=0x%02x gpio101_ctl=0x%x (vol+=%s)\n",
            version, count, gPonApid, rt, ctl, gVolUpAvailable ? "on" : "withheld");
@@ -550,10 +587,7 @@ void buttonsWorker(void *, wait_result_t) {
     __atomic_store_n(&gRescueReady, rescueReady ? 1u : 0u, __ATOMIC_RELEASE);
     printf("BALDUR Buttons: worker active (hid=%u rescue_ready=%u)\n",
            hidOk ? 1u : 0u, rescueReady ? 1u : 0u);
-    if (!hidOk && !rescueReady) {
-        thread_terminate(current_thread());
-        return;
-    }
+    // Even without HID or rescue, keep servicing deferred wake IRQ restores.
 
     unsigned reportPower = 1u;
     (void)PE_parse_boot_argn("baldur-buttons-power", &reportPower, sizeof(reportPower));
@@ -570,6 +604,17 @@ void buttonsWorker(void *, wait_result_t) {
     for (;;) {
         const uint64_t now = nowMs();
         __atomic_fetch_add(&gPolls, 1u, __ATOMIC_RELAXED);
+
+        if (__atomic_load_n(&gPendingPonRestore, __ATOMIC_ACQUIRE)) {
+            IOLockLock(gWakeLock);
+            if (__atomic_load_n(&gPendingPonRestore, __ATOMIC_ACQUIRE))
+                restoreWakeLocked();
+            IOLockUnlock(gWakeLock);
+        }
+        if (!hidOk && !rescueReady) {
+            IOSleep(kPollIdleMs);
+            continue;
+        }
 
         const uint64_t swallowSnap = gWakeSwallow.begin_sample();
         uint8_t pon = 0;
@@ -669,7 +714,8 @@ void buttonsWorker(void *, wait_result_t) {
 }
 }  // namespace
 
-extern "C" bool baldur_buttons_sleep_arm(void) {
+static bool armWakeLocked() {
+    if (__atomic_load_n(&gPendingPonRestore, __ATOMIC_ACQUIRE)) return false;
     if (gWakeIrq.is_armed()) {
         return true;
     }
@@ -711,12 +757,7 @@ extern "C" bool baldur_buttons_sleep_arm(void) {
         return false;
     }
 
-    // Keep PDC and GIC masked while programming PON registers under gSpmiLock.
-    maskPdcPin1();
-    if (__atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE) != 0u) {
-        (void)armcpu_spi_mask(kSpmi0Intid, true);
-    }
-
+    if (!stopWakeLocked() || gWakeIrq.is_tripped()) return false;
     IOLockLock(lock);
     const int ponRc = armPonPowerIrqLocked(gPonApid);
     IOLockUnlock(lock);
@@ -731,18 +772,16 @@ extern "C" bool baldur_buttons_sleep_arm(void) {
     gWakeIrq.begin_arm();
 
     if (!enablePdcPin1()) {
-        maskPdcPin1();
-        gWakeIrq.disarm();
-        IOLockLock(lock);
-        restorePonPowerIrqLocked(gPonApid);
-        IOLockUnlock(lock);
+        restoreWakeLocked();
         printf("BALDUR Buttons: PDC pin %u enable failed\n", kPdcPin);
         return false;
     }
 
+    gIrqGate.open();
     IOReturn rc = kIOReturnNotReady;
     if (__atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE) == 0u) {
         // Bounded short retry (<= 250 ms); outer BaldurSleep init loop bounds total wait <= 20 s.
+        // Never pretend ownership on kIOReturnExclusiveAccess (foreign driver owns INTID 778).
         for (unsigned tries = 0u; tries < 5u; ++tries) {
             rc = armcpu_spi_attach(kSpmi0Intid, false, buttonsSleepIrq, nullptr, nullptr, nullptr);
             if (rc != kIOReturnNotReady) {
@@ -752,33 +791,21 @@ extern "C" bool baldur_buttons_sleep_arm(void) {
         }
         if (rc == kIOReturnSuccess) {
             __atomic_store_n(&gSleepIrqAttached, 1u, __ATOMIC_RELEASE);
-        } else if (rc == kIOReturnExclusiveAccess) {
-            __atomic_store_n(&gSleepIrqAttached, 1u, __ATOMIC_RELEASE);
-            rc = armcpu_spi_mask(kSpmi0Intid, false);
         }
     } else {
         rc = armcpu_spi_mask(kSpmi0Intid, false);
     }
 
     if (rc != kIOReturnSuccess) {
-        maskPdcPin1();
-        if (__atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE) != 0u) {
-            (void)armcpu_spi_mask(kSpmi0Intid, true);
-        }
-        gWakeIrq.disarm();
-        IOLockLock(lock);
-        restorePonPowerIrqLocked(gPonApid);
-        IOLockUnlock(lock);
-        printf("BALDUR Buttons: armcpu_spi_attach(%u) failed rc=0x%x\n", kSpmi0Intid, (unsigned)rc);
+        restoreWakeLocked();
+        printf("BALDUR Buttons: armcpu_spi_attach(%u) failed rc=0x%x%s\n",
+               kSpmi0Intid, (unsigned)rc,
+               rc == kIOReturnExclusiveAccess ? " (exclusive access conflict)" : "");
         return false;
     }
 
     if (!gWakeIrq.commit_arm()) {
-        // Storm tripped during the attach window: keep GIC + PDC masked and never report armed.
-        tripWakeIrqStorm();
-        IOLockLock(lock);
-        restorePonPowerIrqLocked(gPonApid);
-        IOLockUnlock(lock);
+        restoreWakeLocked();
         printf("BALDUR Buttons: wake IRQ storm tripped during attach (intid=%u)\n", kSpmi0Intid);
         return false;
     }
@@ -787,25 +814,26 @@ extern "C" bool baldur_buttons_sleep_arm(void) {
     return true;
 }
 
+extern "C" bool baldur_buttons_sleep_arm(void) {
+    if (__atomic_load_n(&gStage, __ATOMIC_ACQUIRE) < 2 || !gWakeLock) return false;
+    IOLockLock(gWakeLock);
+    const bool armed = armWakeLocked();
+    IOLockUnlock(gWakeLock);
+    return armed;
+}
+
 extern "C" void baldur_buttons_sleep_disarm(void) {
-    maskPdcPin1();
-    if (armcpu_spi_mask && __atomic_load_n(&gSleepIrqAttached, __ATOMIC_ACQUIRE) != 0u) {
-        (void)armcpu_spi_mask(kSpmi0Intid, true);
-    }
-    gWakeIrq.disarm();
-    IOLock *lock = spmiLock();
-    if (lock) {
-        IOLockLock(lock);
-        restorePonPowerIrqLocked(gPonApid);
-        IOLockUnlock(lock);
-    }
+    if (!__atomic_load_n(&gWakeLock, __ATOMIC_ACQUIRE)) return;
+    IOLockLock(gWakeLock);
+    restoreWakeLocked();
+    IOLockUnlock(gWakeLock);
 }
 
 // Called on the boot core alone with interrupts masked during ArmCpu sleepBootWait().
 // Returns 1 if the power key is pressed (latched or real-time) and leaves PON latched
 // for buttonsSleepIrq on resume while advancing the wake swallow generation.
 extern "C" int baldur_buttons_sleep_check(void) {
-    if (!gWakeIrq.is_armed() || gPonApid < 0 || !gBus0Intr.va || !gChnls.va) {
+    if (!gIrqGate.is_open() || !gWakeIrq.is_armed() || gPonApid < 0 || !gBus0Intr.va || !gChnls.va) {
         return 0;
     }
     int wake = 0;
@@ -847,7 +875,7 @@ extern "C" int baldur_buttons_sleep_check(void) {
 }
 
 extern "C" bool baldur_buttons_sleep_irq_ready(void) {
-    return gWakeIrq.is_armed();
+    return gIrqGate.is_open() && gWakeIrq.is_armed();
 }
 
 extern "C" bool baldur_buttons_sleep_irq_tripped(void) {

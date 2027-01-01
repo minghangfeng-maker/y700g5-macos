@@ -1775,32 +1775,57 @@ def _write_ngpuadd2(entries: list[tuple[str, int, int, bytes]], out_path: Path) 
 
 
 def _read_regular_no_symlink(root_dir: Path, rel_path: str, label: str) -> bytes:
-    """Reject symlinks along root_dir/rel_path and read the regular file once into memory."""
+    """Reject symlinks along root_dir/rel_path via O_DIRECTORY|O_NOFOLLOW dir_fd walk and read once."""
     if root_dir.is_symlink() or not root_dir.is_dir():
         raise SystemExit(f"ERROR: {label} parent directory is missing or a symlink: {root_dir}")
+    parts = Path(rel_path).parts
+    if not parts or any(p in ("", ".", "..") or "/" in p for p in parts):
+        raise SystemExit(f"ERROR: invalid relative path for {label}: {rel_path!r}")
     cur = root_dir
-    for part in Path(rel_path).parts:
+    for part in parts:
         cur = cur / part
         if cur.is_symlink():
             raise SystemExit(f"ERROR: refusing symlink for {label}: {cur}")
     if not cur.exists():
         raise SystemExit(f"ERROR: missing {label}: {cur}")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK keeps a FIFO/device leaf from blocking open(); fstat below rejects it
+    # immediately instead of waiting for a writer or reader.
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = -1
+    fd = -1
     try:
-        st = os.lstat(cur)
-    except OSError as exc:
-        raise SystemExit(f"ERROR: unable to stat {label} ({cur}): {exc}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise SystemExit(f"ERROR: {label} must be a regular non-symlink file: {cur}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(root_dir, dir_flags)
+        except OSError as exc:
+            raise SystemExit(f"ERROR: refusing to open directory for {label} ({root_dir}): {exc}") from exc
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                raise SystemExit(f"ERROR: refusing symlink/non-directory component {part!r} for {label}: {exc}") from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            raise SystemExit(f"ERROR: refusing to open {label} ({cur}): {exc}") from exc
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
     try:
-        fd = os.open(cur, flags)
-    except OSError as exc:
-        raise SystemExit(f"ERROR: refusing to open {label} ({cur}): {exc}") from exc
-    with os.fdopen(fd, "rb") as f:
-        fst = os.fstat(f.fileno())
+        fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise SystemExit(f"ERROR: {label} is not a regular file: {cur}")
-        return f.read()
+        f = os.fdopen(fd, "rb")
+        fd = -1
+        with f:
+            return f.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def inspect_compat_dylib_bytes(data: bytes, label: str) -> tuple[bytes, int]:
@@ -1856,8 +1881,8 @@ def inject_compat_dylib(
         raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid built={rep.get('built')!r} (must be true)")
     if rep.get("target") != "macos27":
         raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid target={rep.get('target')!r} (must be 'macos27')")
-    if rep.get("page_size") != 4096:
-        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid page_size={rep.get('page_size')!r} (must be 4096)")
+    if type(rep.get("page_size")) is not int or rep.get("page_size") != 4096:
+        raise SystemExit(f"ERROR: {compat_dir / 'report.json'} missing or invalid page_size={rep.get('page_size')!r} (must be int 4096)")
 
     rep_cdhash = rep.get("cdhash")
     if not isinstance(rep_cdhash, str) or not _HEX40_RE.fullmatch(rep_cdhash):

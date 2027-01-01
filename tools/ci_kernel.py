@@ -190,13 +190,24 @@ def patch_armdt_power_hierarchy() -> None:
     else:
         print(f"ArmDTPlatform power hierarchy already present in {src_path}", flush=True)
 
-    # Record content SHA-256 of all ArmDTPlatform C/C++/header sources and drop stale build outputs
-    # only when sources changed, we patched locally, or the cached archive lacks PMRegisterDevice.
+    # Record content SHA-256 of ALL headers/sources/build files in drivers/ArmDTPlatform
+    # (including ArmDTPowerTree.h and any nested files) plus the pinned UniXNU commit, and drop
+    # stale build outputs whenever anything changed, we patched locally, or the archive lacks PMRegisterDevice.
     h = hashlib.sha256()
-    for p in sorted(src_path.parent.iterdir()):
-        if p.is_file() and p.suffix in (".c", ".cc", ".cpp", ".h", ".hpp"):
-            h.update(p.name.encode("utf-8") + b"\0")
-            h.update(p.read_bytes())
+    ux_pin = unixnu_commit(load_lock()) or ""
+    h.update(f"unixnu:{ux_pin}\0".encode("utf-8"))
+    armdt_dir = src_path.parent
+    hashed_exts = {".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".s", ".S", ".mk", ".py"}
+    hashed_names = {"Makefile", "CMakeLists.txt"}
+    for p in sorted(armdt_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        if p.suffix in hashed_exts or p.name in hashed_names:
+            rel = p.relative_to(armdt_dir).as_posix()
+            data = p.read_bytes()
+            h.update(f"{rel}:{len(data)}\0".encode("utf-8"))
+            h.update(data)
+            h.update(b"\0")
     src_sha = h.hexdigest()
     armdt_out = tree_dir() / "build/armdt-platform"
     armdt_archive = armdt_out / "libArmDTPlatform.a"

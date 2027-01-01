@@ -41,6 +41,7 @@ void baldur_backlight_static_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight
 void baldur_backlight_probe(void);
 void baldur_backlight_sleep(bool dark);
 bool baldur_backlight_is_dark(void);
+bool baldur_backlight_is_hw_off(void);
 void baldur_backlight_ensure_lit(void);
 uint32_t baldur_backlight_rescue_gen(void);
 bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen);
@@ -85,6 +86,7 @@ uint8_t gStrEnOn = 0xf8u;
 bool gStrIsOn = true;
 volatile uint32_t gDisplayOn = 1u;
 volatile uint32_t gStrIsOnAtomic = 1u;
+volatile uint32_t gHwConfirmedOff = 0u;
 volatile uint32_t gLastLitLevel = kDefaultLevel;
 int32_t gInitLevel = -1;
 int32_t gLastShown = -1;
@@ -325,15 +327,24 @@ bool applyHardwareLevel(uint32_t requested, bool force, bool allowCutStr = false
     if (!gTlmmVa || !gBusLock) return false;
     if (requested > kMaxLevel) requested = kMaxLevel;
 
+    const bool wantOn = (requested > 0u) || !allowCutStr;
+    if (wantOn) {
+        __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
+    }
+
     IOLockLock(gBusLock);
-    if (!force && gLastShown == (int32_t)requested) {
+    if (!force && gLastShown == (int32_t)requested && wantOn == gStrIsOn) {
+        if (requested == 0u && !gStrIsOn) {
+            __atomic_store_n(&gHwConfirmedOff, 1u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
+        }
         IOLockUnlock(gBusLock);
         return true;
     }
 
     const uint8_t msb = (uint8_t)(gCfg4Upper | ((requested >> 8) & 0x0fu));
     const uint8_t lsb = (uint8_t)(requested & 0xffu);
-    const bool wantOn = (requested > 0u) || !allowCutStr;
     /* Single atomic 2-byte I2C burst write (0x04 MSB + 0x05 LSB) prevents
      * AW99706A transient 0/2x flashes when crossing 256-step boundaries. */
     bool ok = awWrite2(kRegBrtMsb, msb, lsb);
@@ -360,8 +371,13 @@ bool applyHardwareLevel(uint32_t requested, bool force, bool allowCutStr = false
         }
     }
     __atomic_fetch_add(&gWriteCount, 1u, __ATOMIC_RELAXED);
-    if (ok) gLastShown = (int32_t)requested;
-    else __atomic_fetch_add(&gWriteErrors, 1u, __ATOMIC_RELAXED);
+    if (ok) {
+        gLastShown = (int32_t)requested;
+        __atomic_store_n(&gHwConfirmedOff, (requested == 0u && !gStrIsOn) ? 1u : 0u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_fetch_add(&gWriteErrors, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
+    }
     IOLockUnlock(gBusLock);
     return ok;
 }
@@ -468,6 +484,7 @@ class BaldurBacklight : public IOService {
         /* Discard any stale pending brightness request queued prior to or during rescue. */
         (void)__atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
 
+        __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
         displayOn = true;
         __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
         const uint32_t target = resolvedLitTarget();
@@ -520,6 +537,7 @@ class BaldurBacklight : public IOService {
             }
             return;
         }
+        __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
         displayOn = true;
         __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
         /* Always restore stableLitTarget (never adopt intermediate mid-fade level). */
@@ -613,6 +631,9 @@ class BaldurBacklight : public IOService {
             level = from = to = goal;
             __atomic_store_n(&gCurrentLevel, level, __ATOMIC_RELEASE);
             return;
+        }
+        if (goal > 0u) {
+            __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
         }
         if (ms == 0u) {
             level = from = to = goal;
@@ -825,11 +846,20 @@ extern "C" bool baldur_backlight_is_dark(void) {
 }
 
 extern "C" bool baldur_backlight_is_hw_off(void) {
-    return __atomic_load_n(&gStrIsOnAtomic, __ATOMIC_ACQUIRE) == 0u;
+    const uint64_t preq = __atomic_load_n(&gPowerReq, __ATOMIC_ACQUIRE);
+    if ((preq & 3u) == 2u) {
+        return false;  // Power-ON transition queued
+    }
+    if (__atomic_load_n(&gRescuePending, __ATOMIC_ACQUIRE) != 0u) {
+        return false;  // Emergency rescue-ON queued
+    }
+    return (__atomic_load_n(&gHwConfirmedOff, __ATOMIC_ACQUIRE) != 0u) &&
+           (__atomic_load_n(&gStrIsOnAtomic, __ATOMIC_ACQUIRE) == 0u);
 }
 
 extern "C" void baldur_backlight_ensure_lit(void) {
     if (!gTlmmVa || !gBusLock) return;
+    __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
     IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);
     const uint32_t rgen = __atomic_add_fetch(&gRescueGen, 1u, __ATOMIC_ACQ_REL);
     const uint32_t floorGen = cancelPendingPowerOffForRescue();
@@ -854,6 +884,9 @@ extern "C" uint32_t baldur_backlight_rescue_gen(void) {
 
 extern "C" bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen) {
     if (!gTlmmVa || !gBusLock) return false;
+    if (on) {
+        __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
+    }
     const uint32_t liveRescue = __atomic_load_n(&gRescueGen, __ATOMIC_ACQUIRE);
     if (!on && rescueGenOlder30(expectedRescueGen, liveRescue)) {
         printf("BALDUR Backlight: dropped pre-rescue OFF at enqueue (expectedRgen=%u liveRgen=%u)\n",

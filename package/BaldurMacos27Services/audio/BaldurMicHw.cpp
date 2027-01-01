@@ -50,7 +50,6 @@ constexpr uint32_t kTxmTx0PathCfg0  = 0x404u;
 constexpr uint32_t kTxmTx0VolCtl    = 0x40cu;
 constexpr uint32_t kTxmTx0PathSec2  = 0x418u;
 constexpr uint32_t kTxmTx0PathSec7  = 0x42cu;
-constexpr uint32_t kTxmTx0AdptCtl   = 0x800u;
 
 // SoundWire v2 master (swr2) registers
 constexpr uint32_t kSwrHwVersion      = 0x0000u;
@@ -257,17 +256,36 @@ bool swrEnablePorts(uint32_t b, bool en) {
     return ok;
 }
 
+bool isMicTxDevice(uint32_t m) {
+    const uint32_t id1 = regRd(gMic.swr, swrDevId1(m));
+    const uint32_t id2 = regRd(gMic.swr, swrDevId2(m));
+    const uint64_t addr =
+        static_cast<uint64_t>((id2 >> 8) & 0xffu) |
+        (static_cast<uint64_t>(id2 & 0xffu) << 8) |
+        (static_cast<uint64_t>((id1 >> 24) & 0xffu) << 16) |
+        (static_cast<uint64_t>((id1 >> 16) & 0xffu) << 24) |
+        (static_cast<uint64_t>((id1 >> 8) & 0xffu) << 32) |
+        (static_cast<uint64_t>(id1 & 0xffu) << 40);
+    const uint32_t uniq = static_cast<uint32_t>((addr >> 40) & 0xfu);
+    const uint32_t mfg  = static_cast<uint32_t>((addr >> 24) & 0xffffu);
+    const uint32_t part = static_cast<uint32_t>((addr >> 8) & 0xffffu);
+    return mfg == kWcdMfg && part == kWcdPart && uniq == kWcdTxUnique;
+}
+
+// The hot path (prepared) must prove the enumerated codec is still the live SoundWire slave.
+// Link/MCLK can stay up while the codec alone drops off the bus or stops answering commands.
+bool micSlaveOnline() {
+    if (gMic.txDev < 1u || gMic.txDev > 11u) return false;
+    const uint32_t slv = regRd(gMic.swr, kSwrMcpSlvStatus);
+    if (((slv >> (2u * gMic.txDev)) & 3u) == 0u) return false;
+    return isMicTxDevice(gMic.txDev) && swrRead(0x3401u) >= 0 && swrRead(0x3402u) >= 0;
+}
+
 int enableBob1Rail() {
-    QcomRpmhResource r{};
-    int err = wuji_rpmh_find("B1B_E0", &r);
-    if (err != 0) return err;
-    if (WUJI_RPMH_SLAVE(r.address) != WUJI_RPMH_VRM || (r.address & 15u)) return 22;
-    // Set mode (7 = AUTO/PWM) + enable (1) without touching bootloader voltage.
-    const uint32_t modeAddr = r.address + 8u;
-    const uint32_t modeVal = 7u;
-    err = wuji_rpmh_write(&modeAddr, &modeVal, 1u, nullptr);
-    if (err != 0) return err;
-    return wuji_rpmh_vrm_enable("B1B_E0", 1u);
+    // baldur-regulators.dtsi: vreg_bob1 (pmh0101_bob1, B1B_E0): 3.008-4.0 V, RPMH_REGULATOR_MODE_HPM (7).
+    // VRM max-aggregates voltage across DRVs, so voting 3008 mV never lowers a higher bootloader vote
+    // while guaranteeing >= 3.008 V even if no other DRV voted a voltage for B1B_E0.
+    return wuji_rpmh_vrm_on("B1B_E0", 3008u, 7u);
 }
 
 bool powerOnWcd9395() {
@@ -275,19 +293,18 @@ bool powerOnWcd9395() {
         return false;
     }
     const uint32_t io0 = regRd(gMic.tlmm161, 4u);
-    if (io0 & 1u) {
-        WUJI_LOG("baldur-mic: WCD9395 gpio161 already high (out of reset)\n");
-        return true;
-    }
-
+    const bool alreadyHigh = (io0 & 1u) != 0u;
     const uint32_t ctl0 = regRd(gMic.tlmm161, 0u);
-    uint32_t ctl = (ctl0 & ~0x3ffu) | (1u << 6) | (ctl0 & kCtlOe);  // gpio, 4 mA, no pull
+    // baldur-audio.dtsi wcd_default: pins="gpio161", function="gpio", drive-strength=<16> (7<<6), bias-disable.
+    uint32_t ctl = (ctl0 & ~0x3ffu) | (7u << 6);
     if (ctl & kCtlEgpioPresent) ctl |= kCtlEgpioEnable;
-    regWr(gMic.tlmm161, 0u, ctl);
-    regWr(gMic.tlmm161, 4u, 2u);
-    ctl |= kCtlOe;
-    regWr(gMic.tlmm161, 0u, ctl);
 
+    // Preload LOW before enabling output, including when a pull-up held reset high.
+    regWr(gMic.tlmm161, 4u, 0u);
+    regWr(gMic.tlmm161, 0u, ctl | kCtlOe);
+
+    // Always vote WCD9395 RPMh rails (even if gpio161 already read high from boot loader/pull-up)
+    // so APPS RSC DRV 2 holds active votes for vdd-buck/rxtx/io (L15B), vdd-mic-bias (B1B), vdd-px (L1G).
     int err = wuji_rpmh_vrm_on("L15B_E0", 1800u, 5u);
     if (err == 0) err = enableBob1Rail();
     if (err == 0) err = wuji_rpmh_vrm_on("L1G_E0", 1200u, 5u);
@@ -296,14 +313,21 @@ bool powerOnWcd9395() {
         return false;
     }
 
-    // WCD9395 reset pulse (low 30 us -> high 30 us)
-    regWr(gMic.tlmm161, 4u, 0u);
-    IODelay(30);
+    // Verify reset was actually asserted while supplies settled.
+    IOSleep(1);
+    if (!(regRd(gMic.tlmm161, 0u) & kCtlOe) || (regRd(gMic.tlmm161, 4u) & 1u)) {
+        WUJI_LOG("baldur-mic: gpio161 failed to assert reset\n");
+        return false;
+    }
     regWr(gMic.tlmm161, 4u, 2u);
-    IODelay(30);
+    IOSleep(1);
+    const uint32_t ctl1 = regRd(gMic.tlmm161, 0u);
     const uint32_t io1 = regRd(gMic.tlmm161, 4u);
-    WUJI_LOG("baldur-mic: WCD9395 powered + reset released (gpio161 io=0x%x)\n", io1);
-    return (io1 & 1u) != 0u;
+    const bool oe = (ctl1 & kCtlOe) != 0u;
+    const bool released = (io1 & 1u) != 0u;
+    WUJI_LOG("baldur-mic: WCD9395 powered + reset released (gpio161 pre=%s ctl=0x%x io=0x%x oe=%d high=%d)\n",
+             alreadyHigh ? "high" : "low", ctl1, io1, oe ? 1 : 0, released ? 1 : 0);
+    return oe && released;
 }
 
 bool bringUpWcd9395Codec() {
@@ -403,8 +427,20 @@ extern "C" int baldur_mic_hw_power_and_map(void) {
 }
 
 extern "C" int baldur_mic_hw_bringup(void) {
-    if (gMic.prepared) return 0;
     if (!gMic.powered && baldur_mic_hw_power_and_map() != 0) return -1;
+    if (gMic.prepared) {
+        // Verify swr2 link, TX macro MCLK and the enumerated TX slave survived PRM clock release.
+        const bool linkOk = (regRd(gMic.swr, kSwrLinkStatus) & 1u) != 0u;
+        const bool mclkOk = (regRd(gMic.txm, kTxmMclkCtl) & 1u) != 0u;
+        const bool slaveOk = linkOk && mclkOk && micSlaveOnline();
+        if (linkOk && mclkOk && slaveOk) {
+            return 0;
+        }
+        WUJI_LOG("baldur-mic: warm state lost across idle (link=%d mclk=%d slave=%d); re-running bringup\n",
+                 linkOk ? 1 : 0, mclkOk ? 1 : 0, slaveOk ? 1 : 0);
+        gMic.prepared = false;
+        gMic.decStarted = false;
+    }
 
     // 1. VA macro fsgen + SoundWire mic clock divider init
     regUpd(gMic.va, kTxmMclkCtl, 0x1u, 0x1u);
@@ -468,19 +504,7 @@ extern "C" int baldur_mic_hw_bringup(void) {
         const uint32_t slv = regRd(gMic.swr, kSwrMcpSlvStatus);
         for (uint32_t m = 1u; m <= 11u; ++m) {
             if (((slv >> (2u * m)) & 3u) == 0u) continue;
-            const uint32_t id1 = regRd(gMic.swr, swrDevId1(m));
-            const uint32_t id2 = regRd(gMic.swr, swrDevId2(m));
-            const uint64_t addr =
-                static_cast<uint64_t>((id2 >> 8) & 0xffu) |
-                (static_cast<uint64_t>(id2 & 0xffu) << 8) |
-                (static_cast<uint64_t>((id1 >> 24) & 0xffu) << 16) |
-                (static_cast<uint64_t>((id1 >> 16) & 0xffu) << 24) |
-                (static_cast<uint64_t>((id1 >> 8) & 0xffu) << 32) |
-                (static_cast<uint64_t>(id1 & 0xffu) << 40);
-            const uint32_t uniq = static_cast<uint32_t>((addr >> 40) & 0xfu);
-            const uint32_t mfg  = static_cast<uint32_t>((addr >> 24) & 0xffffu);
-            const uint32_t part = static_cast<uint32_t>((addr >> 8) & 0xffffu);
-            if (mfg == kWcdMfg && part == kWcdPart && uniq == kWcdTxUnique) {
+            if (isMicTxDevice(m)) {
                 gMic.txDev = m;
                 break;
             }
@@ -539,25 +563,31 @@ extern "C" int baldur_mic_hw_bringup(void) {
 
 extern "C" int baldur_mic_hw_start_dec(void) {
     if (!gMic.prepared) return -1;
-    if (gMic.decStarted) {
+    if (!micSlaveOnline()) {
+        WUJI_LOG("baldur-mic: WCD9395 TX offline before DEC start; forcing bringup on next start\n");
+        gMic.prepared = false;
+        gMic.decStarted = false;
+        return -1;
+    }
+    if (gMic.decStarted && (regRd(gMic.txm, kTxmTx0PathCtl) & 0x20u) != 0u) {
         baldur_mic_hw_set_mute(0);
         return 0;
     }
     const uint32_t id0 = regRd(gMic.va, 0xc0u);
-    const uint32_t id1 = regRd(gMic.va, 0xc4u);
     const uint32_t id2 = regRd(gMic.va, 0xc8u);
     const uint32_t maj = id0 & 0xffu;
     const uint32_t min = (id2 >> 4) & 0xfu;
-    const bool hasAdpt = (((id1 >> 3) & 1u) && maj == 2u && min >= 8u && min <= 9u);
 
+    // Preserve kDecTune (0x800 = 0x41 from baldur-audio.dtsi qcom,dec-tuning-reg-values); do not zero 0x800.
     regUpd(gMic.txm, kTxmTx0PathCfg0, 0x06u, 0u);     // ADC_MODE = 0
     regUpd(gMic.txm, kTxmTx0PathCtl,  0x10u, 0x10u);  // PGA_MUTE = 1
-    if (hasAdpt) regWr(gMic.txm, kTxmTx0AdptCtl, 0u);
     regUpd(gMic.txm, kTxmTx0PathCtl,  0x20u, 0x20u);  // CLK_EN = 1
     gMic.hpfFound = (regRd(gMic.txm, kTxmTx0PathCfg0) >> 5) & 3u;
     if (gMic.hpfFound != 2u) {
         regUpd(gMic.txm, kTxmTx0PathCfg0, 0x60u, 2u << 5);  // 150 Hz HPF during startup
+        // Hold TX_HPF_F_CHANGE (bit 1) high >= 1 ms so the 48 kHz decimator latches the new corner.
         regUpd(gMic.txm, kTxmTx0PathSec2, 0x03u, 0x02u);
+        IODelay(1000);
         regUpd(gMic.txm, kTxmTx0PathSec2, 0x03u, 0x01u);
         IOSleep(6);
     }
@@ -574,6 +604,7 @@ extern "C" void baldur_mic_hw_hpf_settle(void) {
     if (!gMic.decStarted || gMic.hpfFound == 2u) return;
     regUpd(gMic.txm, kTxmTx0PathCfg0, 0x60u, gMic.hpfFound << 5);
     regUpd(gMic.txm, kTxmTx0PathSec2, 0x03u, 0x02u);
+    IODelay(1000);
     regUpd(gMic.txm, kTxmTx0PathSec2, 0x03u, 0x01u);
     gMic.hpfFound = 2u;
 }

@@ -86,6 +86,34 @@ def _query_attached_devs_for_dmg(resolved_dmg: Path) -> set[str]:
     return devs
 
 
+def _extract_all_whole_devs(entities: list[dict], context: str) -> set[str]:
+    devs = {
+        _whole_disk_dev(str(e["dev-entry"]))
+        for e in entities
+        if isinstance(e, dict) and e.get("dev-entry")
+    }
+    if not devs:
+        raise SystemExit(f"{context}: hdiutil attach returned entities with no dev-entry")
+    return devs
+
+
+def _claim_owned_whole_devs(
+    entities: list[dict],
+    before_devs: set[str],
+    context: str,
+    other_devs: set[str] | None = None,
+) -> set[str]:
+    """Return whole-disk devices from this attach; refuse if ownership is ambiguous."""
+    devs = _extract_all_whole_devs(entities, context)
+    overlap = devs & (before_devs | (other_devs or set()))
+    if overlap:
+        raise SystemExit(
+            f"{context}: hdiutil returned already-attached device(s) "
+            f"{', '.join(sorted(overlap))}; cannot prove ownership, refusing to mount or detach"
+        )
+    return devs
+
+
 def _extract_whole_dev(entities: list[dict], context: str) -> str:
     dev_entries = [str(e["dev-entry"]) for e in entities if isinstance(e, dict) and e.get("dev-entry")]
     if not dev_entries:
@@ -173,9 +201,11 @@ def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
             entities = attached.get("system-entities", [])
             if not entities:
                 raise SystemExit(f"hdiutil attach -nomount returned no entities for {resolved_dmg}")
+            attach_devs = _claim_owned_whole_devs(
+                entities, before_devs, f"attach -nomount {resolved_dmg}"
+            )
             whole_dev = _extract_whole_dev(entities, f"attach -nomount {resolved_dmg}")
-            if whole_dev not in before_devs:
-                owned_devs.add(whole_dev)
+            owned_devs.update(attach_devs)
 
             volumes = [
                 e["dev-entry"] for e in entities
@@ -215,9 +245,22 @@ def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
                 mounted_points.clear()
 
                 cur_devs = _query_attached_devs_for_dmg(resolved_dmg)
-                round1_devs = ((cur_devs - before_devs) | owned_devs) - before_devs
-                if whole_dev and whole_dev not in before_devs:
-                    round1_devs.add(whole_dev)
+                vanished = owned_devs - cur_devs
+                if vanished:
+                    print(
+                        f"WARNING: owned device(s) {', '.join(sorted(vanished))} no longer attached "
+                        f"for {resolved_dmg}; skipping detach to avoid touching a reused device number",
+                        file=sys.stderr,
+                    )
+                    owned_devs.difference_update(vanished)
+                round1_devs = owned_devs & cur_devs
+                unverified = (cur_devs - before_devs) - round1_devs
+                if unverified:
+                    print(
+                        f"WARNING: not detaching device(s) {', '.join(sorted(unverified))} for "
+                        f"{resolved_dmg}: not returned by this attach (ownership unverified)",
+                        file=sys.stderr,
+                    )
                 failed = _detach_owned_devices(round1_devs, before_devs)
                 if failed:
                     detail = "; ".join(f"{d}: {msg or 'hdiutil detach failed'}" for d, msg in failed)
@@ -227,20 +270,36 @@ def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
                 owned_devs.difference_update(round1_devs)
                 whole_dev = ""
 
+                # Another process may have attached the image during round-one
+                # cleanup. Exclude those devices even if attach returns them.
+                unverified.update(_query_attached_devs_for_dmg(resolved_dmg))
                 fb_attached = plistlib.loads(subprocess.check_output([
                     "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
                     "-mountrandom", str(mnt_root), "-plist", str(resolved_dmg),
                 ]))
                 fb_entities = fb_attached.get("system-entities", [])
                 if fb_entities:
-                    whole_dev = _extract_whole_dev(fb_entities, f"fallback attach {resolved_dmg}")
-                    if whole_dev not in before_devs:
-                        owned_devs.add(whole_dev)
-                    for entity in fb_entities:
-                        mp = entity.get("mount-point") if isinstance(entity, dict) else None
-                        if not mp:
-                            continue
-                        cand = Path(mp) / "usr/sbin/bluetoothd"
+                    fb_devs = _claim_owned_whole_devs(
+                        fb_entities,
+                        before_devs,
+                        f"fallback attach {resolved_dmg}",
+                        other_devs=unverified,
+                    )
+                    # Reused mounts can also appear after the last snapshot.
+                    # A fresh -mountrandom mount must be under our private root.
+                    mounts = [
+                        Path(e["mount-point"]).resolve() for e in fb_entities
+                        if isinstance(e, dict) and e.get("mount-point")
+                    ]
+                    private_root = mnt_root.resolve()
+                    if not mounts or any(private_root not in mp.parents for mp in mounts):
+                        raise SystemExit(
+                            f"Cannot prove fallback mount ownership for {resolved_dmg}; "
+                            "refusing to copy or detach"
+                        )
+                    owned_devs.update(fb_devs)
+                    for mp in mounts:
+                        cand = mp / "usr/sbin/bluetoothd"
                         if cand.is_file():
                             found = cand
                             break
@@ -256,19 +315,57 @@ def extract_bluetoothd_from_dmg(dmg_path: Path, dst_path: Path) -> None:
             for mp in reversed(mounted_points):
                 subprocess.run(["diskutil", "unmount", str(mp), "force"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            after_devs: set[str] = set()
+            after_devs: set[str] | None = None
+            query_err: Exception | None = None
             try:
                 after_devs = _query_attached_devs_for_dmg(resolved_dmg)
-            except Exception:
-                pass
-            to_detach = ((after_devs - before_devs) | owned_devs) - before_devs
-            if whole_dev and whole_dev not in before_devs:
-                to_detach.add(whole_dev)
-            if to_detach:
-                final_failed = _detach_owned_devices(to_detach, before_devs)
-                if final_failed and sys.exc_info()[0] is None:
-                    detail = "; ".join(f"{d}: {msg or 'hdiutil detach failed'}" for d, msg in final_failed)
-                    raise SystemExit(f"Failed to detach OS disk image {resolved_dmg}: {detail}")
+            except Exception as exc:
+                query_err = exc
+                print(
+                    f"WARNING: hdiutil info query failed during cleanup for {resolved_dmg}: {exc}",
+                    file=sys.stderr,
+                )
+            if after_devs is None:
+                if owned_devs:
+                    print(
+                        f"WARNING: not force-detaching owned device(s) "
+                        f"{', '.join(sorted(owned_devs))} for {resolved_dmg}: "
+                        "cannot verify current attachment state",
+                        file=sys.stderr,
+                    )
+                if sys.exc_info()[0] is None:
+                    raise SystemExit(
+                        f"Failed to verify detachment of OS disk image {resolved_dmg}: {query_err}"
+                    )
+            else:
+                # Only devices returned by our own attach calls AND still attached for this
+                # image are proven ours. A vanished owned device may have had its /dev/diskN
+                # reused by another image, so never force-detach on the stale number.
+                to_detach = owned_devs & after_devs
+                vanished = owned_devs - after_devs
+                if vanished:
+                    print(
+                        f"WARNING: owned device(s) {', '.join(sorted(vanished))} no longer attached "
+                        f"for {resolved_dmg}; skipping detach to avoid touching a reused device number",
+                        file=sys.stderr,
+                    )
+                unverified = (after_devs - before_devs) - to_detach
+                if unverified:
+                    print(
+                        f"WARNING: not detaching device(s) {', '.join(sorted(unverified))} for "
+                        f"{resolved_dmg}: not returned by this attach (ownership unverified)",
+                        file=sys.stderr,
+                    )
+                if to_detach:
+                    final_failed = _detach_owned_devices(to_detach, before_devs)
+                    if final_failed:
+                        detail = "; ".join(f"{d}: {msg or 'hdiutil detach failed'}" for d, msg in final_failed)
+                        print(
+                            f"ERROR: failed to detach OS disk image {resolved_dmg}: {detail}",
+                            file=sys.stderr,
+                        )
+                        if sys.exc_info()[0] is None:
+                            raise SystemExit(f"Failed to detach OS disk image {resolved_dmg}: {detail}")
 
 
 def main() -> None:

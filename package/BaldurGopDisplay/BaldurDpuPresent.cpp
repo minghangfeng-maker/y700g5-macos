@@ -171,12 +171,13 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     uint32_t vbHwInit = 0, vbHwPost = 0, vbIntf = 0;
     baldur_dpu_vblank_stats(&vbIrqs, &vbArmed, &vbStray, &vbStorm);
     baldur_dpu_vblank_diag(&vbRc, &vbHwInit, &vbHwPost, &vbIntf);
+    const uint32_t vbWaitFb = baldur_dpu_vblank_wait_fallback();
     char buf[1024];
     int n = snprintf(buf, sizeof(buf),
              "mode=%u on=%d pwr=%u ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
              "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
              "rej=%llu/%llu/%llu/%llu/%llu/%llu nf=%llu "
-             "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u,rc=%d,hw=%x->%x,i=%u)",
+             "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u,wf=%u,rc=%d,hw=%x->%x,i=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
              baldur_internal_display_is_on() ? 1u : 0u,
              baldur_dpu_ready() ? 1 : 0, baldur_dpu_on_panel() ? 1 : 0,
@@ -197,7 +198,7 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              g.ubwcEnabled ? 1u : 0u, (unsigned long long)ubwcFlips,
              g.cursorEnabled ? 1u : 0u, curCap ? 1u : 0u,
              (unsigned long long)curSets, (unsigned long long)curHides,
-             (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm,
+             (unsigned long long)vbIrqs, vbArmed, vbStray, vbStorm, vbWaitFb,
              vbRc, vbHwInit, vbHwPost, vbIntf);
     size_t outLen = (n < 0) ? 0u : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1u : (size_t)n);
     if (__atomic_load_n(&g.skipSampleReady, __ATOMIC_ACQUIRE) == 2u && outLen + 1u < sizeof(buf)) {

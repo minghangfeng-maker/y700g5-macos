@@ -74,11 +74,7 @@ void wuji_usb_pipe_utmi(void) {}
 bool wuji_usb_hold(bool) { return false; }
 uint32_t wuji_usb_read(uint32_t) { return 0; }
 
-/* Optional kLow / GPU-copy DP diagnostic hooks (not needed for normal DP output). */
-uint64_t arm_vm_dp_low(uint64_t *bytes) {
-    if (bytes) *bytes = 0;
-    return 0;
-}
+/* Optional GPU-copy DP diagnostic hooks (arm_vm_dp_low is provided by XNU arm_vm_init.c). */
 int wuji_gpu_blocks(const uint64_t[2], uint64_t, const char **why) {
     if (why) *why = "unsupported";
     return ENOTSUP;

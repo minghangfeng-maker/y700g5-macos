@@ -21,3 +21,5 @@
 0018-baldur-user-va-16k-align.patch
 0019-baldur-apple-library-sandbox.patch
 0020-baldur-platform-sleep.patch
+0021-baldur-dp-low-memory.patch
+0022-baldur-bg-mcore.patch

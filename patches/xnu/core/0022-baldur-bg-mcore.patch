@@ -1,0 +1,74 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5085,6 +5085,49 @@
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT */
++#if defined(__arm64__) && CONFIG_SCHED_CLUTCH && !__AMP__ && !SCHED_TEST_HARNESS
++/* Baldur runs single-pset Clutch. Its shared queue permits stealing, so
++ * this is an idle CPU preference, never a hard thread binding. */
++static uint64_t baldur_bg_idle_mask;
++
++int baldur_sched_bg_mcore(int enable);
++int
++baldur_sched_bg_mcore(int enable)
++{
++	const ml_topology_info_t *topo = ml_get_topology_info();
++	uint64_t mask = 0;
++	unsigned int performance = 0;
++	if (topo->num_cpus != 8) {
++		return 0;
++	}
++	for (unsigned int i = 0; i < topo->num_cpus; i++) {
++		if (topo->cpus[i].cluster_type == CLUSTER_TYPE_E) {
++			mask |= 1ULL << i;
++		} else if (topo->cpus[i].cluster_type == CLUSTER_TYPE_P) {
++			performance++;
++		} else {
++			return 0;
++		}
++	}
++	if (performance != 2) {
++		return 0;
++	}
++	os_atomic_store(&baldur_bg_idle_mask, enable ? mask : 0, relaxed);
++	return 1;
++}
++
++static inline uint64_t
++baldur_bg_idle_candidates(processor_set_t pset, thread_t thread)
++{
++	if (thread->sched_pri >= BASEPRI_RTQUEUES || thread->bound_processor != PROCESSOR_NULL ||
++	    (thread->th_sched_bucket != TH_BUCKET_SHARE_BG && thread->th_sched_bucket != TH_BUCKET_SHARE_UT)) {
++		return 0;
++	}
++	return os_atomic_load(&baldur_bg_idle_mask, relaxed) & pset->cpu_state_map[PROCESSOR_IDLE] &
++	       pset->recommended_bitmask & ~pset->perfcontrol_cpu_migration_bitmask;
++}
++#endif
++
+ /*
+  *	choose_processor:
+  *
+@@ -5109,6 +5152,21 @@
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++#if defined(__arm64__) && CONFIG_SCHED_CLUTCH && !__AMP__ && !SCHED_TEST_HARNESS
++	uint64_t bg_idle = baldur_bg_idle_candidates(pset, thread);
++	if (bg_idle != 0) {
++		if (processor != PROCESSOR_NULL && bit_test(bg_idle, processor->cpu_id)) {
++			return processor;
++		}
++		int cpu = lsb_next(bg_idle, pset->cpu_preferred_last_chosen);
++		if (cpu < 0) {
++			cpu = lsb_first(bg_idle);
++		}
++		pset->cpu_preferred_last_chosen = cpu;
++		return processor_array[cpu];
++	}
++#endif
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or

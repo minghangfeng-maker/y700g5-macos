@@ -71,6 +71,11 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenuBar()
         installSignalHandlers()
 
+        if !AXIsProcessTrusted() {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+        }
+
         baldurKbdPerfLog("[baldur-kbd] started hidConnected=\(bridge.hidConnected ? 1 : 0) trusted=\(AXIsProcessTrusted() ? 1 : 0) extKbd=\(bridge.hasExternalHardwareKeyboard ? 1 : 0)")
     }
 
