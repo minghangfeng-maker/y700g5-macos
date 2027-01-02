@@ -4,17 +4,20 @@ BaldurTurnipGpu — TB323FU (SM8850P / Adreno 840v2, 0x44050a31) TurnipMetal ker
 
 Upstream provenance:
 1. gpu_abi.h and core/* (including core/ArmSmmu4K/ArmSmmu4KPaged.{h,c}):
-   - Repository: yzddmr6/TurnipMetal (v1.2.0)
-   - Commit: 13d1782c909ceb9c2be45ab45d6e3fd8f5826193
+   - Repository: yzddmr6/TurnipMetal (v1.3.0+)
+   - Commit: 0ed185c6b13607e8f5697b3bb485465b33c7b031
    - License: BSD-2-Clause-Patent (gpu_abi.h), MIT (kernel/*, kernel/ArmSmmu4K/*)
    - Local adaptations (static archive linkage into XNU mach.development.bcm2837):
      * core/GpuSurfaceCache.{h,cpp} & core/GpuUserClient.{h,cpp}: when !GPU_HOST_TEST,
-       resolve com.apple.iokit.IOSurface symbols at runtime via BaldurIosurfaceResolver.h
+       resolve com.apple.iokit.IOSurface symbols (including v1.3.0 IOSurfaceSharedEvent
+       and IOSurfaceSharedEventListener KPIs) at runtime via BaldurIosurfaceResolver.h
        instead of direct kext-to-kext undefined symbols; added GpuStop() / GpuSurfaceCachesStop().
      * core/GpuDevice.h & core/GpuResidency.cpp: added GpuDevice::waitSurfaceMemory()
        for zero-copy DPU display scanout synchronization by IOMemoryDescriptor*.
-     * core/GpuSpace.{h,cpp}: added setCoherentWalk(false) PoC cache-clean in tablePublish()
-       and GpuSpace::lookup().
+     * core/GpuSpace.{h,cpp}, core/GpuMemory.{h,cpp}, core/GpuDevice.cpp, core/GpuScheduler.cpp:
+       added setCoherentWalk(false) PoC cache-clean, GpuSpace::lookup(), rebind() OOM rollback,
+       SMMU double-fault DMA quarantine & physical page retention, GpuPower::lost sync,
+       watchdog probe guard on lost GPU, and undelivered job drain.
      * core/GpuHardware.h & core/GpuScheduler.cpp: added GpuRings::singleRing() mode support.
      * core/GpuPlatform.h: added GpuCallCancelWait().
 

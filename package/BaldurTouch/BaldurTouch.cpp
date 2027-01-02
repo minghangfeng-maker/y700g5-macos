@@ -35,6 +35,7 @@
 #include "BaldurGeniSpi.h"
 #include "BaldurHidDevice.h"
 #include "BaldurKbd.h"
+#include "BaldurTouchDt2w.h"
 #include "BaldurTouchHid.h"
 
 extern "C" bool sm8850_apps_smmu_lock(void);
@@ -259,6 +260,41 @@ uint8_t gTxSmall[kNvtPointDataLen + 4u];
 uint8_t gRxSmall[kNvtPointDataLen + 4u];
 uint8_t gPointData[kNvtPointDataLen + 1u];
 
+// Opt-in NT36536 DT2W over s2idle PDC (boot-arg baldur-dt2w=1, default 0).
+// Trivially zero-initialized POD state (emits zero __mod_init_func constructors).
+volatile uint32_t gTouchActive = 0u;
+volatile uint32_t gDt2wBootEnabled = 0u;
+volatile uint32_t gDt2wReloadNeeded = 0u;
+volatile uint32_t gDt2wIrqActiveLevel = 0u;
+baldurtouch::Dt2wStateMachine gDt2wState = {};
+baldurtouch::Dt2wParkHandshake gDt2wPark = {};
+uint8_t gDt2wTxBuf[baldurtouch::kDt2wGestureFrameBytes + 4u];
+uint8_t gDt2wRxBuf[baldurtouch::kDt2wGestureFrameBytes + 4u];
+
+inline uint64_t readCounterTicks()
+{
+    uint64_t v = 0ull;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+inline uint64_t readCounterHz()
+{
+    uint64_t hz = 0ull;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    return hz;
+}
+
+inline void sleepSpinUs(unsigned us, uint64_t hz)
+{
+    const uint64_t ticks = (hz != 0ull) ? ((hz * uint64_t(us)) / 1000000ull) : 19ull;
+    const uint64_t wait = (ticks != 0ull) ? ticks : 1ull;
+    const uint64_t start = readCounterTicks();
+    while ((readCounterTicks() - start) < wait) {
+        __asm__ volatile("yield");
+    }
+}
+
 inline uint32_t rd32(uintptr_t addr)
 {
     uint32_t v;
@@ -417,23 +453,16 @@ bool gpiInitRings()
     const uint32_t lo = uint32_t(gGpiDmaPa);
     const uint32_t hi = uint32_t(gGpiDmaPa >> 32);
 
-    for (unsigned k = 0; k < 2u; ++k) {
-        const uint32_t ch = k ? kGpiCh1 : kGpiCh0;
-        if (gpiState(ch) == 2u) {
-            (void)gpiCmd(0x08u, (2u << 24) | k, ch, 3u);
-        }
-        if (gpiState(ch) != 0u) {
-            (void)gpiCmd(0x08u, (9u << 24) | k, ch, 1u);
-            wr32(gGpi.va + kGpiGpiiOff + 0x08u, (10u << 24) | k);
-            dsb();
-            delayUs(1000u);
-        }
-    }
-    if (gpiState(kGpiEv) != 0u) {
-        (void)gpiCmd(0x10u, 9u << 24, kGpiEv, 1u);
-        wr32(gGpi.va + kGpiGpiiOff + 0x10u, 10u << 24);
-        dsb();
-        delayUs(1000u);
+    unsigned failStage = 0u;
+    if (!baldurtouch::gpiQuiesceRingsForReset(
+            [](uint32_t off) -> uint32_t { return gpiState(off); },
+            [](uint32_t regOff, uint32_t cmdVal, uint32_t ctxOff, uint32_t wantState) -> bool {
+                return gpiCmd(regOff, cmdVal, ctxOff, wantState);
+            },
+            kGpiCh0, kGpiCh1, kGpiEv, &failStage)) {
+        IOLog("BALDUR Touch: GPI ring stop/reset failed stage=%u (ch0=%u ch1=%u ev=%u) -> refusing to zero DMA\n",
+              failStage, gpiState(kGpiCh0), gpiState(kGpiCh1), gpiState(kGpiEv));
+        return false;
     }
 
     bzero(reinterpret_cast<void *>(gGpiDmaVa), kGpiDmaBytes);
@@ -526,15 +555,16 @@ int gpiWaitDone(uint32_t wantMask)
     uint32_t seen = 0u;
     const uint32_t evBaseLo = uint32_t(gGpiDmaPa) + kGpiEvOff;
     for (unsigned us = 0; us < 150000u; ++us) {
-        const uint32_t hw = rd32(gGpi.va + kGpiEv + 0x10u);
-        if (hw < evBaseLo || hw >= evBaseLo + 16u * kGpiEvRingLen || ((hw - evBaseLo) & 15u) != 0u) {
+        const uint32_t hw = rd32(gGpi.va + kGpiEv + baldurtouch::kGpiEvRpRegOff);
+        uint32_t hwIdx = 0u;
+        if (!baldurtouch::gpiValidateEvRp(hw, evBaseLo, kGpiEvRingLen, &hwIdx)) {
             gTouchErr = hw;
             IOLog("BALDUR Touch: GPI bad ev rp hw=%#x base=%#x\n", hw, evBaseLo);
             return -5;
         }
         bool bad = false;
         unsigned drained = 0u;
-        while (hw != evBaseLo + 16u * gGpiEvRp && drained < kGpiEvRingLen) {
+        while (hwIdx != gGpiEvRp && drained < kGpiEvRingLen) {
             ++drained;
             const uint32_t off = kGpiEvOff + 16u * gGpiEvRp;
             gpiCacheFlush(gGpiDmaVa + off, 16u);
@@ -542,15 +572,13 @@ int gpiWaitDone(uint32_t wantMask)
             const uint32_t d2 = e[2];
             const uint32_t d3 = e[3];
             gGpiEvRp = (gGpiEvRp + 1u) % kGpiEvRingLen;
-            const uint32_t code = d2 >> 24;
-            const uint32_t type = (d3 >> 16) & 0xffu;
-            const uint32_t ch = d3 >> 24;
-            if (code == 16u || type == 0xffu || ch >= 2u) {
+            const baldurtouch::GpiEventDecoded ev = baldurtouch::gpiDecodeEvent(d2, d3);
+            if (ev.kind == baldurtouch::GpiEventKind::Error) {
                 bad = true;
-                gTouchErr = (code << 24) | (type << 16) | (ch << 8) | (d2 & 0xffu);
+                gTouchErr = (ev.code << 24) | (ev.type << 16) | (ev.ch << 8) | (d2 & 0xffu);
                 IOLog("BALDUR Touch: GPI bad event d2=%#x d3=%#x\n", d2, d3);
-            } else if (type == 0x22u && code == 2u) {
-                seen |= (1u << ch);
+            } else if (ev.kind == baldurtouch::GpiEventKind::Complete) {
+                seen |= (1u << ev.ch);
             }
         }
         wr32(gGpi.va + kGpiEvDb, evBaseLo + 16u * ((gGpiEvRp + kGpiEvRingLen - 1u) % kGpiEvRingLen));
@@ -709,6 +737,138 @@ int touchSpiTransfer(const uint8_t *tx, uint8_t *rx, size_t len)
     return baldur_geni_spi_transfer(&gSpi, tx, rx, len, 0u);
 }
 
+// Primary-IRQ / sleepBootWait-safe polled SPI transfer: zero IOLog, zero locks, zero alloc.
+// Shares the same GPI Event Ring RP (+0x10) and bounds/event validator as normal mode,
+// bounded by a caller-supplied wall-clock deadline (total TX+RX <= 20 ms).
+int touchSpiTransferQuiet(const uint8_t *tx, uint8_t *rx, size_t len,
+                          uint64_t deadlineTicks, uint64_t counterHz)
+{
+    if (!baldurtouch::dt2wSleepTransferAllowed(gUseGpiDma)) {
+        return -5;  // -EIO: FIFO mode lacks 20 ms deadline; never fall back to baldur_geni_spi_transfer
+    }
+    if (gGpiDead || gDt2wState.needsRingReset() || !len || len > kGpiBufMax ||
+        !gGpiDmaVa || !gGpiDmaPa || !gGpi.va ||
+        (gGpiDmaPa & 4095ull) != 0ull || (gGpiDmaVa + kGpiDmaBytes) < gGpiDmaVa ||
+        gGpiEvRp >= kGpiEvRingLen || gGpiWp[0] >= kGpiRingLen || gGpiWp[1] >= kGpiRingLen) {
+        return -22;
+    }
+    if (readCounterTicks() >= deadlineTicks) {
+        return -110;
+    }
+    const uint32_t evBaseLo = uint32_t(gGpiDmaPa) + kGpiEvOff;
+    if (evBaseLo > UINT32_MAX - baldurtouch::kGpiTreBytes * kGpiEvRingLen) {
+        return -22;
+    }
+
+    uint8_t *txb = reinterpret_cast<uint8_t *>(gGpiDmaVa + kGpiTxbOff);
+    uint8_t *rxb = reinterpret_cast<uint8_t *>(gGpiDmaVa + kGpiRxbOff);
+    if (tx) {
+        memcpy(txb, tx, len);
+    } else {
+        memset(txb, 0xff, len);
+    }
+    gpiCacheClean(gGpiDmaVa + kGpiTxbOff, len);
+    if (rx) {
+        gpiCacheFlush(gGpiDmaVa + kGpiRxbOff, len);
+    }
+    const uint32_t lo = uint32_t(gGpiDmaPa);
+    const uint32_t hi = uint32_t(gGpiDmaPa >> 32);
+    const uint32_t n = uint32_t(len);
+    const bool fullDuplex = (rx != nullptr);
+    if (fullDuplex) {
+        gpiPushTre(1u, lo + kGpiRxbOff, hi, n, 0x00100200u);
+    }
+    gpiPushTre(0u, 0x03000004u, 0u, (gGpiDfsLevel << 16) | gGpiClkDiv, 0x00220001u);
+    gpiPushTre(0u, fullDuplex ? 3u : 1u, 0u, fullDuplex ? n : 0u,
+               fullDuplex ? 0x00200801u : 0x00200001u);
+    gpiPushTre(0u, lo + kGpiTxbOff, hi, n, 0x00100200u);
+    if (fullDuplex) {
+        gpiRingDb(1u);
+    }
+    gpiRingDb(0u);
+
+    const uint32_t wantMask = fullDuplex ? 3u : 1u;
+    uint32_t seen = 0u;
+    const uintptr_t evRingVa = gGpiDmaVa + kGpiEvOff;
+    const uintptr_t evRingEndVa = evRingVa + uintptr_t(baldurtouch::kGpiTreBytes) * kGpiEvRingLen;
+    while (readCounterTicks() < deadlineTicks) {
+        // Read Event Ring RP at +0x10 (GPI_EV_CH_E_CNTXT_4_OFFS), NOT +0x20 (INT_MOD)!
+        const uint32_t hw = rd32(gGpi.va + kGpiEv + baldurtouch::kGpiEvRpRegOff);
+        uint32_t hwIdx = 0u;
+        if (!baldurtouch::gpiValidateEvRp(hw, evBaseLo, kGpiEvRingLen, &hwIdx)) {
+            return -5;
+        }
+        if (hwIdx == gGpiEvRp) {
+            sleepSpinUs(1u, counterHz);
+            continue;
+        }
+        bool bad = false;
+        unsigned drained = 0u;
+        while (hwIdx != gGpiEvRp && drained < kGpiEvRingLen) {
+            ++drained;
+            const uintptr_t entryVa = evRingVa + uintptr_t(baldurtouch::kGpiTreBytes) * gGpiEvRp;
+            if (entryVa < evRingVa || entryVa + baldurtouch::kGpiTreBytes > evRingEndVa) {
+                return -5;
+            }
+            gpiCacheFlush(entryVa, baldurtouch::kGpiTreBytes);
+            volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(entryVa);
+            const uint32_t d2 = e[2];
+            const uint32_t d3 = e[3];
+            gGpiEvRp = (gGpiEvRp + 1u) % kGpiEvRingLen;
+            const baldurtouch::GpiEventDecoded ev = baldurtouch::gpiDecodeEvent(d2, d3);
+            if (ev.kind == baldurtouch::GpiEventKind::Error) {
+                bad = true;
+            } else if (ev.kind == baldurtouch::GpiEventKind::Complete) {
+                seen |= (1u << ev.ch);
+            }
+        }
+        wr32(gGpi.va + kGpiEvDb, evBaseLo + 16u * ((gGpiEvRp + kGpiEvRingLen - 1u) % kGpiEvRingLen));
+        wr32(gGpi.va + kGpiGpiiOff + 0xc0u, 1u);
+        dsb();
+        if (bad) {
+            return -5;
+        }
+        if ((seen & wantMask) == wantMask) {
+            if (fullDuplex) {
+                gpiCacheFlush(gGpiDmaVa + kGpiRxbOff, len);
+                memcpy(rx, rxb, len);
+            }
+            return 0;
+        }
+        sleepSpinUs(1u, counterHz);
+    }
+    return -110;
+}
+
+int nvtReadGestureFrameSleepQuiet(uint8_t outFrame[baldurtouch::kDt2wGestureFrameBytes])
+{
+    const uint64_t hz = readCounterHz();
+    const uint64_t budgetTicks = (hz != 0ull)
+        ? ((hz * baldurtouch::kDt2wWakePollBudgetMs) / 1000ull)
+        : (19200ull * baldurtouch::kDt2wWakePollBudgetMs);
+    const uint64_t deadlineTicks = readCounterTicks() + budgetTicks;
+
+    uint8_t pageCmd[3] = {
+        0xffu | 0x80u,
+        uint8_t((baldurtouch::kDt2wEventBufAddr >> 15) & 0xffu),
+        uint8_t((baldurtouch::kDt2wEventBufAddr >> 7) & 0xffu),
+    };
+    int rc = touchSpiTransferQuiet(pageCmd, nullptr, sizeof(pageCmd), deadlineTicks, hz);
+    if (rc != 0) {
+        return rc;
+    }
+    constexpr size_t kReadLen = baldurtouch::kDt2wGestureFrameBytes + 2u;  // addr + dummy + 65 bytes
+    memset(gDt2wTxBuf, 0, kReadLen);
+    memset(gDt2wRxBuf, 0, kReadLen);
+    gDt2wTxBuf[0] = 0x00u;  // read at offset 0 of kDt2wEventBufAddr (bit 7 = 0)
+    rc = touchSpiTransferQuiet(gDt2wTxBuf, gDt2wRxBuf, kReadLen, deadlineTicks, hz);
+    if (rc != 0) {
+        return rc;
+    }
+    memcpy(outFrame, gDt2wRxBuf + 2u, baldurtouch::kDt2wGestureFrameBytes);
+    return 0;
+}
+
 uint64_t nowMs()
 {
     uint64_t ns = 0;
@@ -854,6 +1014,32 @@ void writeTlmmCtl(uintptr_t pinVa, int pull, uint32_t func, uint32_t driveMa, bo
     wr32(pinVa, next);
 }
 
+bool verifyAndEnableSpiClocks()
+{
+    if (!gGcc.va) {
+        return false;
+    }
+    const uint32_t vBefore = rd32(gGcc.va + kGccVoteOff);
+    if ((vBefore & kGccVoteBits) != kGccVoteBits) {
+        wr32(gGcc.va + kGccVoteOff, vBefore | kGccVoteBits);
+        dsb();
+    }
+    for (unsigned tries = 0; tries < 200u; ++tries) {
+        bool clocksOk = true;
+        for (unsigned i = 0; i < 5u; ++i) {
+            const uint32_t cbcr = rd32(gGcc.va + kBranchCbcrs[i]);
+            if (!(cbcr & 2u) && (cbcr & (1u << 31))) {
+                clocksOk = false;
+            }
+        }
+        if (clocksOk) {
+            return true;
+        }
+        delayUs(20u);
+    }
+    return false;
+}
+
 bool setupBus()
 {
     if (!mapMmio(gGcc, kGccBasePa, kGccBytes) ||
@@ -873,24 +1059,7 @@ bool setupBus()
 
     // Enable QUP4 wrapper + SE0 GCC branch clocks via vote register 0x52018.
     const uint32_t vBefore = rd32(gGcc.va + kGccVoteOff);
-    wr32(gGcc.va + kGccVoteOff, vBefore | kGccVoteBits);
-    dsb();
-
-    bool clocksOk = false;
-    for (unsigned tries = 0; tries < 200u; ++tries) {
-        clocksOk = true;
-        for (unsigned i = 0; i < 5u; ++i) {
-            const uint32_t cbcr = rd32(gGcc.va + kBranchCbcrs[i]);
-            if (!(cbcr & 2u) && (cbcr & (1u << 31))) {
-                clocksOk = false;
-            }
-        }
-        if (clocksOk) {
-            break;
-        }
-        delayUs(20u);
-    }
-    if (!clocksOk) {
+    if (!verifyAndEnableSpiClocks()) {
         gTouchStep = "clk-fail";
         gTouchErr = rd32(gGcc.va + kBranchCbcrs[4]);
         IOLog("BALDUR Touch: QUP4/SE0 clocks failed to start (vote=%#x->%#x cbcr4=%#x)\n",
@@ -1808,11 +1977,126 @@ void touchWorker(void *, wait_result_t)
 
     gTouchStep = "active";
     gTouchErr = irqActiveLevel;
-    IOLog("BALDUR Touch: active (mode=%u native=%u rot=%u logical=%dx%d uuid=%s irqActive=%u pollAlways=%u)\n",
+    __atomic_store_n(&gDt2wIrqActiveLevel, irqActiveLevel, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchActive, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gDt2wBootEnabled, __ATOMIC_ACQUIRE) != 0u && !gUseGpiDma) {
+        IOLog("BALDUR Touch: DT2W requires GPI DMA mode (non-GPI FIFO unsupported) -> DT2W disarmed\n");
+    }
+    IOLog("BALDUR Touch: active (mode=%u native=%u rot=%u logical=%dx%d uuid=%s irqActive=%u pollAlways=%u dt2w=%u)\n",
           gTouchMode, nativeDigitizer ? 1u : 0u, rotateDeg, dims.width, dims.height,
-          displayUuid[0] ? displayUuid : "none", irqActiveLevel, pollAlways ? 1u : 0u);
+          displayUuid[0] ? displayUuid : "none", irqActiveLevel, pollAlways ? 1u : 0u,
+          baldurtouch::canArmDt2w(__atomic_load_n(&gDt2wBootEnabled, __ATOMIC_ACQUIRE) != 0u,
+                                  true, gUseGpiDma) ? 1u : 0u);
 
     for (;;) {
+        const uint32_t parkGen = gDt2wPark.workerClaimRequest();
+        if (parkGen != 0u) {
+            if (hadContacts) {
+                if (nativeDigitizer) {
+                    baldurtouch::NativeOut cout;
+                    baldurtouch::nativeCancel(nativeRouter, cout);
+                    emitNativeReports(hidDev, reportDesc, reportBytes, cout, totalReports);
+                } else {
+                    baldurtouch::GestureOut gout;
+                    gout.count = 0u;
+                    gout.push(0u, gesture.lastX, gesture.lastY, gesture.width, gesture.height);
+                    emitGestureReports(hidDev, reportDesc, reportBytes, gout, totalReports);
+                    baldurtouch::gestureReset(gesture, gcfg, dims.width, dims.height);
+                    legacyDirectTouch = false;
+                }
+                hadContacts = false;
+                gTouchReports = totalReports;
+            }
+            const bool armed = gDt2wState.enterSleepTwoStepGpi(
+                gUseGpiDma,
+                [&]() -> bool {
+                    return nvtWriteAddr(baldurtouch::kDt2wHostCmdAddr,
+                                        baldurtouch::kDt2wCmdWakeupGesture) == 0;
+                },
+                [&]() -> bool {
+                    return nvtSetPage(baldurtouch::kDt2wEventBufAddr) == 0;
+                });
+            gDt2wPark.workerPublishParked(parkGen, armed);
+            IOLog("BALDUR Touch: DT2W sleep park gen=%u (%s)\n",
+                  parkGen, armed ? "0x13 armed" : "arm failed");
+            if (armed) {
+                while (gDt2wPark.workerShouldStayParked(parkGen)) {
+                    IOSleep(10);
+                }
+            }
+            const bool needRingReset = gDt2wState.needsRingReset();
+            const bool needReload =
+                (__atomic_exchange_n(&gDt2wReloadNeeded, 0u, __ATOMIC_ACQ_REL) != 0u) |
+                gDt2wState.exitSleep();
+            if (needRingReset || needReload) {
+                const bool clkOk = verifyAndEnableSpiClocks();
+                bool ringOk = true;
+                if (gUseGpiDma && (needRingReset || gGpiDead ||
+                                   gpiState(kGpiCh0) != 2u || gpiState(kGpiCh1) != 2u)) {
+                    ringOk = clkOk && gpiInitRings();
+                    gGpiDead = !ringOk;
+                    gDt2wState.completeRingReset(ringOk);
+                    IOLog("BALDUR Touch: DT2W wake GPI ring reset (clk=%u ring=%u)\n",
+                          clkOk ? 1u : 0u, ringOk ? 1u : 0u);
+                } else if (needRingReset) {
+                    gDt2wState.completeRingReset(clkOk);
+                }
+                if (needReload) {
+                    IOSleep(60);
+                    bool fwReady = false;
+                    if (clkOk && ringOk) {
+                        if (cachedFw && fwLen) {
+                            if (nvtUploadFirmware(cachedFw, fwLen) &&
+                                nvtSetPage(kNvtEventBuf) == 0) {
+                                fwReady = true;
+                            }
+                        } else if (nvtAlreadyRunning() && nvtSetPage(kNvtEventBuf) == 0) {
+                            fwReady = true;
+                        }
+                    }
+                    // NEVER let a later page-select overwrite a failed firmware upload!
+                    gDt2wState.completeReload(fwReady);
+                    waitAllUp = true;
+                    waitAllUpIdleSinceMs = nowMs();
+                    IOLog("BALDUR Touch: DT2W wake resume -> firmware %s (reloads=%u needsRec=%u)\n",
+                          fwReady ? "ready" : "recovery-pending",
+                          gDt2wState.reloads,
+                          gDt2wState.needsFirmwareRecovery() ? 1u : 0u);
+                }
+            }
+            gDt2wPark.workerMarkExited(parkGen);
+            continue;
+        }
+        // If a prior DT2W firmware reload or GPI ring reset failed, retry cleanly before resuming normal touch.
+        if (gDt2wState.needsRingReset() || gDt2wState.needsFirmwareRecovery()) {
+            const bool clkOk = verifyAndEnableSpiClocks();
+            bool ringOk = !gUseGpiDma || (!gDt2wState.needsRingReset() && !gGpiDead);
+            if (gUseGpiDma && (gDt2wState.needsRingReset() || gGpiDead)) {
+                ringOk = clkOk && gpiInitRings();
+                gGpiDead = !ringOk;
+                gDt2wState.completeRingReset(ringOk);
+            } else if (gDt2wState.needsRingReset()) {
+                gDt2wState.completeRingReset(clkOk);
+            }
+            if (gDt2wState.needsFirmwareRecovery() && clkOk && ringOk) {
+                bool fwReady = false;
+                if (cachedFw && fwLen) {
+                    fwReady = nvtUploadFirmware(cachedFw, fwLen) && (nvtSetPage(kNvtEventBuf) == 0);
+                } else {
+                    fwReady = nvtAlreadyRunning() && (nvtSetPage(kNvtEventBuf) == 0);
+                }
+                gDt2wState.completeReload(fwReady);
+                if (fwReady) {
+                    waitAllUp = true;
+                    waitAllUpIdleSinceMs = nowMs();
+                    IOLog("BALDUR Touch: DT2W deferred recovery succeeded (reloads=%u)\n", gDt2wState.reloads);
+                }
+            }
+            if (gDt2wState.needsRingReset() || gDt2wState.needsFirmwareRecovery()) {
+                IOSleep(100);
+                continue;
+            }
+        }
         const bool extActive = (baldur_ext_display_active != nullptr) && baldur_ext_display_active();
         const bool blDark = (baldur_backlight_is_dark != nullptr) && baldur_backlight_is_dark();
         const bool touchMuted =
@@ -2149,6 +2433,105 @@ extern "C" void baldur_touch_force_enable(void)
     }
 }
 
+extern "C" bool baldur_touch_dt2w_enabled(void)
+{
+    return baldurtouch::canArmDt2w(
+        __atomic_load_n(&gDt2wBootEnabled, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gTouchActive, __ATOMIC_ACQUIRE) != 0u,
+        gUseGpiDma);
+}
+
+extern "C" uint32_t baldur_touch_dt2w_irq_active_level(void)
+{
+    return __atomic_load_n(&gDt2wIrqActiveLevel, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool baldur_touch_dt2w_enter_sleep(void)
+{
+    if (!gUseGpiDma) {
+        static volatile uint32_t gLoggedNoGpiArm = 0u;
+        if (__atomic_exchange_n(&gLoggedNoGpiArm, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            IOLog("BALDUR Touch: DT2W arm rejected (GPI DMA inactive; non-GPI FIFO has no 20ms deadline)\n");
+        }
+        return false;
+    }
+    if (!baldur_touch_dt2w_enabled()) {
+        return false;
+    }
+    const uint32_t gen = gDt2wPark.beginRequest();
+    for (unsigned waited = 0u; waited < 200u; waited += 5u) {
+        const uint32_t res = gDt2wPark.pollParked(gen);
+        if (res == 1u) {
+            return true;
+        }
+        if (res == 2u) {
+            gDt2wPark.cancelRequest(gen);
+            for (unsigned ex = 0u; ex < 200u && !gDt2wPark.isWorkerClearedOf(gen); ex += 5u) {
+                IOSleep(5);
+            }
+            return false;
+        }
+        IOSleep(5);
+    }
+    gDt2wPark.cancelRequest(gen);
+    for (unsigned ex = 0u; ex < 200u && !gDt2wPark.isWorkerClearedOf(gen); ex += 5u) {
+        IOSleep(5);
+    }
+    IOLog("BALDUR Touch: DT2W sleep park timeout (gen=%u cleared=%u) -> leaving DT2W disarmed\n",
+          gen, gDt2wPark.isWorkerClearedOf(gen) ? 1u : 0u);
+    return false;
+}
+
+// Called on CPU0 alone with interrupts masked during ArmCpu sleepBootWait().
+// Zero IOLog, zero locks, zero allocs.
+// Returns +1 (DoubleTap -> wake), 0 (ignore), or -1 (storm/timeout -> caller masks PDC pin 104 + INTID 647).
+extern "C" int baldur_touch_dt2w_sleep_check(uint8_t *outKind, uint8_t *outGid)
+{
+    if (!gDt2wPark.isParkedAndArmed() || !gDt2wState.isArmed()) {
+        if (outKind) *outKind = 0u;
+        if (outGid) *outGid = 0u;
+        return 0;
+    }
+    uint8_t frame[baldurtouch::kDt2wGestureFrameBytes];
+    const int spiRc = nvtReadGestureFrameSleepQuiet(frame);
+    baldurtouch::GestureKind kind = baldurtouch::GestureKind::InvalidLen;
+    uint8_t gid = 0u;
+    int decision = 0;
+    if (spiRc == -110 || spiRc == -5) {
+        // First GPI timeout or ring error: disable DT2W for the rest of this sleep cycle
+        // and flag ringNeedsReset so touchWorker resets the GPI ring + verifies clocks on wake.
+        decision = gDt2wState.onSleepSpiTimeout(&kind, &gid);
+    } else {
+        decision = gDt2wState.onSleepFrame(frame, sizeof(frame), spiRc == 0, &kind, &gid);
+    }
+    if (outKind) *outKind = static_cast<uint8_t>(kind);
+    if (outGid) *outGid = gid;
+    return decision;
+}
+
+extern "C" void baldur_touch_dt2w_exit_sleep(bool wokeByTouch)
+{
+    (void)wokeByTouch;
+    if (__atomic_load_n(&gDt2wBootEnabled, __ATOMIC_ACQUIRE) == 0u) {
+        return;
+    }
+    const bool hadReq = gDt2wPark.releaseAny();
+    if (hadReq || gDt2wState.isArmed() || gDt2wState.needsFirmwareRecovery() || gDt2wState.needsRingReset()) {
+        __atomic_store_n(&gDt2wReloadNeeded, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" void baldur_touch_dt2w_stats(uint32_t *outEnabled, uint32_t *outArmed,
+                                        uint32_t *outWakes, uint32_t *outIgnored,
+                                        uint32_t *outStorms)
+{
+    if (outEnabled) *outEnabled = __atomic_load_n(&gDt2wBootEnabled, __ATOMIC_ACQUIRE);
+    if (outArmed)   *outArmed   = gDt2wState.isArmed() ? 1u : 0u;
+    if (outWakes)   *outWakes   = gDt2wState.storm.wakes;
+    if (outIgnored) *outIgnored = gDt2wState.storm.ignored;
+    if (outStorms)  *outStorms  = gDt2wState.storm.storms;
+}
+
 extern "C" void baldur_touch_diag(const char **outStep, uint32_t *outErr,
                                   uint32_t *outTrim, uint64_t *outPackets, uint64_t *outReports)
 {
@@ -2167,6 +2550,11 @@ extern "C" void native_baldur_touch_start(void)
     }
     uint32_t kbdEnabled = 1u;
     (void)PE_parse_boot_argn("baldur-kbd", &kbdEnabled, sizeof(kbdEnabled));
+    uint32_t dt2wEnabled = 0u;
+    (void)PE_parse_boot_argn("baldur-dt2w", &dt2wEnabled, sizeof(dt2wEnabled));
+    const bool dt2wOn = (dt2wEnabled == 1u);
+    gDt2wState.configure(dt2wOn);
+    __atomic_store_n(&gDt2wBootEnabled, dt2wOn ? 1u : 0u, __ATOMIC_RELEASE);
     if (!mode && !kbdEnabled) {
         return;
     }
@@ -2177,7 +2565,8 @@ extern "C" void native_baldur_touch_start(void)
     thread_t thread = nullptr;
     if (kernel_thread_start(touchWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
-        printf("BALDUR Touch: worker launched (baldur-touch=%u baldur-kbd=%u)\n", mode, kbdEnabled);
+        printf("BALDUR Touch: worker launched (baldur-touch=%u baldur-kbd=%u baldur-dt2w=%u)\n",
+               mode, kbdEnabled, dt2wOn ? 1u : 0u);
     } else {
         printf("BALDUR Touch: worker launch failed\n");
     }

@@ -380,6 +380,12 @@ extern "C" void native_legacy_parent_create_default_surface(void *display)
     legacyEntry<Fn>(420)(display);
 }
 
+extern "C" void native_legacy_parent_clear_swap_queue(void *display)
+{
+    typedef void (*Fn)(void *);
+    legacyEntry<Fn>(471)(display);
+}
+
 /* The GOP range needs an owner, but not the global one. pl43 published it on
  * IOResources - the shared resources nub every IOResources client matches
  * against. That is wrong three ways: "IODeviceMemory" on IOResources describes
@@ -795,20 +801,37 @@ extern "C" void native_baldur_gop_display_start(void)
         return;
     }
 
+    /* M17: Initialize DPU13 SMMU scanout + register NativeDpuBackendOps v2 BEFORE
+     * display->start() / registerService() so multi-layer IOMFBNumLayers and CursorPlane=1
+     * are ready before WindowServer attaches to IOMobileFramebuffer. */
+    baldur_dpu_early_init();
+
     printf("BALDUR GopDisplay: start\n");
     bool started = display->start(provider);
     printf("BALDUR GopDisplay: start -> %d\n", started ? 1 : 0);
     if (started) {
-        /* M15: let WindowServer handle rotation/compositing and submit native
-         * full-frame surfaces so DPU13 zero-copy scanout can accept them.
-         * Default ON only when native zero-copy prerequisites hold
-         * (baldur-rotate == 0 && baldur-dpu >= 2); explicit baldur-fullframe=0/1
-         * always overrides. */
+        /* M15 / M17:
+         * - When DPU13 multi-layer is active (layers > 1 && ready), keep MaxNumLayers=<2..4>
+         *   and CursorPlane=1 (unless baldur-hw-cursor=0) WITHOUT FullFrameRequired=1 so
+         *   WindowServer submits multi-layer + hardware cursor planes while still disabling
+         *   hardware rotation/flip (IOMFBSupportsRotation=false, SupportsRotation=false,
+         *   IOMFBDisableFlip=true).
+         * - When 1-layer mode is active (baldur-dpu-layers=1, explicit baldur-fullframe=1,
+         *   baldur-dpu<2, or baldur-rotate!=0), preserve the exact M15.1 FullFrameRequired=1
+         *   zero-copy no-letterbox invariants. */
         const uint32_t dpuMode = baldur_dpu_mode();
-        uint32_t fullFrame = (rot == 0u && dpuMode >= 2u) ? 1u : 0u;
+        const uint32_t activeLayers = baldur_dpu_desired_layers();
+        uint32_t fullFrame = (rot == 0u && dpuMode >= 2u && activeLayers <= 1u) ? 1u : 0u;
         const bool explicitFullFrame =
             PE_parse_boot_argn("baldur-fullframe", &fullFrame, sizeof(fullFrame));
-        if (fullFrame != 0u) {
+        if (activeLayers > 1u && baldur_dpu_ready() && !(explicitFullFrame && fullFrame != 0u)) {
+            const bool p1 = display->setProperty("IOMFBSupportsRotation", kOSBooleanFalse);
+            const bool p2 = display->setProperty("SupportsRotation", kOSBooleanFalse);
+            const bool p3 = display->setProperty("IOMFBDisableFlip", kOSBooleanTrue);
+            printf("BALDUR GopDisplay: multi-layer active (layers=%u cursor=%u, rot=%u dpu=%u, rotProps=%d)\n",
+                   activeLayers, baldur_dpu_hw_cursor_enabled() ? 1u : 0u,
+                   rot, dpuMode, (p1 && p2 && p3) ? 1 : 0);
+        } else if (fullFrame != 0u) {
             bool ffrSet = false;
             OSObject *origObj = display->copyProperty("IOMFBNumLayers");
             OSDictionary *origDict = OSDynamicCast(OSDictionary, origObj);

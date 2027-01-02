@@ -1811,14 +1811,49 @@ extern "C" __attribute__((weak)) void sheng_gpu_note_display_wait(void)
 {
 }
 
+extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0u;
+
 extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
 {
     (void)off;
 }
 
-extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void)
+extern "C" __attribute__((weak)) bool sheng_display_standby_mmio_ready(void)
 {
+    return baldur_internal_display_is_on() && (wuji_sleep_holds() == 0);
 }
+
+extern "C" __attribute__((weak)) bool sheng_display_standby_wait_awake(void)
+{
+    return baldur_internal_display_is_on() && (wuji_sleep_holds() == 0);
+}
+
+extern "C" __attribute__((weak)) bool native_gop_gpu_withdraw(IOService *presenter, void *display)
+{
+    (void)presenter;
+    (void)display;
+    return false;
+}
+
+extern "C" __attribute__((weak)) bool native_dpu_query_ubwc_surface(
+    uint64_t anchor_pa, uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
+    uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch)
+{
+    (void)anchor_pa;
+    (void)out_total_bytes;
+    (void)out_pixel_offset;
+    (void)out_pixel_pitch;
+    (void)out_flag_pitch;
+    return false;
+}
+
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) { return 0; }
+extern "C" __attribute__((weak)) OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) { return nullptr; }
 
 extern "C" __attribute__((weak)) bool native_adreno_both_rings_fences(
     uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw)

@@ -29,6 +29,8 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 
+#include "BaldurStillScreen.h"
+
 SYSCTL_DECL(_kern);
 
 extern "C" {
@@ -36,6 +38,8 @@ void baldur_cpufreq_probe(void);
 void baldur_input_boost(uint32_t ms);
 void baldur_gpu_input_boost(uint32_t ms) __attribute__((weak_import));
 void baldur_gpu_activity_notify(uint32_t busyPct);
+bool baldur_backlight_is_dark(void) __attribute__((weak_import));
+bool baldur_ext_display_active(void) __attribute__((weak_import));
 void baldur_cpu_telemetry(uint32_t out[8]);
 uint32_t baldur_panel_hw_hz(void);
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
@@ -64,6 +68,7 @@ volatile int32_t  gCpuDiagRc          = 0;
 volatile uint32_t gCpuDiagPerfVer     = 0u;
 volatile uint32_t gCpuDiagFlags[2]    = { 0u, 0u };
 volatile uint32_t gCpuDiagOpps[2]     = { 0u, 0u };
+volatile uint32_t gCpuStillActive     = 0u;
 
 struct CpuTelemetrySnapshot {
     uint32_t seq;
@@ -1338,6 +1343,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint32_t bootBoostMs = kDefaultBootBoostMs;
         (void)PE_parse_boot_argn("baldur-boot-boost-ms", &bootBoostMs, sizeof(bootBoostMs));
         bootBoostMs = clampBootBoostMs(bootBoostMs);
+        unsigned stillScreenArg = 1u;
+        (void)PE_parse_boot_argn("baldur-still-screen", &stillScreenArg, sizeof(stillScreenArg));
+        const bool stillScreenEnabled = (stillScreenArg != 0u);
+        baldur_cpufreq::StillScreenState stillState = {};
         const uint64_t initNs = nowNs();
         __atomic_store_n(&gBootBoostUntilNs,
                          bootBoostMs ? (initNs + (uint64_t)bootBoostMs * 1000000ULL) : 0ULL,
@@ -1529,6 +1538,15 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
             }
 
+            const bool panelDarkNoExt =
+                (baldur_backlight_is_dark != nullptr && baldur_backlight_is_dark()) &&
+                !(baldur_ext_display_active != nullptr && baldur_ext_display_active());
+            const baldur_cpufreq::StillScreenDecision still = stillState.step(
+                stillScreenEnabled, profile, utilOk,
+                utilOk ? util[0] : 0u, utilOk ? util[1] : 0u,
+                bootBoost, inputBoost, gpuHeavy, panelDarkNoExt);
+            __atomic_store_n(&gCpuStillActive, still.stillActive ? 1u : 0u, __ATOMIC_RELEASE);
+
             for (unsigned d = 0; d < scanDomains; ++d) {
                 if (!domValid[d]) continue;
                 ++domGetPolls[d];
@@ -1587,11 +1605,13 @@ void cpufreqWorker(void *arg, wait_result_t) {
                                     : (profile == kProfilePowersave)   ? saveGpuLightFloor[d] : gpuLightFloor[d];
                 const uint32_t ghFl = (profile == kProfilePerformance) ? perfGpuHeavyFloor[d]
                                     : (profile == kProfilePowersave)   ? saveGpuHeavyFloor[d] : gpuHeavyFloor[d];
+                const uint32_t effBalPMinFloor = still.suppressBalPMin ? idleLvl[1] : balPMinFloor;
+                const bool effGpuLight = gpuLight && !still.suppressGpuLight;
                 const uint32_t floor = clampSnap(
                     d, computeDomainFloor(
                         d, profile, curUtil, idleLvl[d], effCap,
-                        bootBoost, inputBoost, gpuLight, gpuHeavy,
-                        perfMinFloor[d], balPMinFloor, inFl, glFl, ghFl));
+                        bootBoost, inputBoost, effGpuLight, gpuHeavy,
+                        perfMinFloor[d], effBalPMinFloor, inFl, glFl, ghFl));
 
                 const uint32_t curRef = domFcMismatch[d]
                     ? domCur[d]
@@ -1614,7 +1634,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         need = clampSnap(d, need);
                         if (need > want) want = need;
                     }
-                } else if (inputBoost || gpuLight || gpuHeavy) {
+                } else if (inputBoost || effGpuLight || gpuHeavy) {
                     want = effCap;
                 }
 
@@ -1626,7 +1646,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     want = effCap;
                     downHold[d] = 0u;
                 } else if (want < curRef) {
-                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
+                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy &&
+                                            (curUtil < 12u || still.fastStepDown));
                     const uint32_t holdNeed =
                         (profile == kProfilePerformance) ? (trulyIdle ? 2u : 4u)
                       : (profile == kProfilePowersave)   ? 1u
@@ -1798,15 +1819,16 @@ static int baldur_cpu_info_sysctl(struct sysctl_oid *, void *, int, struct sysct
     const uint32_t diagF1    = __atomic_load_n(&gCpuDiagFlags[1], __ATOMIC_ACQUIRE);
     const uint32_t diagO0    = __atomic_load_n(&gCpuDiagOpps[0], __ATOMIC_ACQUIRE);
     const uint32_t diagO1    = __atomic_load_n(&gCpuDiagOpps[1], __ATOMIC_ACQUIRE);
+    const uint32_t stillNow  = __atomic_load_n(&gCpuStillActive, __ATOMIC_ACQUIRE);
     char text[448];
     int n;
     if (snap.ready) {
         n = snprintf(text, sizeof(text),
                      "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "
-                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u opps=%u/%u ver=0x%x bg_mcore=%d bg_mcore_requested=%u\n",
+                     "d1_mhz=%u d1_max=%u d1_util=%u d1_temp_dc=%d profile=%u hz=%u ready=%u opps=%u/%u ver=0x%x bg_mcore=%d bg_mcore_requested=%u still=%u\n",
                      snap.mhz[0], snap.maxMHz[0], snap.utilPct[0], snap.tempDeci[0],
                      snap.mhz[1], snap.maxMHz[1], snap.utilPct[1], snap.tempDeci[1],
-                     snap.profile, snap.panelHz, snap.ready, diagO0, diagO1, diagVer, bgMcore, requested);
+                     snap.profile, snap.panelHz, snap.ready, diagO0, diagO1, diagVer, bgMcore, requested, stillNow);
     } else {
         n = snprintf(text, sizeof(text),
                      "d0_mhz=%u d0_max=%u d0_util=%u d0_temp_dc=%d "

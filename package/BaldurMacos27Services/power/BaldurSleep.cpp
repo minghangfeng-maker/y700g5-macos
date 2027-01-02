@@ -31,6 +31,7 @@
 //         resumes DP, updates gLastWakeSource per cycle, and logs telemetry.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
@@ -59,6 +60,15 @@ extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak
 void armcpu_complete_cpu_init_once(void) __attribute__((weak_import));
 int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
 void armcpu_sleep_unregister(void) __attribute__((weak_import));
+void armcpu_sleep_begin_shutdown(void) __attribute__((weak_import));
+bool armcpu_sleep_shutdown(void) __attribute__((weak_import));
+void armcpu_sleep_mask_wake_spi(uint32_t intid) __attribute__((weak_import));
+IOReturn armcpu_spi_attach_masked(uint32_t intid, void (*handler)(void *), void *context)
+    __attribute__((weak_import));
+IOReturn armcpu_spi_attach_masked_edge(uint32_t intid, void (*handler)(void *), void *context)
+    __attribute__((weak_import));
+IOReturn armcpu_spi_clear_pending(uint32_t intid) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 
 bool baldur_internal_display_is_on(void) __attribute__((weak_import));
 bool baldur_ext_display_active(void) __attribute__((weak_import));
@@ -72,6 +82,15 @@ void baldur_dpu_power(bool on) __attribute__((weak_import));
 int wuji_dpout_quiesce(uint32_t ms) __attribute__((weak_import));
 void wuji_dpout_resume(void) __attribute__((weak_import));
 bool wuji_dpout_busy(void) __attribute__((weak_import));
+bool baldur_touch_dt2w_enabled(void) __attribute__((weak_import));
+bool baldur_touch_dt2w_enter_sleep(void) __attribute__((weak_import));
+int baldur_touch_dt2w_sleep_check(uint8_t *outKind, uint8_t *outGid) __attribute__((weak_import));
+void baldur_touch_dt2w_exit_sleep(bool wokeByTouch) __attribute__((weak_import));
+uint32_t baldur_touch_dt2w_irq_active_level(void) __attribute__((weak_import));
+void baldur_touch_dt2w_stats(uint32_t *outEnabled, uint32_t *outArmed,
+                             uint32_t *outWakes, uint32_t *outIgnored,
+                             uint32_t *outStorms) __attribute__((weak_import));
+bool baldur_wifi_sleep_suspend(bool enter) __attribute__((weak_import));
 }
 
 namespace {
@@ -82,21 +101,41 @@ constexpr uint32_t kDpQuiesceTimeoutMs   = 500u;
 constexpr uint32_t kButtonsArmTimeoutMs  = 20000u;
 constexpr uint32_t kBacklightOffWaitMs   = 80u;
 
+constexpr uint32_t kPdcVersionOff = 0x1000u;
+constexpr uint32_t kPdcCfgOff     = 0x110u;
+constexpr uint32_t kPdcBankOff    = 0x10u;
+constexpr uint32_t kPdcEnable32   = 1u << 3;
+constexpr uint32_t kPdcEdgeRising = 6u;
+constexpr uint32_t kPdcEdgeFall   = 2u;
+
 volatile uint32_t gStarted = 0u;
 volatile uint32_t gEnabled = 0u;
 volatile uint32_t gDpQuiesceFailures = 0u;
+volatile uint32_t gDt2wEnabled = 0u;        // opt-in baldur-dt2w=1 (default 0)
+volatile uint32_t gDt2wSpiAttached = 0u;
+volatile uint32_t gDt2wArmedForSleep = 0u;
+volatile uint32_t gDt2wPreSleepIrqs = 0u;
+volatile uint32_t gDeepSleepEnabled = 0u;   // opt-in baldur-deep-sleep=1 (default 0)
 uint32_t gWakeAfterS = 0u;
+IOLock *gWifiSleepLock = nullptr;
 
 IOMemoryMap *gTlmmMap = nullptr;
 uintptr_t gTlmmVa = 0u;
 bool gTlmmMaskEnabled = true;
 
+IOMemoryMap *gDt2wPdcMap = nullptr;
+volatile uint32_t *gDt2wPdcVa = nullptr;
+uint32_t gDt2wPdcVer = 0u;
+
 // Trivially zero-initialized POD state (emits zero __mod_init_func constructors).
+SleepLifecycleGate gLifecycle = {};
+WifiSleepCoordinator gWifiSleepCoord = {};
 SleepInitStageMachine gStageMachine = {};
 TlmmSleepContext gTlmmCtx = {};
 SleepDisplayCycleState gCycle = {};
 
-const uint32_t kWakeSpis[1] = { kPowerWakeIntid };
+uint32_t gWakeSpis[2] = { kPowerWakeIntid, kTouchWakeIntid };
+uint32_t gWakeSpiCount = 1u;
 
 struct sysctl_oid gSleepSysctlOid;
 bool gSleepSysctlReg = false;
@@ -122,6 +161,54 @@ uint64_t nowMs() {
     return ns / 1000000ULL;
 }
 
+void maskPdcPinTouch() {
+    if (!gDt2wPdcVa || !gDt2wPdcVer) return;
+    if (gDt2wPdcVer >= 0x30200u) {
+        gDt2wPdcVa[(kPdcCfgOff + 4u * kPdcPinTouch) / 4u] &= ~kPdcEnable32;
+    } else {
+        gDt2wPdcVa[(kPdcBankOff + 4u * (kPdcPinTouch / 32u)) / 4u] &= ~(1u << (kPdcPinTouch % 32u));
+    }
+    memoryBarrier();
+}
+
+bool enablePdcPinTouch(bool activeHigh) {
+    if (!gDt2wPdcVa || !gDt2wPdcVer) return false;
+    const uint32_t trig = activeHigh ? kPdcEdgeRising : kPdcEdgeFall;
+    const uint32_t cfgIdx = (kPdcCfgOff + 4u * kPdcPinTouch) / 4u;
+    const uint32_t bankIdx = (kPdcBankOff + 4u * (kPdcPinTouch / 32u)) / 4u;
+    if (gDt2wPdcVer >= 0x30200u) {
+        gDt2wPdcVa[cfgIdx] = (gDt2wPdcVa[cfgIdx] & ~0xfu) | kPdcEnable32 | trig;
+        memoryBarrier();
+        return (gDt2wPdcVa[cfgIdx] & 0xfu) == (kPdcEnable32 | trig);
+    }
+    gDt2wPdcVa[cfgIdx] = (gDt2wPdcVa[cfgIdx] & ~7u) | trig;
+    gDt2wPdcVa[bankIdx] |= (1u << (kPdcPinTouch % 32u));
+    memoryBarrier();
+    return ((gDt2wPdcVa[cfgIdx] & 7u) == trig) &&
+           ((gDt2wPdcVa[bankIdx] & (1u << (kPdcPinTouch % 32u))) != 0u);
+}
+
+void disarmDt2wHardwareOnly() {
+    __atomic_store_n(&gDt2wArmedForSleep, 0u, __ATOMIC_RELEASE);
+    maskPdcPinTouch();
+    if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+        if (armcpu_sleep_mask_wake_spi) {
+            armcpu_sleep_mask_wake_spi(kTouchWakeIntid);
+        } else if (armcpu_spi_mask) {
+            (void)armcpu_spi_mask(kTouchWakeIntid, true);
+        }
+    }
+}
+
+// Primary-IRQ-safe handler for GIC INTID 647 (attached masked, only unmasked during WillSleep
+// when baldur-dt2w=1). Never touches power-key wake (INTID 778 / PDC pin 1).
+void dt2wPrimaryIrq(void *) {
+    const uint32_t count = __atomic_add_fetch(&gDt2wPreSleepIrqs, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gDt2wArmedForSleep, __ATOMIC_ACQUIRE) == 0u || count >= 32u) {
+        disarmDt2wHardwareOnly();
+    }
+}
+
 // Runs on the boot core alone with interrupts masked while secondary cores are in PSCI CPU_OFF.
 void sleepPrepare() {
     __atomic_store_n(&gCycle.wake_source, WakeNone, __ATOMIC_RELEASE);
@@ -137,16 +224,37 @@ void sleepPrepare() {
 }
 
 int sleepShouldWake(uint32_t intid) {
-    if (wake_spi_matches(intid, kWakeSpis, 1u) && intid == kPowerWakeIntid) {
-        if (baldur_buttons_sleep_check()) {
-            __atomic_store_n(&gCycle.wake_source, WakePower, __ATOMIC_RELEASE);
-            return 1;
+    if (wake_spi_matches(intid, gWakeSpis, gWakeSpiCount)) {
+        if (intid == kPowerWakeIntid) {
+            if (baldur_buttons_sleep_check()) {
+                __atomic_store_n(&gCycle.wake_source, WakePower, __ATOMIC_RELEASE);
+                return 1;
+            }
+            return 0;
+        }
+        if (intid == kTouchWakeIntid &&
+            __atomic_load_n(&gDt2wArmedForSleep, __ATOMIC_ACQUIRE) != 0u &&
+            baldur_touch_dt2w_sleep_check != nullptr) {
+            const int dtRc = baldur_touch_dt2w_sleep_check(nullptr, nullptr);
+            if (dtRc > 0) {
+                __atomic_store_n(&gCycle.wake_source, WakeTouchDt2w, __ATOMIC_RELEASE);
+                return 1;
+            }
+            if (dtRc < 0) {
+                // DT2W storm breaker tripped: disarm ONLY touch PDC pin 104 + INTID 647.
+                // Power-key wake (INTID 778 / PDC pin 1) remains 100% intact.
+                disarmDt2wHardwareOnly();
+            }
+            return 0;
         }
     }
     return 0;
 }
 
 void sleepRestore() {
+    if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+        disarmDt2wHardwareOnly();
+    }
     if (gTlmmMaskEnabled && gTlmmVa != 0u) {
         (void)tlmm_restore_sleep(
             gTlmmCtx,
@@ -155,11 +263,11 @@ void sleepRestore() {
     }
 }
 
-const struct armcpu_sleep_board gBoard = {
+struct armcpu_sleep_board gBoard = {
     sleepPrepare,
     sleepShouldWake,
     sleepRestore,
-    kWakeSpis,
+    gWakeSpis,
     1u,
     nullptr,
     0u,
@@ -186,10 +294,78 @@ void resumeExternalDp() {
     }
 }
 
+void wifiSleepResumeSerialized() {
+    if (__atomic_load_n(&gDeepSleepEnabled, __ATOMIC_ACQUIRE) == 0u ||
+        baldur_wifi_sleep_suspend == nullptr) {
+        (void)gWifiSleepCoord.bump_epoch();
+        return;
+    }
+    if (gWifiSleepLock == nullptr) {
+        (void)gWifiSleepCoord.bump_epoch();
+        __atomic_store_n(&gWifiSleepCoord.suspended, 0u, __ATOMIC_SEQ_CST);
+        (void)baldur_wifi_sleep_suspend(false);
+        return;
+    }
+    gWifiSleepCoord.resume_serialized(
+        []() { IOLockLock(gWifiSleepLock); },
+        []() { IOLockUnlock(gWifiSleepLock); },
+        [](bool enter) -> bool { return baldur_wifi_sleep_suspend(enter); });
+}
+
 IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemWillPowerOff || message == kIOMessageSystemWillRestart) {
+        // Terminal shutdown/restart teardown:
+        //  1. Latch BOTH outer lifecycle and inner ArmCpu shutting_down=1 immediately
+        //     and bump sleep epoch so no new callbacks or WFI entries can begin.
+        //  2. Drain BOTH outer callbacks/init and inner ArmCpu sleepBootWait().
+        //  3. ONLY disarm live hooks when BOTH outer and inner drained cleanly!
+        gLifecycle.begin_shutdown_only();
+        if (armcpu_sleep_begin_shutdown) {
+            armcpu_sleep_begin_shutdown();
+        }
+        (void)gWifiSleepCoord.bump_epoch();
+        gStageMachine.set_error(-9);
+        const bool outerDrained = gLifecycle.wait_drained(100u, []() { IOSleep(10); });
+        bool innerDrained = true;
+        if (armcpu_sleep_shutdown) {
+            innerDrained = armcpu_sleep_shutdown();
+        } else if (outerDrained && armcpu_sleep_unregister) {
+            armcpu_sleep_unregister();
+        }
+        if (!outerDrained || !innerDrained) {
+            printf("BALDUR Sleep: WARNING system %s drain timed out "
+                   "(outer=%u inner=%u cb=%u init=%u) -> leaving shutting_down=1 latched, skipping live teardown\n",
+                   message == kIOMessageSystemWillPowerOff ? "poweroff" : "restart",
+                   outerDrained ? 1u : 0u, innerDrained ? 1u : 0u,
+                   __atomic_load_n(&gLifecycle.sleep_cb_active, __ATOMIC_ACQUIRE),
+                   __atomic_load_n(&gLifecycle.init_active, __ATOMIC_ACQUIRE));
+            return kIOReturnSuccess;
+        }
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
+        wifiSleepResumeSerialized();
+        baldur_buttons_sleep_disarm();
+        printf("BALDUR Sleep: system %s -> disarmed sleep/wake hooks cleanly\n",
+               message == kIOMessageSystemWillPowerOff ? "poweroff" : "restart");
+        return kIOReturnSuccess;
+    }
+
+    if (!gLifecycle.enter_sleep_callback()) {
+        return kIOReturnSuccess;
+    }
+    struct CallbackScope {
+        ~CallbackScope() { gLifecycle.leave_sleep_callback(); }
+    } cbScope;
+
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
     case kIOMessageSystemWillSleep: {
+        const uint32_t sleepEpoch = gWifiSleepCoord.begin_sleep_cycle();
+        if (gLifecycle.is_shutting_down()) {
+            break;
+        }
+
         int32_t preBlStage = 0;
         if (baldur_backlight_diag) {
             baldur_backlight_diag(&preBlStage, nullptr, nullptr, nullptr);
@@ -207,12 +383,18 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                 return on;
             },
             [](bool savedInternalOn) -> bool {
+                if (gLifecycle.is_shutting_down()) {
+                    return false;
+                }
                 const bool hasCoord = (native_legacy_power_transition != nullptr);
                 const bool extActive = baldur_ext_display_active ? baldur_ext_display_active() : false;
                 const bool dpBusy = wuji_dpout_busy ? wuji_dpout_busy() : false;
                 return sleep_needs_explicit_dp_quiesce(savedInternalOn, hasCoord, extActive, dpBusy);
             },
             []() {
+                if (gLifecycle.is_shutting_down()) {
+                    return;
+                }
                 if (wuji_dpout_quiesce) {
                     const int qrc = wuji_dpout_quiesce(kDpQuiesceTimeoutMs);
                     if (qrc != 0) {
@@ -222,13 +404,24 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                     }
                 }
             },
-            [](bool on) { setInternalDisplayPower(on); },
+            [](bool on) {
+                if (gLifecycle.is_shutting_down()) {
+                    return;
+                }
+                setInternalDisplayPower(on);
+            },
             [&]() {
+                if (gLifecycle.is_shutting_down()) {
+                    return;
+                }
                 if (baldur_backlight_diag && preBlStage < 2) {
                     return;  // Backlight driver disabled or failed probe.
                 }
                 bool confirmed = false;
                 for (unsigned waited = 0u; waited < kBacklightOffWaitMs; waited += 5u) {
+                    if (gLifecycle.is_shutting_down()) {
+                        return;
+                    }
                     if (baldur_backlight_is_hw_off) {
                         if (baldur_backlight_is_hw_off()) {
                             confirmed = true;
@@ -250,8 +443,85 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                            kBacklightOffWaitMs);
                 }
             });
-        if (!entered) {
+        if (!entered || gLifecycle.is_shutting_down()) {
             break;
+        }
+
+        // Opt-in NT36536 DT2W over s2idle PDC pin 104 / INTID 647 (baldur-dt2w=1, default 0).
+        // Order per Linux drivers/irqchip/qcom-pdc.c with shutdown re-check before EVERY
+        // hardware mutation and strict error check on armcpu_spi_clear_pending(647):
+        //   1. baldur_touch_dt2w_enter_sleep()
+        //   2. Program PDC edge trigger (PDC_EDGE_FALLING/RISING -> GIC rising-edge).
+        //   3. Clear any phantom/stale pending latch on INTID 647 (GICD_ICPENDR); abort on error!
+        //   4. Publish gDt2wArmedForSleep=1 BEFORE unmasking INTID 647 (prevents early-IRQ disarm).
+        //   5. Unmask INTID 647; roll back cleanly on failure or shutdown without touching power-key 778.
+        if (!gLifecycle.is_shutting_down() &&
+            __atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u &&
+            baldur_touch_dt2w_enabled != nullptr && baldur_touch_dt2w_enabled() &&
+            baldur_touch_dt2w_enter_sleep != nullptr) {
+            __atomic_store_n(&gDt2wPreSleepIrqs, 0u, __ATOMIC_RELEASE);
+            const bool activeHigh = baldur_touch_dt2w_irq_active_level
+                ? (baldur_touch_dt2w_irq_active_level() != 0u) : false;
+            IOReturn clearPendRc = kIOReturnSuccess;
+            const Dt2wArmResult dtRes = arm_dt2w_for_sleep(
+                &gDt2wArmedForSleep,
+                []() -> bool { return gLifecycle.is_shutting_down(); },
+                []() -> bool { return baldur_touch_dt2w_enter_sleep(); },
+                [&]() -> bool { return enablePdcPinTouch(activeHigh); },
+                [&]() -> bool {
+                    if (!armcpu_spi_clear_pending) {
+                        clearPendRc = kIOReturnUnsupported;
+                        return false;
+                    }
+                    clearPendRc = armcpu_spi_clear_pending(kTouchWakeIntid);
+                    return clearPendRc == kIOReturnSuccess;
+                },
+                []() -> bool {
+                    return armcpu_spi_mask != nullptr &&
+                           armcpu_spi_mask(kTouchWakeIntid, false) == kIOReturnSuccess;
+                },
+                []() { disarmDt2wHardwareOnly(); },
+                []() {
+                    if (baldur_touch_dt2w_exit_sleep) {
+                        baldur_touch_dt2w_exit_sleep(false);
+                    }
+                });
+            if (dtRes == Dt2wArmOk) {
+                printf("BALDUR Sleep: NT36536 DT2W armed (gpio=%u pdc=%u intid=%u activeHigh=%u)\n",
+                       kTouchIrqGpio, kPdcPinTouch, kTouchWakeIntid, activeHigh ? 1u : 0u);
+            } else if (dtRes == Dt2wArmClearPendFail) {
+                printf("BALDUR Sleep: NT36536 DT2W clear_pending(%u) failed rc=0x%x -> aborted DT2W arm\n",
+                       kTouchWakeIntid, (unsigned)clearPendRc);
+            } else if (dtRes != Dt2wArmTouchEnterFail) {
+                printf("BALDUR Sleep: NT36536 DT2W arm aborted/failed (rc=%u) -> power-key wake only\n",
+                       (unsigned)dtRes);
+            }
+        }
+
+        if (gLifecycle.is_shutting_down()) {
+            if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+                disarmDt2wHardwareOnly();
+            }
+            if (__atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
+                baldur_touch_dt2w_exit_sleep != nullptr) {
+                baldur_touch_dt2w_exit_sleep(false);
+            }
+            break;
+        }
+
+        // Opt-in deeper sleep Wi-Fi STA-PS + worker pause (baldur-deep-sleep=1, default 0).
+        // Serialized with WillNotSleep/HasPoweredOn/Shutdown via gWifiSleepLock + sleepEpoch
+        // so an older WillSleep can never publish a pause request after resume cleared the flag.
+        if (__atomic_load_n(&gDeepSleepEnabled, __ATOMIC_ACQUIRE) != 0u &&
+            baldur_wifi_sleep_suspend != nullptr &&
+            gWifiSleepLock != nullptr) {
+            (void)gWifiSleepCoord.suspend_serialized(
+                sleepEpoch,
+                []() { IOLockLock(gWifiSleepLock); },
+                []() { IOLockUnlock(gWifiSleepLock); },
+                []() -> bool { return gLifecycle.is_shutting_down(); },
+                [](bool enter) -> bool { return baldur_wifi_sleep_suspend(enter); });
         }
         break;
     }
@@ -263,10 +533,19 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         break;
     }
     case kIOMessageSystemWillNotSleep: {
+        wifiSleepResumeSerialized();
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
+        if (__atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
+            baldur_touch_dt2w_exit_sleep != nullptr) {
+            baldur_touch_dt2w_exit_sleep(false);
+        }
         if (!gCycle.on_will_not_sleep(
                 &wuji_sleep_hold,
                 [](bool on) { setInternalDisplayPower(on); },
-                []() { resumeExternalDp(); })) {
+                []() { resumeExternalDp(); },
+                []() -> bool { return gLifecycle.is_shutting_down(); })) {
             break;
         }
         printf("BALDUR Sleep: sleep aborted (WillNotSleep) -> restored display (internal=%u)\n",
@@ -281,9 +560,23 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                 armcpuReason,
                 [](bool on) { setInternalDisplayPower(on); },
                 []() { resumeExternalDp(); },
-                &cycleSource)) {
+                &cycleSource,
+                []() -> bool { return gLifecycle.is_shutting_down(); })) {
+            if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+                disarmDt2wHardwareOnly();
+            }
+            wifiSleepResumeSerialized();
             break;
         }
+
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
+        if (__atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
+            baldur_touch_dt2w_exit_sleep != nullptr) {
+            baldur_touch_dt2w_exit_sleep(cycleSource == WakeTouchDt2w);
+        }
+        wifiSleepResumeSerialized();
 
         uint32_t btnIrqs = 0u, btnForeign = 0u, btnSpurious = 0u;
         baldur_buttons_sleep_stats(&btnIrqs, &btnForeign, &btnSpurious);
@@ -302,6 +595,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         }
         if (root && cycleSource == WakePower) {
             root->requestUserActive(root, "baldur power key");
+        } else if (root && cycleSource == WakeTouchDt2w) {
+            root->requestUserActive(root, "baldur touch dt2w");
         }
         break;
     }
@@ -313,6 +608,9 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
 
 bool waitAllCpusCompleted() {
     for (unsigned tries = 0u; tries < 480u; ++tries) {
+        if (gLifecycle.is_shutting_down()) {
+            return false;
+        }
         const unsigned avail = processor_avail_count;
         const unsigned total = static_cast<unsigned>(ml_get_cpu_count());
         if (total > 0u && avail >= total) {
@@ -332,7 +630,7 @@ void sleepInitThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "baldur sleep");
 
     if (!waitAllCpusCompleted()) {
-        gStageMachine.set_error(-6);
+        gStageMachine.set_error(gLifecycle.is_shutting_down() ? -9 : -6);
         thread_terminate(current_thread());
         return;
     }
@@ -341,6 +639,11 @@ void sleepInitThread(void *, wait_result_t) {
     bool wakeIrqReady = false;
     const uint64_t armStartMs = nowMs();
     while ((nowMs() - armStartMs) < kButtonsArmTimeoutMs) {
+        if (gLifecycle.is_shutting_down()) {
+            gStageMachine.set_error(-9);
+            thread_terminate(current_thread());
+            return;
+        }
         if (baldur_buttons_sleep_arm()) {
             wakeIrqReady = true;
             break;
@@ -349,6 +652,12 @@ void sleepInitThread(void *, wait_result_t) {
             break;
         }
         IOSleep(250);
+    }
+    if (gLifecycle.is_shutting_down()) {
+        baldur_buttons_sleep_disarm();
+        gStageMachine.set_error(-9);
+        thread_terminate(current_thread());
+        return;
     }
     if (!wakeIrqReady && gWakeAfterS == 0u) {
         gStageMachine.set_error(-7);
@@ -366,6 +675,9 @@ void sleepInitThread(void *, wait_result_t) {
     // so armcpu_sleep_board_ready is never published until our sleep/wake handler is active.
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0u; tries < 80u && !notifier; ++tries) {
+        if (gLifecycle.is_shutting_down()) {
+            break;
+        }
         if (IOService::getPMRootDomain()) {
             notifier = registerSleepWakeInterest(sleepWakeInterest, nullptr, nullptr);
         }
@@ -373,10 +685,11 @@ void sleepInitThread(void *, wait_result_t) {
             IOSleep(250);
         }
     }
-    if (!notifier) {
+    if (!notifier || gLifecycle.is_shutting_down()) {
+        if (notifier) notifier->remove();
         baldur_buttons_sleep_disarm();
-        gStageMachine.set_error(-4);
-        printf("BALDUR Sleep: registerSleepWakeInterest failed -> rolled back wake IRQ\n");
+        gStageMachine.set_error(gLifecycle.is_shutting_down() ? -9 : -4);
+        printf("BALDUR Sleep: registerSleepWakeInterest aborted/failed -> rolled back wake IRQ\n");
         thread_terminate(current_thread());
         return;
     }
@@ -390,19 +703,72 @@ void sleepInitThread(void *, wait_result_t) {
         return;
     }
 
+    // Opt-in NT36536 DT2W PDC + masked EDGE-triggered SPI 647 setup (baldur-dt2w=1, default 0).
+    // Linux drivers/irqchip/qcom-pdc.c forwards PDC_EDGE_FALLING/RISING to GIC as IRQ_TYPE_EDGE_RISING.
+    // Strictly additive: any failure leaves gWakeSpiCount=1 (power-key 778 untouched).
+    gWakeSpiCount = 1u;
+    gBoard.wake_spi_count = 1u;
+    if (__atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
+        armcpu_spi_attach_masked_edge != nullptr && armcpu_spi_mask != nullptr &&
+        !gLifecycle.is_shutting_down()) {
+        IODeviceMemory *pm = IODeviceMemory::withRange(kPdcBase, 0x2000ULL);
+        gDt2wPdcMap = pm ? pm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (pm) pm->release();
+        gDt2wPdcVa = gDt2wPdcMap
+            ? reinterpret_cast<volatile uint32_t *>(gDt2wPdcMap->getVirtualAddress()) : nullptr;
+        const uint32_t ver = gDt2wPdcVa ? gDt2wPdcVa[kPdcVersionOff / 4u] : 0u;
+        if (gDt2wPdcVa && ver != 0u && ver != UINT32_MAX) {
+            const IOReturn trc = armcpu_spi_attach_masked_edge(kTouchWakeIntid, dt2wPrimaryIrq, nullptr);
+            if (trc == kIOReturnSuccess) {
+                gDt2wPdcVer = ver;
+                maskPdcPinTouch();
+                const IOReturn clearRc = armcpu_spi_clear_pending
+                    ? armcpu_spi_clear_pending(kTouchWakeIntid) : kIOReturnUnsupported;
+                if (clearRc == kIOReturnSuccess) {
+                    __atomic_store_n(&gDt2wSpiAttached, 1u, __ATOMIC_RELEASE);
+                    gWakeSpiCount = 2u;
+                    gBoard.wake_spi_count = 2u;
+                    printf("BALDUR Sleep: opt-in DT2W PDC pin %u -> GIC INTID %u attached masked edge (pdc ver=0x%x)\n",
+                           kPdcPinTouch, kTouchWakeIntid, ver);
+                } else {
+                    printf("BALDUR Sleep: opt-in DT2W SPI %u clear_pending failed rc=0x%x -> power-key wake only\n",
+                           kTouchWakeIntid, (unsigned)clearRc);
+                }
+            } else {
+                printf("BALDUR Sleep: opt-in DT2W SPI %u attach failed rc=0x%x -> power-key wake only\n",
+                       kTouchWakeIntid, (unsigned)trc);
+            }
+        } else {
+            printf("BALDUR Sleep: opt-in DT2W PDC map/version unavailable -> power-key wake only\n");
+        }
+    }
+
     int rc = -1;
     for (unsigned tries = 0u; tries < 20u; ++tries) {
+        if (!gLifecycle.enter_init_critical()) {
+            rc = -9;
+            break;
+        }
         rc = armcpu_sleep_register(&gBoard);
+        gLifecycle.leave_init_critical();
         if (rc == 0) {
+            break;
+        }
+        if (gLifecycle.is_shutting_down()) {
+            rc = -9;
             break;
         }
         IOSleep(250);
     }
-    if (rc != 0) {
+    if (rc != 0 || gLifecycle.is_shutting_down()) {
+        armcpu_sleep_unregister();
         notifier->remove();
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
         baldur_buttons_sleep_disarm();
-        gStageMachine.set_error(-3);
-        printf("BALDUR Sleep: armcpu_sleep_register failed rc=%d\n", rc);
+        gStageMachine.set_error(gLifecycle.is_shutting_down() ? -9 : -3);
+        printf("BALDUR Sleep: armcpu_sleep_register failed/aborted rc=%d\n", rc);
         thread_terminate(current_thread());
         return;
     }
@@ -411,6 +777,9 @@ void sleepInitThread(void *, wait_result_t) {
         // Storm tripped right as board registered: roll back cleanly.
         armcpu_sleep_unregister();
         notifier->remove();
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
         baldur_buttons_sleep_disarm();
         gStageMachine.mark_wake_irq_lost();
         printf("BALDUR Sleep: wake IRQ lost during init -> rolled back sleep registration\n");
@@ -420,19 +789,30 @@ void sleepInitThread(void *, wait_result_t) {
 
     int32_t finalStage = 0;
     const volatile uint32_t *boardReadyPtr = (&armcpu_sleep_board_ready != nullptr) ? &armcpu_sleep_board_ready : nullptr;
-    if (!gStageMachine.try_publish_ready(boardReadyPtr, &finalStage)) {
-        // Concurrent storm handler already moved stage to -8 or revoked board_ready; tear down cleanly.
+    bool published = false;
+    if (gLifecycle.enter_init_critical()) {
+        published = gStageMachine.try_publish_ready(boardReadyPtr, &finalStage);
+        gLifecycle.leave_init_critical();
+    }
+    if (!published || gLifecycle.is_shutting_down()) {
+        // Concurrent storm handler or shutdown already revoked readiness; tear down cleanly.
         armcpu_sleep_unregister();
         notifier->remove();
+        if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
+            disarmDt2wHardwareOnly();
+        }
         baldur_buttons_sleep_disarm();
-        printf("BALDUR Sleep: aborted READY transition (stage=%d board_ready=%u)\n",
-               finalStage, boardReadyPtr ? __atomic_load_n(boardReadyPtr, __ATOMIC_ACQUIRE) : 0u);
+        printf("BALDUR Sleep: aborted READY transition (stage=%d board_ready=%u shutdown=%u)\n",
+               finalStage, boardReadyPtr ? __atomic_load_n(boardReadyPtr, __ATOMIC_ACQUIRE) : 0u,
+               gLifecycle.is_shutting_down() ? 1u : 0u);
         thread_terminate(current_thread());
         return;
     }
-    printf("BALDUR Sleep: READY wake_intid=%u wake_after=%us tlmm_mask=%u wake_irq=%s board_ready=1\n",
-           kPowerWakeIntid, gWakeAfterS, gTlmmMaskEnabled ? 1u : 0u,
-           baldur_buttons_sleep_irq_ready() ? "ready" : "timer-only");
+    printf("BALDUR Sleep: READY wake_intid=%u wake_spis=%u wake_after=%us tlmm_mask=%u wake_irq=%s dt2w=%u deep=%u board_ready=1\n",
+           kPowerWakeIntid, gWakeSpiCount, gWakeAfterS, gTlmmMaskEnabled ? 1u : 0u,
+           baldur_buttons_sleep_irq_ready() ? "ready" : "timer-only",
+           __atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gDeepSleepEnabled, __ATOMIC_ACQUIRE));
     thread_terminate(current_thread());
 }
 
@@ -453,6 +833,12 @@ int baldurSleepSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
     snap.masked_gpios = gTlmmCtx.last_masked_count;
     snap.wake_irq_ready = baldur_buttons_sleep_irq_ready() ? 1u : 0u;
     baldur_buttons_sleep_stats(&snap.btn_irqs, &snap.btn_foreign, &snap.btn_spurious);
+    snap.dt2w_enabled = __atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE);
+    snap.deep_sleep = __atomic_load_n(&gDeepSleepEnabled, __ATOMIC_ACQUIRE);
+    if (baldur_touch_dt2w_stats != nullptr) {
+        baldur_touch_dt2w_stats(&snap.dt2w_enabled, &snap.dt2w_armed,
+                                &snap.dt2w_wakes, &snap.dt2w_ignored, &snap.dt2w_storms);
+    }
 
     if (&armcpu_sleep_stats) {
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
@@ -519,6 +905,14 @@ extern "C" void baldur_sleep_start(void) {
     (void)PE_parse_boot_argn("platform-sleep-wake-after", &wakeAfter, sizeof(wakeAfter));
     gWakeAfterS = wakeAfter;
 
+    unsigned dt2w = 0u;
+    (void)PE_parse_boot_argn("baldur-dt2w", &dt2w, sizeof(dt2w));
+    __atomic_store_n(&gDt2wEnabled, (dt2w == 1u) ? 1u : 0u, __ATOMIC_RELEASE);
+
+    unsigned deepSleep = 0u;
+    (void)PE_parse_boot_argn("baldur-deep-sleep", &deepSleep, sizeof(deepSleep));
+    __atomic_store_n(&gDeepSleepEnabled, (deepSleep == 1u) ? 1u : 0u, __ATOMIC_RELEASE);
+
     __atomic_store_n(&gEnabled, 1u, __ATOMIC_RELEASE);
     gStageMachine.set_init();
 
@@ -544,6 +938,13 @@ extern "C" void baldur_sleep_start(void) {
             printf("BALDUR Sleep: TLMM MMIO map failed\n");
             return;
         }
+    }
+
+    gWifiSleepLock = IOLockAlloc();
+    if (!gWifiSleepLock) {
+        gStageMachine.set_error(-10);
+        printf("BALDUR Sleep: IOLockAlloc failed\n");
+        return;
     }
 
     thread_t th = nullptr;

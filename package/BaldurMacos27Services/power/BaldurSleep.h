@@ -153,13 +153,313 @@ constexpr uint32_t kPdcGicSpiBase  = 745u;     // 0x2e9 from vendor_boot qcom,pd
 constexpr uint32_t kPowerWakeSpi   = kPdcGicSpiBase + kPdcPinSpmi0;  // GIC SPI 746
 constexpr uint32_t kPowerWakeIntid = 32u + kPowerWakeSpi;            // GIC INTID 778
 
+// Opt-in NT36536 DT2W wake mapping (baldur-dt2w=1, default 0):
+//   pinctrl-kaanapali.c kaanapali_pdc_map { 158, 104 }
+//   qcom,pdc-ranges <0x62 0x261 0x20>: 609 + (104 - 98) = GIC SPI 615 -> INTID 647.
+constexpr uint32_t kTouchIrqGpio   = 158u;
+constexpr uint32_t kPdcPinTouch    = 104u;
+constexpr uint32_t kTouchWakeSpi   = 609u + (kPdcPinTouch - 98u);    // GIC SPI 615
+constexpr uint32_t kTouchWakeIntid = 32u + kTouchWakeSpi;            // GIC INTID 647
+
 constexpr uint32_t kMinSpiIntid    = 32u;
 constexpr uint32_t kMaxSpiIntid    = 1019u;
 
 enum WakeSource : int {
-    WakeNone  = 0,
-    WakePower = 1,
-    WakeTimer = 2,
+    WakeNone      = 0,
+    WakePower     = 1,
+    WakeTimer     = 2,
+    WakeTouchDt2w = 3,
+};
+
+// ---- Terminal shutdown / init / sleep-callback serialization gate ----
+// Serializes sleepInitThread registration, WillSleep/HasPoweredOn/WillNotSleep
+// callbacks, and WillPowerOff/WillRestart teardown so:
+//   1. Once shutting_down=1 is latched, no late init thread can re-register
+//      ArmCpu sleep hooks and no new sleep callback can start.
+//   2. Shutdown teardown waits for any in-flight sleep callback or init
+//      registration critical section to exit BEFORE unregistering hooks.
+struct SleepLifecycleGate {
+    volatile uint32_t shutting_down;    // terminal latch (0 -> 1, never clears)
+    volatile uint32_t sleep_cb_active;  // count of in-flight WillSleep/WillNotSleep/HasPoweredOn
+    volatile uint32_t init_active;      // count of in-flight init registration critical sections
+
+    bool is_shutting_down() const {
+        return __atomic_load_n(&shutting_down, __ATOMIC_SEQ_CST) != 0u;
+    }
+
+    bool enter_sleep_callback() {
+        if (is_shutting_down()) {
+            return false;
+        }
+        __atomic_fetch_add(&sleep_cb_active, 1u, __ATOMIC_SEQ_CST);
+        if (is_shutting_down()) {
+            __atomic_fetch_sub(&sleep_cb_active, 1u, __ATOMIC_SEQ_CST);
+            return false;
+        }
+        return true;
+    }
+
+    void leave_sleep_callback() {
+        __atomic_fetch_sub(&sleep_cb_active, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    bool enter_init_critical() {
+        if (is_shutting_down()) {
+            return false;
+        }
+        __atomic_fetch_add(&init_active, 1u, __ATOMIC_SEQ_CST);
+        if (is_shutting_down()) {
+            __atomic_fetch_sub(&init_active, 1u, __ATOMIC_SEQ_CST);
+            return false;
+        }
+        return true;
+    }
+
+    void leave_init_critical() {
+        __atomic_fetch_sub(&init_active, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    // Latches terminal shutting_down=1 and waits boundedly for all in-flight
+    // sleep callbacks and init critical sections to drain.
+    // Returns true if cleanly drained, false on wait timeout.
+    template <typename WaitStepFn>
+    bool begin_shutdown_and_drain(unsigned max_steps, WaitStepFn &&wait_step) {
+        __atomic_store_n(&shutting_down, 1u, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0u; i < max_steps; ++i) {
+            if (__atomic_load_n(&sleep_cb_active, __ATOMIC_SEQ_CST) == 0u &&
+                __atomic_load_n(&init_active, __ATOMIC_SEQ_CST) == 0u) {
+                return true;
+            }
+            wait_step();
+        }
+        return (__atomic_load_n(&sleep_cb_active, __ATOMIC_SEQ_CST) == 0u &&
+                __atomic_load_n(&init_active, __ATOMIC_SEQ_CST) == 0u);
+    }
+
+    void begin_shutdown_only() {
+        __atomic_store_n(&shutting_down, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    template <typename WaitStepFn>
+    bool wait_drained(unsigned max_steps, WaitStepFn &&wait_step) {
+        for (unsigned i = 0; i < max_steps; ++i) {
+            if (__atomic_load_n(&sleep_cb_active, __ATOMIC_SEQ_CST) == 0u &&
+                __atomic_load_n(&init_active, __ATOMIC_SEQ_CST) == 0u) {
+                return true;
+            }
+            wait_step();
+        }
+        return (__atomic_load_n(&sleep_cb_active, __ATOMIC_SEQ_CST) == 0u &&
+                __atomic_load_n(&init_active, __ATOMIC_SEQ_CST) == 0u);
+    }
+
+    // Terminal shutdown helper: latches shutting_down=1 permanently and ONLY
+    // invokes teardown_fn() when all in-flight callbacks/init sections drained.
+    // If timed out with in-flight callbacks still running, skips teardown_fn()
+    // so live callback structures are never torn down mid-execution while
+    // shutting_down=1 stays permanently latched.
+    template <typename WaitStepFn, typename TeardownFn>
+    bool shutdown_and_teardown_if_drained(unsigned max_steps,
+                                          WaitStepFn &&wait_step,
+                                          TeardownFn &&teardown_fn) {
+        const bool drained = begin_shutdown_and_drain(max_steps, wait_step);
+        if (drained) {
+            teardown_fn();
+        }
+        return drained;
+    }
+};
+
+// ---- Serialized Wi-Fi sleep suspend/resume coordinator (P1-8) ----
+// Serializes WillSleep suspend(true) against WillNotSleep/HasPoweredOn/Shutdown
+// resume(false) via a caller-provided lock (IOLock in kernel, std::mutex in host
+// tests) plus a monotonic epoch, making flag==0 && paused==1 impossible.
+struct WifiSleepCoordinator {
+    volatile uint32_t epoch;
+    volatile uint32_t suspended;
+
+    uint32_t begin_sleep_cycle() {
+        return __atomic_add_fetch(&epoch, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    uint32_t bump_epoch() {
+        return __atomic_add_fetch(&epoch, 1u, __ATOMIC_SEQ_CST);
+    }
+
+    uint32_t current_epoch() const {
+        return __atomic_load_n(&epoch, __ATOMIC_SEQ_CST);
+    }
+
+    bool is_suspended() const {
+        return __atomic_load_n(&suspended, __ATOMIC_ACQUIRE) != 0u;
+    }
+
+    template <typename LockFn, typename UnlockFn, typename IsShuttingDownFn, typename SuspendFn>
+    bool suspend_serialized(uint32_t sleep_epoch,
+                            LockFn &&lock_fn,
+                            UnlockFn &&unlock_fn,
+                            IsShuttingDownFn &&is_shutting_down,
+                            SuspendFn &&suspend_fn) {
+        lock_fn();
+        if (is_shutting_down() || current_epoch() != sleep_epoch) {
+            unlock_fn();
+            return false;
+        }
+        __atomic_store_n(&suspended, 1u, __ATOMIC_SEQ_CST);
+        const bool ok = suspend_fn(true);
+        if (!ok) {
+            __atomic_store_n(&suspended, 0u, __ATOMIC_SEQ_CST);
+            unlock_fn();
+            return false;
+        }
+        if (is_shutting_down() || current_epoch() != sleep_epoch) {
+            __atomic_store_n(&suspended, 0u, __ATOMIC_SEQ_CST);
+            (void)suspend_fn(false);
+            unlock_fn();
+            return false;
+        }
+        unlock_fn();
+        return true;
+    }
+
+    template <typename LockFn, typename UnlockFn, typename SuspendFn>
+    bool resume_serialized(LockFn &&lock_fn,
+                           UnlockFn &&unlock_fn,
+                           SuspendFn &&suspend_fn) {
+        (void)bump_epoch();
+        (void)suspend_fn(false);
+        lock_fn();
+        const bool confirmed = suspend_fn(false);
+        if (confirmed) {
+            __atomic_store_n(&suspended, 0u, __ATOMIC_SEQ_CST);
+        }
+        unlock_fn();
+        return confirmed;
+    }
+};
+
+// ---- DT2W WillSleep arming helper with strict clear_pending check & shutdown guards (P1-6 + P1-8) ----
+enum Dt2wArmResult : uint32_t {
+    Dt2wArmOk              = 0u,
+    Dt2wArmAbortedShutdown = 1u,
+    Dt2wArmTouchEnterFail  = 2u,
+    Dt2wArmPdcFail         = 3u,
+    Dt2wArmClearPendFail   = 4u,
+    Dt2wArmUnmaskFail      = 5u,
+};
+
+template <typename IsShuttingDownFn,
+          typename TouchEnterFn,
+          typename EnablePdcFn,
+          typename ClearPendingFn,
+          typename UnmaskSpiFn,
+          typename DisarmHwFn,
+          typename TouchExitFn>
+inline Dt2wArmResult arm_dt2w_for_sleep(volatile uint32_t *armed_flag,
+                                        IsShuttingDownFn &&is_shutting_down,
+                                        TouchEnterFn &&touch_enter_sleep,
+                                        EnablePdcFn &&enable_pdc,
+                                        ClearPendingFn &&clear_pending,
+                                        UnmaskSpiFn &&unmask_spi,
+                                        DisarmHwFn &&disarm_hw,
+                                        TouchExitFn &&touch_exit_sleep) {
+    if (is_shutting_down()) {
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!touch_enter_sleep()) {
+        return Dt2wArmTouchEnterFail;
+    }
+    auto rollback = [&]() {
+        if (armed_flag) {
+            __atomic_store_n(armed_flag, 0u, __ATOMIC_SEQ_CST);
+        }
+        disarm_hw();
+        touch_exit_sleep();
+    };
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!enable_pdc()) {
+        rollback();
+        return Dt2wArmPdcFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!clear_pending()) {
+        rollback();
+        return Dt2wArmClearPendFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (armed_flag) {
+        __atomic_store_n(armed_flag, 1u, __ATOMIC_SEQ_CST);
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!unmask_spi()) {
+        rollback();
+        return Dt2wArmUnmaskFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    return Dt2wArmOk;
+}
+
+// ---- Generation-based Wi-Fi sleep pause handshake (mirrors BaldurAth12kRuntime.cpp) ----
+// Tracks monotonic request generations and explicit worker confirmation so:
+//   - WMI PS failure NEVER reports paused.
+//   - Timeout cancels the exact generation via CAS and triggers PS rollback.
+//   - Concurrent WillNotSleep/resume cancels in-flight enter cleanly.
+struct WifiSleepPauseHandshake {
+    volatile uint32_t seq;
+    volatile uint32_t req_gen;    // 0 = resume/cancelled, >0 = requested pause gen
+    volatile uint32_t ack_gen;    // last generation processed by worker
+    volatile uint32_t result;     // 0 = pending, 1 = paused OK, 2 = failed/cancelled
+    volatile uint32_t paused;     // 1 ONLY while worker is parked with confirmed pause
+
+    uint32_t begin_pause() {
+        uint32_t g = __atomic_add_fetch(&seq, 1u, __ATOMIC_SEQ_CST);
+        if (g == 0u) {
+            g = __atomic_add_fetch(&seq, 1u, __ATOMIC_SEQ_CST);
+        }
+        __atomic_store_n(&result, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&req_gen, g, __ATOMIC_SEQ_CST);
+        return g;
+    }
+
+    // Returns: 0 = still waiting, 1 = confirmed paused, 2 = failed/aborted, 3 = externally cancelled.
+    uint32_t poll_pause(uint32_t gen) const {
+        if (__atomic_load_n(&req_gen, __ATOMIC_SEQ_CST) != gen) {
+            return 3u;
+        }
+        if (__atomic_load_n(&ack_gen, __ATOMIC_ACQUIRE) != gen) {
+            return 0u;
+        }
+        return __atomic_load_n(&result, __ATOMIC_ACQUIRE);
+    }
+
+    void cancel_pause(uint32_t gen) {
+        uint32_t expected = gen;
+        (void)__atomic_compare_exchange_n(&req_gen, &expected, 0u, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+
+    void resume_all() {
+        __atomic_store_n(&req_gen, 0u, __ATOMIC_SEQ_CST);
+    }
+
+    bool is_paused() const {
+        return __atomic_load_n(&paused, __ATOMIC_ACQUIRE) != 0u;
+    }
 };
 
 // ---- Init stage machine with sticky ISR storm loss (-8) and READY CAS ----
@@ -612,6 +912,9 @@ inline int32_t resolve_cycle_wake_source(uint32_t armcpu_reason, int32_t cycle_w
     if (armcpu_reason == ArmcpuWakeSource && cycle_wake_source == WakePower) {
         return WakePower;
     }
+    if (armcpu_reason == ArmcpuWakeSource && cycle_wake_source == WakeTouchDt2w) {
+        return WakeTouchDt2w;
+    }
     if (armcpu_reason == ArmcpuWakeTimer) {
         return WakeTimer;
     }
@@ -620,6 +923,7 @@ inline int32_t resolve_cycle_wake_source(uint32_t armcpu_reason, int32_t cycle_w
 
 inline const char *wake_reason_name(uint32_t armcpu_reason, int wake_source) {
     if (wake_source == WakePower) return "power_key";
+    if (wake_source == WakeTouchDt2w) return "touch_dt2w";
     if (wake_source == WakeTimer) return "timer";
     switch (armcpu_reason) {
     case ArmcpuWakeSource: return "wake_source";
@@ -680,19 +984,61 @@ struct SleepDisplayCycleState {
             wait_bl_off);
     }
 
-    template <typename SetInternalPowerFn, typename ResumeDpFn>
+    template <typename SetInternalPowerFn, typename ResumeDpFn, typename IsShuttingDownFn>
     bool on_will_not_sleep(volatile uint32_t *shared_hold,
                            SetInternalPowerFn &&set_internal_power,
-                           ResumeDpFn &&resume_dp) {
+                           ResumeDpFn &&resume_dp,
+                           IsShuttingDownFn &&is_shutting_down) {
         if (!hold.release_sleep(shared_hold)) {
             return false;
         }
         __atomic_store_n(&wake_source, WakeNone, __ATOMIC_RELEASE);
+        if (is_shutting_down()) {
+            return false;
+        }
         if (__atomic_load_n(&saved_internal_on, __ATOMIC_ACQUIRE) != 0u) {
             set_internal_power(true);
         }
+        if (is_shutting_down()) {
+            return false;
+        }
         resume_dp();
         return true;
+    }
+
+    template <typename SetInternalPowerFn, typename ResumeDpFn>
+    bool on_will_not_sleep(volatile uint32_t *shared_hold,
+                           SetInternalPowerFn &&set_internal_power,
+                           ResumeDpFn &&resume_dp) {
+        return on_will_not_sleep(shared_hold, set_internal_power, resume_dp,
+                                 []() -> bool { return false; });
+    }
+
+    template <typename SetInternalPowerFn, typename ResumeDpFn, typename IsShuttingDownFn>
+    bool on_has_powered_on(volatile uint32_t *shared_hold,
+                           uint32_t armcpu_last_reason,
+                           SetInternalPowerFn &&set_internal_power,
+                           ResumeDpFn &&resume_dp,
+                           int32_t *out_cycle_source,
+                           IsShuttingDownFn &&is_shutting_down) {
+        if (!hold.release_sleep(shared_hold)) {
+            return false;
+        }
+        if (!is_shutting_down()) {
+            if (__atomic_load_n(&saved_internal_on, __ATOMIC_ACQUIRE) != 0u) {
+                set_internal_power(true);
+            }
+            if (!is_shutting_down()) {
+                resume_dp();
+            }
+        }
+        const int32_t src = __atomic_load_n(&wake_source, __ATOMIC_ACQUIRE);
+        const int32_t resolved = resolve_cycle_wake_source(armcpu_last_reason, src);
+        __atomic_store_n(&last_wake_source, resolved, __ATOMIC_RELEASE);
+        if (out_cycle_source) {
+            *out_cycle_source = resolved;
+        }
+        return !is_shutting_down();
     }
 
     template <typename SetInternalPowerFn, typename ResumeDpFn>
@@ -701,20 +1047,9 @@ struct SleepDisplayCycleState {
                            SetInternalPowerFn &&set_internal_power,
                            ResumeDpFn &&resume_dp,
                            int32_t *out_cycle_source) {
-        if (!hold.release_sleep(shared_hold)) {
-            return false;
-        }
-        if (__atomic_load_n(&saved_internal_on, __ATOMIC_ACQUIRE) != 0u) {
-            set_internal_power(true);
-        }
-        resume_dp();
-        const int32_t src = __atomic_load_n(&wake_source, __ATOMIC_ACQUIRE);
-        const int32_t resolved = resolve_cycle_wake_source(armcpu_last_reason, src);
-        __atomic_store_n(&last_wake_source, resolved, __ATOMIC_RELEASE);
-        if (out_cycle_source) {
-            *out_cycle_source = resolved;
-        }
-        return true;
+        return on_has_powered_on(shared_hold, armcpu_last_reason,
+                                 set_internal_power, resume_dp, out_cycle_source,
+                                 []() -> bool { return false; });
     }
 };
 
@@ -736,6 +1071,12 @@ struct SleepTelemetrySnapshot {
     uint32_t btn_irqs;
     uint32_t btn_foreign;
     uint32_t btn_spurious;
+    uint32_t dt2w_enabled;
+    uint32_t dt2w_armed;
+    uint32_t dt2w_wakes;
+    uint32_t dt2w_ignored;
+    uint32_t dt2w_storms;
+    uint32_t deep_sleep;
 };
 
 inline size_t format_sleep_telemetry(char *buf, size_t size, const SleepTelemetrySnapshot &s) {
@@ -746,12 +1087,14 @@ inline size_t format_sleep_telemetry(char *buf, size_t size, const SleepTelemetr
         buf, size,
         "enabled=%u stage=%d hold=%u entries=%u spurious=%u last_intid=%u "
         "last_reason=%s(%u) cpu_off_failures=%u asleep_ms=%llu masked_gpios=%u "
-        "phase=%u unarmed=%u wake_irq=%u btn_irq=%u,%u,%u",
+        "phase=%u unarmed=%u wake_irq=%u btn_irq=%u,%u,%u dt2w=%u,%u,%u,%u,%u deep=%u",
         s.enabled, s.stage, s.hold, s.entries, s.spurious, s.last_intid,
         wake_reason_name(s.last_reason, s.wake_source), s.last_reason,
         s.cpu_off_failures, (unsigned long long)s.asleep_ms, s.masked_gpios,
         s.armcpu_phase, s.unarmed, s.wake_irq_ready,
-        s.btn_irqs, s.btn_foreign, s.btn_spurious);
+        s.btn_irqs, s.btn_foreign, s.btn_spurious,
+        s.dt2w_enabled, s.dt2w_armed, s.dt2w_wakes, s.dt2w_ignored, s.dt2w_storms,
+        s.deep_sleep);
     if (n <= 0) {
         buf[0] = '\0';
         return 0u;

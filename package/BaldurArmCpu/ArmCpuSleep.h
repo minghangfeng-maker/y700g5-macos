@@ -121,12 +121,101 @@ static inline int armcpu_sleep_storm(struct armcpu_sleep_storm *s, uint32_t inti
     return 1;
 }
 
+// Clears `intid` from both the active sleep `keep` mask and the resume `saved` mask so a board-disarmed
+// wake SPI (e.g., stormed DT2W INTID 647) immediately reflects in armcpu_sleep_armed(keep) and is NEVER
+// re-enabled when sleepBootWait() restores GICD_ISENABLER on resume.
+static inline int armcpu_sleep_mask_spi_in_tables(uint32_t keep[ARMCPU_SLEEP_SPI_WORDS],
+                                                  uint32_t saved[ARMCPU_SLEEP_SPI_WORDS],
+                                                  uint32_t intid)
+{
+    if (intid < 32u || intid > 1019u) return 0;
+    const uint32_t w = intid / 32u;
+    const uint32_t bit = 1u << (intid % 32u);
+    const int hadKeep = (keep != NULL) ? ((keep[w] & bit) != 0u) : 0;
+    if (keep != NULL) keep[w] &= ~bit;
+    if (saved != NULL) saved[w] &= ~bit;
+    return hadKeep;
+}
+
+// Per-source, time-windowed runaway SPI storm detector for ArmCpu::interrupt().
+// Tracks up to ARMCPU_IRQ_STORM_SLOTS independent SPIs simultaneously (so two alternating stuck sources
+// cannot cancel each other's counts) and only trips when a single SPI hits ARMCPU_IRQ_STORM_LIMIT within
+// `window_ticks` (so cumulative slow legitimate backlog does not falsely trip permanent masking).
+#define ARMCPU_IRQ_STORM_SLOTS 8u
+#define ARMCPU_IRQ_STORM_LIMIT 16384u
+
+struct armcpu_irq_storm_slot {
+    uint32_t intid;
+    uint32_t count;
+    uint64_t window_start;
+    uint64_t last_tick;
+};
+
+struct armcpu_irq_storm_tracker {
+    struct armcpu_irq_storm_slot slots[ARMCPU_IRQ_STORM_SLOTS];
+};
+
+static inline int armcpu_irq_storm_record(struct armcpu_irq_storm_tracker *t,
+                                          uint32_t intid,
+                                          uint64_t now,
+                                          uint64_t window_ticks,
+                                          uint32_t *out_count,
+                                          uint64_t *out_duration_ticks)
+{
+    if (t == NULL || intid < 32u || intid >= 1020u) return 0;
+    uint32_t idx = ARMCPU_IRQ_STORM_SLOTS;
+    uint32_t emptyIdx = ARMCPU_IRQ_STORM_SLOTS;
+    uint32_t evictIdx = 0u;
+    uint32_t minCount = UINT32_MAX;
+    for (uint32_t i = 0u; i < ARMCPU_IRQ_STORM_SLOTS; ++i) {
+        if (t->slots[i].intid == intid) {
+            idx = i;
+            break;
+        }
+        if (t->slots[i].intid == 0u) {
+            if (emptyIdx == ARMCPU_IRQ_STORM_SLOTS) emptyIdx = i;
+        } else if (t->slots[i].count < minCount ||
+                   (t->slots[i].count == minCount && t->slots[i].last_tick < t->slots[evictIdx].last_tick)) {
+            minCount = t->slots[i].count;
+            evictIdx = i;
+        }
+    }
+    if (idx == ARMCPU_IRQ_STORM_SLOTS) {
+        idx = (emptyIdx != ARMCPU_IRQ_STORM_SLOTS) ? emptyIdx : evictIdx;
+        t->slots[idx].intid = intid;
+        t->slots[idx].count = 1u;
+        t->slots[idx].window_start = now;
+        t->slots[idx].last_tick = now;
+        return 0;
+    }
+    struct armcpu_irq_storm_slot *slot = &t->slots[idx];
+    if (window_ticks != 0ULL && (now - slot->window_start) > window_ticks) {
+        slot->window_start = now;
+        slot->count = 1u;
+        slot->last_tick = now;
+        return 0;
+    }
+    slot->last_tick = now;
+    if (++slot->count >= ARMCPU_IRQ_STORM_LIMIT) {
+        if (out_count != NULL) *out_count = slot->count;
+        if (out_duration_ticks != NULL) *out_duration_ticks = now - slot->window_start;
+        slot->intid = 0u;
+        slot->count = 0u;
+        slot->window_start = 0ULL;
+        slot->last_tick = 0ULL;
+        return 1;
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 void armcpu_complete_cpu_init_once(void);
 int armcpu_sleep_register(const struct armcpu_sleep_board *board);
 void armcpu_sleep_unregister(void);
+void armcpu_sleep_shutdown(void);
+void armcpu_sleep_mask_wake_spi(uint32_t intid);
 extern volatile uint32_t armcpu_sleep_board_ready;
 #ifdef __cplusplus
 }

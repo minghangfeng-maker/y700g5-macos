@@ -49,8 +49,8 @@ struct GpuJobList {
  * before it. mach_absolute_time. */
 struct GpuRun {uint32_t seq;uint64_t since,done;};
 
-/* A value that only grows: a queue's jobs done, or an event's signalled value. Counted by its handles, its queue, the jobs that name it
- * and the surfaces it wrote last. */
+/* A value that only grows: a queue's jobs done, or an event's signalled value. Counted by its handles, its queue, the jobs that name it,
+ * the surfaces it wrote last and who uses it without the device's lock; the count is under that lock. */
 struct GpuTimeline {
     uint32_t references=1;
     uint64_t value=0;                                  /* written under the completion lock */
@@ -59,14 +59,19 @@ struct GpuTimeline {
     GpuJobList held;                                   /* jobs not in the line, for want of a value of this one */
     GpuView *views=nullptr;                            /* written under the device's and the completion lock */
     uint32_t waiting=0;                                /* threads of the kernel asleep on it, as GpuSlots::waiting */
+    /* Of a shared event: the IOSurfaceSharedEvent, retained, whose value this one follows; the next one in its list; the lowest value that
+     * held jobs wait for and IOSurface tells of, or zero; whether it has yet to be asked to, and the next such one. */
+    void *shared=nullptr;
+    GpuTimeline *next_shared=nullptr;
+    uint64_t armed=0;
+    bool to_arm=false;
+    GpuTimeline *next_to_arm=nullptr;
     /* Of a queue. */
     uint64_t submitted=0;                              /* the value of its newest job */
     uint64_t served=0;                                 /* the number, among all, of its last job that went on a ring */
     GpuView faults{};                                  /* where the newest job skipped shows; under the completion lock */
     GpuRun run{};                                      /* of the job that brought it to value; under the completion lock */
 
-    void retain() {__atomic_fetch_add(&references,1,__ATOMIC_RELAXED);}
-    void release() {if(__atomic_sub_fetch(&references,1,__ATOMIC_ACQ_REL)==0)delete this;}
     uint64_t reached() const {return __atomic_load_n(&value,__ATOMIC_ACQUIRE);}
     void forget() {for(uint64_t &p:promised)p=reached();}
     bool certain(uint64_t to) const {return coming>=to || reached()>=to;}

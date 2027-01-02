@@ -116,7 +116,7 @@ LC_CODE_SIGNATURE = 0x1D
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64E = 2
 CPU_SUBTYPE_MASK = 0x00FFFFFF
-EXPECTED_MESA_SERIES_COUNT = 65  # yzddmr6/TurnipMetal v1.2.0 (13d1782) mesa/series patch count
+EXPECTED_MESA_SERIES_COUNT = 66  # yzddmr6/TurnipMetal v1.3.0 (0ed185c) mesa/series patch count
 EXPECTED_BUNDLE_NAME = "TurnipMetal.bundle"
 EXPECTED_EXECUTABLE = "TurnipMetal"
 EXPECTED_PRINCIPAL_CLASS = "TurnipMetalDevice"
@@ -910,8 +910,8 @@ def validate_turnipmetal_bundle(
             f"uche_trap_base={expected_trap_base!r})"
         )
     expected_abi = expected_gpu_abi_version(root)
-    if expected_abi != 2:
-        raise SystemExit(f"ERROR: expected kernel GpuAbiVersion == 2, found {expected_abi}")
+    if expected_abi != 3:
+        raise SystemExit(f"ERROR: expected kernel GpuAbiVersion == 3, found {expected_abi}")
 
     bundle = tm_dir / EXPECTED_BUNDLE_NAME
     if bundle.is_symlink() or not bundle.is_dir():

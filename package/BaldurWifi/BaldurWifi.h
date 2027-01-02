@@ -3,6 +3,7 @@
 // BaldurWifiFirmware.c, BaldurAth12kRuntime.cpp, BaldurWifiNet.cpp).
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -50,6 +51,11 @@ void baldur_wifi_runtime_ps_hint(uint32_t mode);
 void baldur_wifi_quiesce(void);
 void baldur_wifi_net_quiesce(void);
 void baldur_wifi_net_quiesce_sync(int can_wait);
+
+// Reversible system-sleep suspend/resume hook (opt-in via baldur-deep-sleep=1, default 0).
+// Parks STA in WMI power-save and pauses the Ath12kWifi polling worker while preserving association.
+// Returns true if resume succeeded (enter==false) or pause was confirmed by the worker (enter==true).
+bool baldur_wifi_sleep_suspend(bool enter);
 
 // Snapshot net-layer TX/RX frame counters and macOS power-save hint for kern.baldur_wifi telemetry.
 void baldur_wifi_net_stats(uint64_t *tx_frames, uint64_t *rx_frames, uint32_t *ps_hint);

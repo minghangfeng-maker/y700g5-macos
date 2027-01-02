@@ -4,16 +4,20 @@
 #pragma once
 
 #include <IOKit/IOTypes.h>
+#include <kern/thread_call.h>
 #include <stdint.h>
 
 class IOMemoryDescriptor;
 class IOSurfaceDeviceCache;
 class IOSurfaceSharedEvent;
+class IOSurfaceSharedEventListener;
 class OSObject;
 
 using BaldurDeviceCacheControl = void (*)(void *accelerator, IOSurfaceDeviceCache *,
                                           unsigned operation, unsigned long long,
                                           unsigned long long);
+using BaldurEventSignaled = void (*)(OSObject *target, IOSurfaceSharedEvent *,
+                                     unsigned long long value, unsigned long long options);
 
 struct BaldurIosurfaceApi {
     OSObject *(*lookupSurface)(OSObject *root, uint32_t id, task_t task);
@@ -27,6 +31,13 @@ struct BaldurIosurfaceApi {
     int (*cacheSetCurrent)(IOSurfaceDeviceCache *cache);
     void (*cacheProcessorDataUpdated)(IOSurfaceDeviceCache *cache, bool flush);
     void (*eventSignalCompleted)(IOSurfaceSharedEvent *event, uint64_t value);
+    IOSurfaceSharedEvent *(*eventRetainFromTask)(task_t task, uint32_t port);
+    unsigned long long (*eventGetCompletedValue)(const IOSurfaceSharedEvent *event);
+    IOSurfaceSharedEventListener *(*eventListener)(thread_call_priority_t priority);
+    IOReturn (*eventNotifyListener)(IOSurfaceSharedEvent *event,
+                                    IOSurfaceSharedEventListener *listener,
+                                    unsigned long long value, unsigned long long options,
+                                    OSObject *target, BaldurEventSignaled fn);
     uint32_t (*getPixelFormat)(const OSObject *surface);
     uint32_t (*getPlaneCount)(const OSObject *surface);
     uint64_t (*getPlaneWidth)(const OSObject *surface, uint32_t plane);
@@ -39,8 +50,8 @@ struct BaldurIosurfaceApi {
     bool videoReady;
 };
 
-/* Resolves and validates the 10 core com.apple.iokit.IOSurface entry points once (idempotent).
- * The 9 VideoToolbox KPIs are validated independently and gate `videoReady` without ever
- * failing core TurnipMetal resolution. Returns nullptr if IOSurface.kext is not loaded or
- * core validation fails. */
+/* Resolves and validates the 14 core (10 base + 4 shared-event) + 9 optional video = 23
+ * com.apple.iokit.IOSurface entry points once (idempotent). The 9 optional VideoToolbox KPIs
+ * are validated independently and gate `videoReady` without ever failing core TurnipMetal
+ * resolution. Returns nullptr if IOSurface.kext is not loaded or core validation fails. */
 const BaldurIosurfaceApi *BaldurIosurfaceResolve(void);

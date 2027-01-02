@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // AGXAccelerator: deferred IOAccelerator subclass bound dynamically to the live
 // IOGraphicsFamily IOAccelerator OSMetaClass, advertising TurnipMetal /
-// TurnipMetalDevice and routing user-client opens (GpuOpenType=0x41330002 and
+// TurnipMetalDevice and routing user-client opens (GpuOpenType=0x41330003 and
 // GpuWindowOpenType=0x20) to TurnipMetal's GpuNewUserClient.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>

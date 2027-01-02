@@ -52,15 +52,17 @@ public:
     bool init(GpuRings *);
     void add(GpuJob *job) {(job->ranges?binds_:pending_).add(job);}
     bool pending() const {return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) || __atomic_load_n(&binds_.first,__ATOMIC_RELAXED);}
-    /* Puts every job that can run on its ring; placed: whether there was one. The GPU is held awake. */
-    IOReturn place(bool *placed);
+    /* Puts every job that can run on its ring; placed: whether there was one; ended: whether one that the rings had is done. The GPU is held
+     * awake. */
+    IOReturn place(bool *placed,bool *ended);
     /* Jobs with ranges are done by the caller, once everything before them is: whether there is one, its taking, and its end. */
     bool bindable() const {return const_cast<GpuScheduler *>(this)->nextBind()!=nullptr;}
     GpuJob *takeBind();
     void bound(GpuJob *);
     void halt(bool halted) {halted_=halted;}
-    /* Aborts unplaced jobs (pending_ / binds_) belonging to closed connections after device loss, without advancing timelines. */
-    void abortUnplacedClosed();
+    /* Removes and returns unplaced jobs (pending_ / binds_) belonging to closed connections whose marking has finished after device loss,
+     * without advancing timelines or pushing onto done_. */
+    GpuJob *abortUnplacedClosed();
     /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
     bool complete();
     bool running() const

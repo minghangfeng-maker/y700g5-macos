@@ -80,8 +80,10 @@ public:
     void unlock() {IOSimpleLockUnlockEnableInterrupt(lock_,interrupts_);}
 };
 #else
+#include <atomic>
 #include <functional>
 #include <mutex>
+#include <thread>
 struct GpuCall;
 uint64_t GpuNow(void);
 uint64_t GpuNsToAbs(uint64_t ns);
@@ -103,10 +105,12 @@ inline std::function<void(const void *mutex)> HostUnlocked;
 /* As with XNU's (lck_mtx_lock_fastpath in osfmk/kern/lock_mtx.c), an owner that takes it again is behind those who wait for it. */
 class GpuMutex {
     std::mutex next_,m_;
+    std::atomic<std::thread::id> owner_{};
 public:
     bool init() {return true;}
-    void lock() {const std::lock_guard<std::mutex> turn(next_);m_.lock();}
-    void unlock() {m_.unlock();if(HostUnlocked)HostUnlocked(this);}
+    void lock() {const std::lock_guard<std::mutex> turn(next_);m_.lock();owner_.store(std::this_thread::get_id(),std::memory_order_relaxed);}
+    void unlock() {owner_.store(std::thread::id(),std::memory_order_relaxed);m_.unlock();if(HostUnlocked)HostUnlocked(this);}
+    bool held() const {return owner_.load(std::memory_order_relaxed)==std::this_thread::get_id();}
 };
 using GpuSpin=GpuMutex;
 #endif

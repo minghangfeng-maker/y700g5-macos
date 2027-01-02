@@ -86,6 +86,8 @@ extern int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_impo
 #define LM_FG_SRC_SEL     0x04u
 #define LM_CONST_ALPHA    0x08u
 #define LM_NO_SOURCE      0xc0c0u
+#define LM_BLEND_OPAQUE   0x00000100u /* BG_ALPHA=FG_CONST(0) -> opaque base */
+#define LM_BLEND_PREMULTI 0x40000600u /* FG_CONST(1.0) | BG_INV_FG_PIXEL | COLOR_OUT3 (premultiplied BGRA overlay) */
 #define LM_BLEND_COVERAGE 0x40000602u /* FG_PIXEL | BG_INV_FG_PIXEL | COLOR_OUT3 (unpremultiplied BGRA cursor) */
 #define LM_CONST_ALPHA_1  0x03ff0000u /* 10-bit fg=0x3ff, bg=0 */
 
@@ -108,18 +110,30 @@ extern int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_impo
 #define SC_SMMU_BYTES     0x100000u
 #define SC_SMR_VALID      (1u << 31)
 #define SC_FSR_FAULT      (0x1feu | (1u << 30) | (1u << 31))
-#define SC_TABLE_PAGES    256u
+/* 384 pages (1.5 MiB): 81 static boot pages (panel FB + arm_vm_dp_low 0xe0000000..0xe7080000) +
+ * 1 L2 page for 0x80000000..0xbfffffff + up to 11*16=176 L3 pages (11 full 32 MiB multi-layer slots) +
+ * 1 L3 page (slot 7 cursor 1 MiB) = 259 worst-case <= 384 (125 pages headroom). */
+#define SC_TABLE_PAGES    384u
 #define SC_SLOT_BASE      0x80000000u
 #define SC_SLOT_BYTES     (32u << 20)
-#define SC_SLOTS          8u
-#define SC_DESKTOP_SLOTS  7u          /* Slots 0..6 for desktop scanout; slot 7 reserved for HW cursor */
-#define SC_CURSOR_SLOT    7u
+#define SC_SLOTS          12u         /* 0x80000000..0x97ffffff (100% disjoint from dp_low 0xe0000000 & panel 0xfc800000) */
+#define SC_DESKTOP_SLOTS  7u          /* Slots 0..6 for legacy single-layer baldur_dpu_map */
+#define SC_CURSOR_SLOT    7u          /* Slot 7 reserved for standalone SC_CURSOR_IOVA (0x8e000000) */
 #define SC_CURSOR_IOVA    (SC_SLOT_BASE + SC_CURSOR_SLOT * SC_SLOT_BYTES) /* 0x8e000000 */
 #define SC_CURSOR_MAX_DIM 512u
 #define SC_CURSOR_MAX_PGS 256u        /* 512 * 512 * 4 = 1 MiB */
 #define SC_MAX_PIPES      4u
 #define SC_MAX_CTLS       2u
 #define SC_MAX_SIDE_LMS   4u
+#define SC_MAX_ML_PIPES   4u          /* DP-disjoint overlay/cursor pool: VIG2, VIG3, DMA4, DMA5 */
+#define SC_MAX_OV_STAGES  3u          /* Up to 3 overlay/cursor blend stages above Layer 0 base stage */
+
+/* External DP (WujiDpHw.h) owns DMA0..DMA3 (indices 4..7, fetch bits 0..3), CTL1, LM2..LM5, INTF0.
+ * Internal panel multi-layer & cursor MUST NEVER allocate any DP-reserved SSPP or CTL1. */
+#define SC_DP_RESERVED_SSPP_MASK  ((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7))
+#define SC_DP_RESERVED_CTL        1u
+#define SC_FMT_FOURCC_BGRA        0x42475241u /* 'BGRA' */
+#define SC_FMT_FOURCC_UBWC_BGA    0x26424741u /* '&BGA' linear planar */
 
 /* SSPP v13.0 REC registers (offset from SSPP base + DPU_REC0 / DPU_REC1;
  * verified against Linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c). */
@@ -161,22 +175,25 @@ struct dpu_sspp_desc {
 	char name[5];
 	uint8_t flush_bit;
 	uint8_t fetch_bit;
+	uint8_t src_sel_byte; /* LM FG_SRC_SEL low byte for REC0: 0x40..0x43 (VIG0..3), 0x00..0x05 (DMA0..5) */
 	uint32_t base;
 };
 
 static const struct dpu_sspp_desc dpu_sspp[] = {
-	{ "vig0",  0u, 16u, 0x2b000u },
-	{ "vig1",  1u, 17u, 0x34000u },
-	{ "vig2",  2u, 18u, 0x3d000u },
-	{ "vig3", 18u, 19u, 0x46000u },
-	{ "dma0", 11u,  0u, 0x97000u },
-	{ "dma1", 12u,  1u, 0xa0000u },
-	{ "dma2", 24u,  2u, 0xa9000u },
-	{ "dma3", 25u,  3u, 0xb2000u },
-	{ "dma4", 13u,  4u, 0xbb000u },
-	{ "dma5", 14u,  5u, 0xc4000u },
+	{ "vig0",  0u, 16u, 0x40u, 0x2b000u },
+	{ "vig1",  1u, 17u, 0x41u, 0x34000u },
+	{ "vig2",  2u, 18u, 0x42u, 0x3d000u },
+	{ "vig3", 18u, 19u, 0x43u, 0x46000u },
+	{ "dma0", 11u,  0u, 0x00u, 0x97000u },
+	{ "dma1", 12u,  1u, 0x01u, 0xa0000u },
+	{ "dma2", 24u,  2u, 0x02u, 0xa9000u },
+	{ "dma3", 25u,  3u, 0x03u, 0xb2000u },
+	{ "dma4", 13u,  4u, 0x04u, 0xbb000u },
+	{ "dma5", 14u,  5u, 0x05u, 0xc4000u },
 };
 #define DPU_NSSPP (sizeof(dpu_sspp) / sizeof(dpu_sspp[0]))
+
+volatile uint32_t baldur_dpu_ml_state = 0u;
 
 static vm_offset_t dpu_va;
 
@@ -290,12 +307,21 @@ struct sc_pipe {
 	uint8_t ctl_idx;
 };
 
+enum sc_slot_owner {
+	SC_SLOT_FREE = 0,
+	SC_SLOT_LEGACY = 1,
+	SC_SLOT_ML = 2,
+	SC_SLOT_CURSOR = 3,
+};
+
 struct sc_slot_info {
 	bool used;
 	bool quarantined;
+	uint8_t owner;          /* enum sc_slot_owner */
 	uint32_t base;
 	uint32_t npages;
 	uint32_t generation;
+	uint32_t pinned_count;  /* >0 while active/in-flight on any DPU pipe */
 	uint64_t valid_bytes;
 };
 
@@ -313,6 +339,7 @@ struct sc_cursor_side {
 
 struct sc_cursor_state {
 	bool capable;
+	bool split_pair;        /* true: LM0(L, bit31=0) + LM1(R, bit31=1) share [0, panel_w) via side[0] */
 	bool mapped;
 	uint32_t mapped_pages;
 	uint64_t mapped_bytes;
@@ -324,8 +351,54 @@ struct sc_cursor_state {
 	uint64_t sets, hides;
 };
 
+struct sc_ml_hw_pipe {
+	uint8_t sspp_idx;       /* 2=vig2, 3=vig3, 8=dma4, 9=dma5 (NEVER 4..7 dma0..3!) */
+	uint8_t ctl_idx;        /* index into sc.ctls[] */
+	uint8_t active;         /* staged in LM & CTL_FETCH/PIPE_ACTIVE */
+	uint8_t pending_off;    /* detach flushed, cleared on latch confirm */
+	uint8_t stage;          /* occupied LM blend stage (0xff = none) */
+	uint8_t is_cursor;      /* currently displaying cursor layer */
+	uint32_t blend_op;
+	uint32_t expected_iova;
+	uint32_t addr, stride;
+	uint16_t sx, sy, ox, oy, w, h;
+};
+
+struct sc_ml_state {
+	bool capable;
+	bool split_pair;        /* true: 1 unified source-split LM domain [0, panel_w) */
+	uint32_t panel_w, panel_h;
+	uint32_t ctl_id;
+	uint8_t ctl_idx;
+	uint8_t nlms;
+	uint8_t lms[SC_MAX_SIDE_LMS];
+	uint32_t lm_flush_mask;
+	uint8_t base_stage;
+	uint8_t nov_stages;
+	uint8_t ov_stages[SC_MAX_OV_STAGES];
+	uint32_t max_layers;
+	uint32_t cur_active_layers;
+	uint8_t npool;          /* number of available DP-disjoint overlay/cursor pipes */
+	uint8_t cursor_pool_idx;/* index into hw_pipes[] for DMA4 (0xff if unavailable) */
+	struct sc_ml_hw_pipe hw_pipes[SC_MAX_ML_PIPES];
+	uint32_t pending_flush[SC_MAX_CTLS];
+	uint32_t pending_l0_iova;
+	uint32_t pending_l0_stride;
+	uint32_t shown_slot_mask;
+	uint32_t pending_slot_mask;
+	uint32_t pending_slot_gen[SC_SLOTS];
+	uint32_t gen;
+	uint32_t pending_gen;
+	uint32_t latched_gen;
+	uint64_t flip_start_abs;
+	bool pending_active;
+	bool faulted;
+	uint64_t flips, fast_flips;
+};
+
 static struct {
 	bool ready;
+	bool direct_ml_mode;
 	bool on_panel;
 	bool panel_confirmed;
 	bool kick;
@@ -338,6 +411,7 @@ static struct {
 	ArmSmmu4KContextConfig ctx;
 	vm_offset_t tva;
 	uint64_t tpa;
+	uint64_t panel_lo, panel_hi;
 	unsigned tnext, bank, smr;
 	uint32_t panel_s2cr, cb_off;
 	unsigned nctls;
@@ -347,10 +421,217 @@ static struct {
 	unsigned npipes;
 	struct sc_pipe pipes[SC_MAX_PIPES];
 	struct sc_slot_info slots[SC_SLOTS];
+	uint32_t legacy_shown_mask;
+	uint32_t legacy_pending_mask;
 	struct sc_cursor_state cur;
+	struct sc_ml_state ml;
 	int wait_sleep_chan;
 	uint64_t shows, latches, latch_us, latch_max_us, timeouts, faults, maps, map_failures, ubwc_flips;
 } sc;
+
+/* BEGIN_BALDUR_DPU_TOPOLOGY_CHECK */
+struct baldur_dpu_topo_info {
+	uint32_t nctls;
+	uint32_t ctls[SC_MAX_CTLS];
+	uint32_t ctl_intf_active;   /* raw CTL_INTF_ACTIVE on CTL_0 */
+	uint32_t ctl_layer_active;  /* raw CTL_LAYER_ACTIVE on CTL_0 */
+	uint32_t ctl_fetch_active;  /* raw unfiltered CTL_FETCH_ACTIVE on CTL_0 */
+	uint32_t ctl_pipe_active;   /* raw unfiltered CTL_PIPE_ACTIVE on CTL_0 */
+	uint32_t intf;              /* selected primary DSI INTF (1 or 2) */
+	uint32_t npipes;
+	uint8_t pipe_sspp[SC_MAX_PIPES];
+};
+
+/* Raw, unfiltered CTL_0 topology check (runs BEFORE FB-address pipe filtering!).
+ * Rejects takeover if ANY non-DSI/INTF_0 bit is set, LM mask != 0x3, or ANY pipe
+ * outside {VIG_0 (bit 16), VIG_1 (bit 17)} is active in raw CTL_FETCH_ACTIVE or
+ * CTL_PIPE_ACTIVE (e.g. DMA_0 in 0x30001 pointing outside the boot FB). */
+static bool
+sc_validate_raw_ctl0_topology(uint32_t ctl_intf_active, uint32_t ctl_layer_active,
+                              uint32_t ctl_fetch_active, uint32_t ctl_pipe_active)
+{
+	const uint32_t dsi_mask = (1u << 1) | (1u << 2);
+	const uint32_t vig01_mask = (1u << 16) | (1u << 17);
+	if ((ctl_intf_active & dsi_mask) == 0u || (ctl_intf_active & ~dsi_mask) != 0u) {
+		return false;
+	}
+	if (ctl_layer_active != 0x3u) {
+		return false;
+	}
+	if ((ctl_fetch_active & vig01_mask) == 0u || (ctl_fetch_active & ~vig01_mask) != 0u) {
+		return false;
+	}
+	if ((ctl_pipe_active & ~vig01_mask) != 0u) {
+		return false;
+	}
+	return true;
+}
+
+/* Strict WujiDp topology isolation: internal panel takeover MUST own ONLY CTL_0,
+ * LM_0 + LM_1 (mask == 0x3), pure DSI INTF (INTF_1 and/or INTF_2, never INTF_0),
+ * raw CTL_FETCH_ACTIVE/CTL_PIPE_ACTIVE strictly in {VIG_0, VIG_1}, and discovered
+ * boot pipes strictly in VIG_0/VIG_1 (explicitly rejecting DMA_0..DMA_3,
+ * CTL_1, LM_2..LM_5 reserved for external DP). */
+static bool
+sc_validate_panel_topology(const struct baldur_dpu_topo_info *t)
+{
+	if (!t) {
+		return false;
+	}
+	if (t->nctls != 1u || t->ctls[0] != 0u) {
+		return false;
+	}
+	if (!sc_validate_raw_ctl0_topology(t->ctl_intf_active, t->ctl_layer_active,
+	                                   t->ctl_fetch_active, t->ctl_pipe_active)) {
+		return false;
+	}
+	if (t->intf != 1u && t->intf != 2u) {
+		return false;
+	}
+	if (t->npipes == 0u || t->npipes > SC_MAX_PIPES) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < t->npipes; i++) {
+		if (t->pipe_sspp[i] != 0u && t->pipe_sspp[i] != 1u) {
+			return false;
+		}
+	}
+	return true;
+}
+/* END_BALDUR_DPU_TOPOLOGY_CHECK */
+
+/* BEGIN_BALDUR_DPU_ML_PLANNER */
+struct baldur_dpu_ml_caps {
+	uint32_t panel_w;
+	uint32_t panel_h;
+	uint32_t max_layers;
+	uint8_t nov_stages;
+	uint8_t ov_stages[SC_MAX_OV_STAGES];
+	uint8_t npool;
+	uint8_t pool_sspp[SC_MAX_ML_PIPES]; /* SSPP indices (NEVER 4..7 dma0..3) */
+	uint8_t cursor_pool_idx;            /* pool slot of DMA4, or 0xff */
+};
+
+struct baldur_dpu_ml_assignment {
+	bool valid;
+	uint32_t active_count;
+	bool pipe_used[SC_MAX_ML_PIPES];
+	uint8_t pipe_layer[SC_MAX_ML_PIPES];
+	uint8_t pipe_stage[SC_MAX_ML_PIPES];
+	uint32_t pipe_blend[SC_MAX_ML_PIPES];
+	bool pipe_is_cursor[SC_MAX_ML_PIPES];
+};
+
+static inline bool
+sc_ml_format_supported(uint32_t fourcc, uint32_t planes)
+{
+	return (fourcc == SC_FMT_FOURCC_BGRA && planes == 0u) ||
+	       (fourcc == SC_FMT_FOURCC_UBWC_BGA && planes <= 1u);
+}
+
+static inline bool
+sc_ml_sspp_is_dp_reserved(uint8_t sspp_idx)
+{
+	return sspp_idx >= 10u || ((SC_DP_RESERVED_SSPP_MASK & (1u << sspp_idx)) != 0u);
+}
+
+static bool
+sc_ml_plan_frame(const struct baldur_dpu_ml_caps *caps,
+                 const struct baldur_dpu_ml_layer *layers, uint32_t count,
+                 uint32_t background_argb, bool allow_cursor,
+                 struct baldur_dpu_ml_assignment *out)
+{
+	(void)background_argb;
+	if (!caps || !layers || !out || count == 0u || count > BALDUR_DPU_MAX_LAYERS ||
+	    caps->max_layers == 0u || caps->panel_w == 0u || caps->panel_h == 0u) {
+		return false;
+	}
+	/* Trim trailing empty/disabled layer slots (GopFramebuffer pads arrays to kMaxLayers=4). */
+	uint32_t eff_count = count;
+	while (eff_count > 0u && !layers[eff_count - 1u].active) {
+		eff_count--;
+	}
+	if (eff_count == 0u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+
+	/* Layer 0 MUST be active, linear BGRA/'&BGA', unscaled, full-panel (drives boot VIG0+VIG1). */
+	const struct baldur_dpu_ml_layer *l0 = &layers[0];
+	if (!l0->active || !sc_ml_format_supported(l0->format, l0->planes) ||
+	    l0->sx != 0u || l0->sy != 0u || l0->dx != 0u || l0->dy != 0u ||
+	    l0->sw != caps->panel_w || l0->sh != caps->panel_h ||
+	    l0->dw != caps->panel_w || l0->dh != caps->panel_h ||
+	    l0->stride < (uint32_t)caps->panel_w * 4u || l0->stride >= 0x10000u ||
+	    (l0->stride & 3u) != 0u) {
+		return false;
+	}
+	out->active_count = 1u;
+
+	uint8_t ov_stage_cursor = 0u;
+	bool used_pool[SC_MAX_ML_PIPES] = { false, false, false, false };
+
+	for (uint32_t l = 1u; l < eff_count; l++) {
+		const struct baldur_dpu_ml_layer *ly = &layers[l];
+		if (!ly->active) {
+			continue;
+		}
+		if (out->active_count >= caps->max_layers) {
+			return false;
+		}
+		if (!sc_ml_format_supported(ly->format, ly->planes) ||
+		    ly->sw == 0u || ly->sh == 0u || ly->dw == 0u || ly->dh == 0u ||
+		    ly->sw != ly->dw || ly->sh != ly->dh ||
+		    (uint32_t)ly->dx + (uint32_t)ly->dw > caps->panel_w ||
+		    (uint32_t)ly->dy + (uint32_t)ly->dh > caps->panel_h ||
+		    ly->stride < ((uint32_t)ly->sx + (uint32_t)ly->sw) * 4u ||
+		    ly->stride >= 0x10000u || (ly->stride & 3u) != 0u) {
+			return false;
+		}
+		if (ly->is_cursor) {
+			if (!allow_cursor || ly->dw > SC_CURSOR_MAX_DIM || ly->dh > SC_CURSOR_MAX_DIM) {
+				return false;
+			}
+		}
+		if (ov_stage_cursor >= caps->nov_stages) {
+			return false;
+		}
+
+		uint8_t pick = 0xffu;
+		if (ly->is_cursor && caps->cursor_pool_idx < caps->npool &&
+		    !used_pool[caps->cursor_pool_idx]) {
+			pick = caps->cursor_pool_idx;
+		} else {
+			/* Prefer non-cursor SSPPs (VIG2, VIG3, DMA5) first so DMA4 stays free for cursor. */
+			for (uint8_t k = 0u; k < caps->npool; k++) {
+				if (used_pool[k] || k == caps->cursor_pool_idx) continue;
+				if (sc_ml_sspp_is_dp_reserved(caps->pool_sspp[k])) continue;
+				pick = k;
+				break;
+			}
+			if (pick == 0xffu && caps->cursor_pool_idx < caps->npool &&
+			    !used_pool[caps->cursor_pool_idx] &&
+			    !sc_ml_sspp_is_dp_reserved(caps->pool_sspp[caps->cursor_pool_idx])) {
+				pick = caps->cursor_pool_idx;
+			}
+		}
+		if (pick == 0xffu || sc_ml_sspp_is_dp_reserved(caps->pool_sspp[pick])) {
+			return false;
+		}
+
+		used_pool[pick] = true;
+		out->pipe_used[pick] = true;
+		out->pipe_layer[pick] = (uint8_t)l;
+		out->pipe_stage[pick] = caps->ov_stages[ov_stage_cursor++];
+		out->pipe_blend[pick] = ly->is_cursor ? LM_BLEND_COVERAGE : LM_BLEND_PREMULTI;
+		out->pipe_is_cursor[pick] = ly->is_cursor;
+		out->active_count++;
+	}
+
+	out->valid = true;
+	return true;
+}
+/* END_BALDUR_DPU_ML_PLANNER */
 
 /* BEGIN_BALDUR_DPU_SMMU_RANGES */
 static bool
@@ -423,6 +704,38 @@ static LCK_MTX_DECLARE(sc_pt_mtx, &sc_pt_grp);
 static LCK_MTX_DECLARE(sc_ctl_mtx, &sc_pt_grp);
 static LCK_MTX_DECLARE(dpu_vb_reg_mtx, &sc_pt_grp);
 
+/* Slot pin / unpin / quarantine helpers. Caller MUST hold sc_pt_mtx.
+ * Global lock order when both locks are taken: sc_ctl_mtx BEFORE sc_pt_mtx. */
+static void
+sc_slot_pin_mask_locked(uint32_t mask)
+{
+	for (unsigned i = 0u; i < SC_SLOTS; i++) {
+		if ((mask & (1u << i)) != 0u) {
+			sc.slots[i].pinned_count++;
+		}
+	}
+}
+
+static void
+sc_slot_unpin_mask_locked(uint32_t mask)
+{
+	for (unsigned i = 0u; i < SC_SLOTS; i++) {
+		if ((mask & (1u << i)) != 0u && sc.slots[i].pinned_count > 0u) {
+			sc.slots[i].pinned_count--;
+		}
+	}
+}
+
+static void
+sc_slot_quarantine_mask_locked(uint32_t mask)
+{
+	for (unsigned i = 0u; i < SC_SLOTS; i++) {
+		if ((mask & (1u << i)) != 0u) {
+			sc.slots[i].quarantined = true;
+		}
+	}
+}
+
 /* Caller MUST hold sc_pt_mtx. */
 static bool
 sc_map_locked(uint64_t iova, const uint64_t *pages, uint32_t npages)
@@ -494,7 +807,8 @@ sc_flush_idle(void)
 	for (unsigned i = 0; i < 250u; i++) {
 		bool busy = false;
 		for (unsigned c = 0; c < sc.nctls; c++) {
-			if ((dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & sc.ctl_flush[c]) != 0u) {
+			const uint32_t mask = sc.ctl_flush[c] | sc.ml.pending_flush[c];
+			if ((dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & mask) != 0u) {
 				busy = true;
 				break;
 			}
@@ -532,8 +846,31 @@ sc_commit(void)
 
 static void sc_cursor_detach_hw_locked(bool flush_now, uint32_t extra_ctl_flush[SC_MAX_CTLS]);
 static bool sc_cursor_wait_idle_locked(const uint32_t side_flush[2]);
+static bool sc_ml_detach_all_locked(uint32_t extra_ctl_flush[SC_MAX_CTLS]);
+static bool sc_pipes_at(uint32_t addr);
 
-static void
+/* Caller MUST hold sc_ctl_mtx. Verify every detached ML pipe has CTL_FETCH_ACTIVE & CTL_PIPE_ACTIVE cleared. */
+static bool
+sc_ml_pipes_fetch_idle_locked(void)
+{
+	if (!sc.ml.capable || !dpu_va) {
+		return true;
+	}
+	const uint32_t ctl = DPU_CTL(sc.ml.ctl_id);
+	const uint32_t fetch = dpu_rd(ctl + CTL_FETCH_ACTIVE);
+	const uint32_t pipe = dpu_rd(ctl + CTL_PIPE_ACTIVE);
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		const struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		if (!hp->active && !hp->pending_off) continue;
+		const uint32_t fbit = 1u << dpu_sspp[hp->sspp_idx].fetch_bit;
+		if ((fetch & fbit) != 0u || (pipe & fbit) != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
 sc_restore_panel_pipes(void)
 {
 	lck_mtx_lock(&sc_ctl_mtx);
@@ -542,6 +879,7 @@ sc_restore_panel_pipes(void)
 	if (had_cursor) {
 		sc_cursor_detach_hw_locked(false, extra_flush);
 	}
+	const bool had_ml = sc_ml_detach_all_locked(extra_flush);
 	for (unsigned p = 0; p < sc.npipes; p++) {
 		const uint32_t rec = sc.pipes[p].rec;
 		dpu_wr(rec + SC_SRC_FORMAT, sc.pipes[p].orig_format);
@@ -557,102 +895,112 @@ sc_restore_panel_pipes(void)
 	}
 	sc.last_ubwc = false;
 	sc_commit_extra(extra_flush);
+
+	bool cursor_ok = true;
 	if (had_cursor) {
 		uint32_t cur_masks[2] = {
-			sc.cur.side[0].active ? ((1u << dpu_sspp[8].flush_bit) | sc.cur.side[0].lm_flush_mask | CTL_ACTIVE_BIT) : 0u,
-			sc.cur.side[1].active ? ((1u << dpu_sspp[9].flush_bit) | sc.cur.side[1].lm_flush_mask | CTL_ACTIVE_BIT) : 0u,
+			sc.cur.side[0].active ? ((1u << dpu_sspp[sc.cur.side[0].sspp_idx].flush_bit) | sc.cur.side[0].lm_flush_mask | CTL_ACTIVE_BIT) : 0u,
+			sc.cur.side[1].active ? ((1u << dpu_sspp[sc.cur.side[1].sspp_idx].flush_bit) | sc.cur.side[1].lm_flush_mask | CTL_ACTIVE_BIT) : 0u,
 		};
-		if (sc_cursor_wait_idle_locked(cur_masks)) {
+		cursor_ok = sc_cursor_wait_idle_locked(cur_masks);
+		if (cursor_ok) {
 			sc.cur.side[0].active = 0u;
 			sc.cur.side[1].active = 0u;
 		}
 	}
-	sc.on_panel = true;
+
+	/* Wait up to 20 ms for ALL relevant CTL flushes (boot + ML overlays), boot pipe
+	 * CURRENT0 == orig_addr, AND ML detached pipes fetch-idle! */
+	bool all_idle = false;
+	for (unsigned step = 0u; step < 200u; step++) {
+		bool busy = false;
+		for (unsigned c = 0u; c < sc.nctls; c++) {
+			const uint32_t check_mask = sc.ctl_flush[c] | extra_flush[c] | sc.ml.pending_flush[c];
+			if (check_mask && (dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & check_mask) != 0u) {
+				busy = true;
+				break;
+			}
+		}
+		if (!busy && sc_pipes_at(0u) && (!had_ml || sc_ml_pipes_fetch_idle_locked())) {
+			all_idle = true;
+			break;
+		}
+		delay(100);
+	}
+
+	if (cursor_ok && all_idle) {
+		for (unsigned k = 0u; k < sc.ml.npool; k++) {
+			sc.ml.hw_pipes[k].active = 0u;
+			sc.ml.hw_pipes[k].pending_off = 0u;
+			sc.ml.hw_pipes[k].stage = 0xffu;
+			sc.ml.hw_pipes[k].is_cursor = 0u;
+			sc.ml.hw_pipes[k].blend_op = 0u;
+			sc.ml.hw_pipes[k].expected_iova = 0u;
+		}
+		sc.ml.pending_active = false;
+		sc.ml.pending_gen = 0u;
+		sc.ml.latched_gen = 0u;
+		sc.ml.gen++;
+		if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+		sc.ml.pending_flush[0] = 0u;
+		sc.ml.pending_flush[1] = 0u;
+		sc.ml.cur_active_layers = 0u;
+		/* Decrement shown and pending slot masks INDEPENDENTLY so a slot pinned in
+		 * both (pinned_count == 2) cleanly decrements twice back to 0! */
+		lck_mtx_lock(&sc_pt_mtx);
+		sc_slot_unpin_mask_locked(sc.ml.shown_slot_mask);
+		sc_slot_unpin_mask_locked(sc.ml.pending_slot_mask);
+		sc_slot_unpin_mask_locked(sc.legacy_shown_mask);
+		sc_slot_unpin_mask_locked(sc.legacy_pending_mask);
+		sc.ml.shown_slot_mask = 0u;
+		sc.ml.pending_slot_mask = 0u;
+		sc.legacy_shown_mask = 0u;
+		sc.legacy_pending_mask = 0u;
+		lck_mtx_unlock(&sc_pt_mtx);
+		sc.on_panel = true;
+		sc.panel_confirmed = true;
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return true;
+	}
+
+	/* Withdraw timed out: NEVER clear in-flight pipe/slot state or report panel_confirmed!
+	 * Quarantine every in-flight slot so DMA can NEVER read freed/reused pages. */
+	uint32_t qmask = sc.ml.shown_slot_mask | sc.ml.pending_slot_mask |
+	                 sc.legacy_shown_mask | sc.legacy_pending_mask;
+	if (had_cursor && !cursor_ok) {
+		qmask |= (1u << SC_CURSOR_SLOT);
+	}
+	lck_mtx_lock(&sc_pt_mtx);
+	sc_slot_quarantine_mask_locked(qmask);
+	lck_mtx_unlock(&sc_pt_mtx);
+	sc.on_panel = false;
+	sc.panel_confirmed = false;
+	printf("BALDUR DPU: panel withdraw timeout (cursor_ok=%u all_idle=%u) -> quarantined slots=0x%04x\n",
+	       cursor_ok ? 1u : 0u, all_idle ? 1u : 0u, qmask);
 	lck_mtx_unlock(&sc_ctl_mtx);
+	return false;
 }
 
-/* Discover unused DMA4/DMA5 and free LM blend stage across active dual-LM panel split. */
+/* Discover unused DP-disjoint SSPPs (VIG2, VIG3, DMA4, DMA5) and free LM blend stages
+ * across the active panel mixers. Strictly excludes DMA0..DMA3 + CTL1 owned by WujiDp. */
 static void
-sc_cursor_discover(uint32_t w, uint32_t h)
+sc_ml_and_cursor_discover(uint32_t w, uint32_t h)
 {
 	memset(&sc.cur, 0, sizeof(sc.cur));
+	memset(&sc.ml, 0, sizeof(sc.ml));
 	if (w < 64u || h < 64u || (w & 1u) != 0u) {
 		return;
 	}
-	/* Ensure DMA4 (bit 4) and DMA5 (bit 5) are completely idle on ALL 6 CTLs. */
-	const uint32_t cur_bits = (1u << dpu_sspp[8].fetch_bit) | (1u << dpu_sspp[9].fetch_bit);
+
+	/* Collect active SSPP fetch/pipe bits across ALL 6 CTLs to guarantee zero collision. */
+	uint32_t busy_fetch = 0u;
 	for (unsigned c = 0u; c < 6u; c++) {
 		const uint32_t base = DPU_CTL(c);
-		if ((dpu_rd(base + CTL_FETCH_ACTIVE) | dpu_rd(base + CTL_PIPE_ACTIVE)) & cur_bits) {
-			return;
-		}
+		busy_fetch |= dpu_rd(base + CTL_FETCH_ACTIVE) | dpu_rd(base + CTL_PIPE_ACTIVE);
 	}
-	sc.cur.side[0].sspp_idx = 8u; /* DMA4 */
-	sc.cur.side[0].src_sel  = 0xc004u;
-	sc.cur.side[1].sspp_idx = 9u; /* DMA5 */
-	sc.cur.side[1].src_sel  = 0xc005u;
-
-	uint32_t left_w = 0u, right_w = 0u;
-	for (unsigned ci = 0u; ci < sc.nctls; ci++) {
-		const uint32_t ctl_id = sc.ctls[ci];
-		const uint32_t lmask = dpu_rd(DPU_CTL(ctl_id) + CTL_LAYER_ACTIVE);
-		for (unsigned m = 0u; m < 8u; m++) {
-			if (!(lmask & (1u << m))) continue;
-			const uint32_t lm_base = DPU_LM(m);
-			const uint32_t op = dpu_rd(lm_base + LM_OP_MODE);
-			const uint32_t out_sz = dpu_rd(lm_base + LM_OUT_SIZE);
-			const uint32_t out_w = out_sz & 0xffffu;
-			const uint32_t out_h = out_sz >> 16;
-			if (out_w == 0u || out_h != h) {
-				return; /* Unexpected mixer height or zero width */
-			}
-			const unsigned side = (op & (1u << 31)) ? 1u : 0u;
-			struct sc_cursor_side *sd = &sc.cur.side[side];
-			if (sd->nlms == 0u) {
-				sd->ctl_id = ctl_id;
-			} else if (sd->ctl_id != ctl_id) {
-				return; /* Split side spans multiple CTLs — unsupported */
-			}
-			if (sd->nlms >= SC_MAX_SIDE_LMS) {
-				return; /* Exceeds supported LM capacity — never silently drop LMs */
-			}
-			sd->lms[sd->nlms++] = (uint8_t)m;
-			sd->lm_flush_mask |= (1u << dpu_lm_flush_bit[m]);
-			if (side == 0u) {
-				if (left_w && left_w != out_w) return;
-				left_w = out_w;
-			} else {
-				if (right_w && right_w != out_w) return;
-				right_w = out_w;
-			}
-		}
-	}
-	/* Strictly verify both left and right LM widths cover the full panel width. */
-	if (sc.cur.side[0].nlms == 0u || sc.cur.side[1].nlms == 0u ||
-	    left_w == 0u || right_w == 0u || left_w + right_w != w) {
-		return;
-	}
-
-	/* Find a blend stage (prefer 6..10, above base desktop pipe) free on every panel LM. */
-	uint32_t chosen_stage = 0xffu;
-	for (uint32_t s = 6u; s < 11u; s++) {
-		bool free_all = true;
-		for (unsigned side = 0u; side < 2u && free_all; side++) {
-			for (unsigned i = 0u; i < sc.cur.side[side].nlms; i++) {
-				const uint32_t lm = DPU_LM(sc.cur.side[side].lms[i]);
-				if (dpu_rd(lm + LM_STAGE_OFF(s) + LM_FG_SRC_SEL) != LM_NO_SOURCE) {
-					free_all = false;
-					break;
-				}
-			}
-		}
-		if (free_all) {
-			chosen_stage = s;
-			break;
-		}
-	}
-	if (chosen_stage == 0xffu) {
-		return;
+	uint32_t boot_sspp_mask = 0u;
+	for (unsigned p = 0u; p < sc.npipes; p++) {
+		boot_sspp_mask |= (1u << sc.pipes[p].sspp);
 	}
 
 	/* Snapshot QoS and CDP_CNTL defaults from the first active panel SSPP pipe. */
@@ -661,15 +1009,204 @@ sc_cursor_discover(uint32_t w, uint32_t h)
 		sc.cur.qos_regs[q] = dpu_rd(ref_sspp + 0x28u + q * 4u);
 	}
 	sc.cur.cdp_cntl = sc.pipes[0].orig_cdp_cntl;
-	sc.cur.panel_w = w;
-	sc.cur.panel_h = h;
-	sc.cur.half_w = left_w;
-	sc.cur.stage = chosen_stage;
-	sc.cur.capable = true;
-	printf("BALDUR DPU: hw cursor capable: DMA4(L %u lm w=%u, ctl%u) + DMA5(R %u lm w=%u, ctl%u) stage=%u\n",
-	       sc.cur.side[0].nlms, left_w, sc.cur.side[0].ctl_id,
-	       sc.cur.side[1].nlms, right_w, sc.cur.side[1].ctl_id,
-	       sc.cur.stage);
+
+	/* Strict WujiDp isolation: internal panel ML/cursor requires CTL_0 only, LM_0+LM_1 (mask 0x3) only,
+	 * and boot pipes strictly in VIG_0/VIG_1 (never CTL_1, LM_2..LM_5, or DMA_0..DMA_3). */
+	if (sc.nctls != 1u || sc.ctls[0] != 0u) {
+		return;
+	}
+	for (unsigned p = 0u; p < sc.npipes; p++) {
+		if (sc.pipes[p].sspp != 0u && sc.pipes[p].sspp != 1u) {
+			return;
+		}
+	}
+
+	/* Discover active panel LMs grouped by left (LM_OP_MODE bit 31 = 0) vs right (bit 31 = 1). */
+	uint32_t left_w = 0u, right_w = 0u;
+	uint8_t left_lms[SC_MAX_SIDE_LMS] = { 0 }, right_lms[SC_MAX_SIDE_LMS] = { 0 };
+	uint8_t nleft = 0u, nright = 0u;
+	uint32_t left_ctl = 0u, right_ctl = 0u;
+	uint8_t left_ctl_idx = 0u;
+	uint32_t left_flush = 0u, right_flush = 0u;
+
+	for (unsigned ci = 0u; ci < sc.nctls; ci++) {
+		const uint32_t ctl_id = sc.ctls[ci];
+		if (ctl_id != 0u) {
+			return; /* Internal panel must own CTL_0 only (CTL_1 is reserved for WujiDp) */
+		}
+		const uint32_t lmask = dpu_rd(DPU_CTL(ctl_id) + CTL_LAYER_ACTIVE);
+		if (lmask != 0x3u) {
+			return; /* Strictly LM_0 + LM_1 only (reject LM_2..LM_5 reserved for WujiDp) */
+		}
+		for (unsigned m = 0u; m < 2u; m++) {
+			if (!(lmask & (1u << m))) continue;
+			const uint32_t lm_base = DPU_LM(m);
+			const uint32_t op = dpu_rd(lm_base + LM_OP_MODE);
+			const uint32_t out_sz = dpu_rd(lm_base + LM_OUT_SIZE);
+			const uint32_t out_w = out_sz & 0xffffu;
+			const uint32_t out_h = out_sz >> 16;
+			if (out_w == 0u || out_h != h) {
+				return;
+			}
+			const bool is_right = (op & (1u << 31)) != 0u;
+			if (!is_right) {
+				if (nleft == 0u) {
+					left_ctl = ctl_id;
+					left_ctl_idx = (uint8_t)ci;
+				} else if (left_ctl != ctl_id) {
+					return;
+				}
+				if (nleft >= SC_MAX_SIDE_LMS) return;
+				if (left_w && left_w != out_w) return;
+				left_w = out_w;
+				left_lms[nleft++] = (uint8_t)m;
+				left_flush |= (1u << dpu_lm_flush_bit[m]);
+			} else {
+				if (nright == 0u) {
+					right_ctl = ctl_id;
+				} else if (right_ctl != ctl_id) {
+					return;
+				}
+				if (nright >= SC_MAX_SIDE_LMS) return;
+				if (right_w && right_w != out_w) return;
+				right_w = out_w;
+				right_lms[nright++] = (uint8_t)m;
+				right_flush |= (1u << dpu_lm_flush_bit[m]);
+			}
+		}
+	}
+	if (nleft == 0u || nright == 0u || left_w == 0u || right_w == 0u || left_w + right_w != w) {
+		return;
+	}
+
+	/* Check whether left + right form a single source-split pair on the same CTL
+	 * (TB323FU live topology: LM0 bit31=0 952px + LM1 bit31=1 952px on CTL0 = 1904px).
+	 * In a source-split pair, both mixers share ONE coordinate space [0, w) so a single
+	 * SSPP (width <= 2560) staged in BOTH mixers renders seamlessly across the x=952 seam. */
+	const bool is_split_pair = (nleft == 1u && nright == 1u && left_ctl == right_ctl && w <= 2560u);
+
+	uint8_t all_lms[SC_MAX_SIDE_LMS] = { 0 };
+	uint8_t nall_lms = 0u;
+	for (unsigned i = 0u; i < nleft && nall_lms < SC_MAX_SIDE_LMS; i++) all_lms[nall_lms++] = left_lms[i];
+	for (unsigned i = 0u; i < nright && nall_lms < SC_MAX_SIDE_LMS; i++) all_lms[nall_lms++] = right_lms[i];
+
+	/* Discover highest occupied base stage (boot pipes) and strictly ascending free stages above it. */
+	uint8_t base_stage = 0u;
+	bool saw_base = false;
+	for (uint32_t s = 0u; s < 11u; s++) {
+		for (unsigned i = 0u; i < nall_lms; i++) {
+			if (dpu_rd(DPU_LM(all_lms[i]) + LM_STAGE_OFF(s) + LM_FG_SRC_SEL) != LM_NO_SOURCE) {
+				base_stage = (uint8_t)s;
+				saw_base = true;
+			}
+		}
+	}
+	const uint32_t first_free = saw_base ? ((uint32_t)base_stage + 1u) : 1u;
+	uint8_t free_stages[SC_MAX_OV_STAGES] = { 0 };
+	uint8_t nfree = 0u;
+	for (uint32_t s = first_free; s < 11u && nfree < SC_MAX_OV_STAGES; s++) {
+		bool free_all = true;
+		for (unsigned i = 0u; i < nall_lms; i++) {
+			if (dpu_rd(DPU_LM(all_lms[i]) + LM_STAGE_OFF(s) + LM_FG_SRC_SEL) != LM_NO_SOURCE) {
+				free_all = false;
+				break;
+			}
+		}
+		if (free_all) {
+			free_stages[nfree++] = (uint8_t)s;
+		}
+	}
+	if (nfree == 0u) {
+		return;
+	}
+
+	/* Configure hardware cursor state (DMA4 for source-split pair; DMA4 + DMA5 for 2-link). */
+	const bool dma4_free = !((busy_fetch & (1u << dpu_sspp[8].fetch_bit)) || (boot_sspp_mask & (1u << 8)));
+	const bool dma5_free = !((busy_fetch & (1u << dpu_sspp[9].fetch_bit)) || (boot_sspp_mask & (1u << 9)));
+	if (dma4_free && (is_split_pair || dma5_free)) {
+		sc.cur.split_pair = is_split_pair;
+		sc.cur.panel_w = w;
+		sc.cur.panel_h = h;
+		sc.cur.half_w = left_w;
+		sc.cur.stage = free_stages[nfree - 1u]; /* highest free overlay stage */
+		if (is_split_pair) {
+			sc.cur.side[0].ctl_id = left_ctl;
+			sc.cur.side[0].nlms = nall_lms;
+			for (unsigned i = 0u; i < nall_lms; i++) sc.cur.side[0].lms[i] = all_lms[i];
+			sc.cur.side[0].sspp_idx = 8u; /* DMA4 */
+			sc.cur.side[0].src_sel = 0xc000u | dpu_sspp[8].src_sel_byte;
+			sc.cur.side[0].lm_flush_mask = left_flush | right_flush;
+			sc.cur.side[1].nlms = 0u;
+		} else {
+			sc.cur.side[0].ctl_id = left_ctl;
+			sc.cur.side[0].nlms = nleft;
+			for (unsigned i = 0u; i < nleft; i++) sc.cur.side[0].lms[i] = left_lms[i];
+			sc.cur.side[0].sspp_idx = 8u; /* DMA4 */
+			sc.cur.side[0].src_sel = 0xc000u | dpu_sspp[8].src_sel_byte;
+			sc.cur.side[0].lm_flush_mask = left_flush;
+			sc.cur.side[1].ctl_id = right_ctl;
+			sc.cur.side[1].nlms = nright;
+			for (unsigned i = 0u; i < nright; i++) sc.cur.side[1].lms[i] = right_lms[i];
+			sc.cur.side[1].sspp_idx = 9u; /* DMA5 */
+			sc.cur.side[1].src_sel = 0xc000u | dpu_sspp[9].src_sel_byte;
+			sc.cur.side[1].lm_flush_mask = right_flush;
+		}
+		sc.cur.capable = true;
+	}
+
+	/* Configure DP-disjoint multi-layer composition pool for source-split panel.
+	 * Candidate SSPPs: VIG2(2), VIG3(3), DMA4(8), DMA5(9). DMA0..DMA3(4..7) are NEVER touched! */
+	if (is_split_pair) {
+		static const uint8_t candidates[SC_MAX_ML_PIPES] = { 2u, 3u, 8u, 9u };
+		sc.ml.split_pair = true;
+		sc.ml.panel_w = w;
+		sc.ml.panel_h = h;
+		sc.ml.ctl_id = left_ctl;
+		sc.ml.ctl_idx = left_ctl_idx;
+		sc.ml.nlms = nall_lms;
+		for (unsigned i = 0u; i < nall_lms; i++) sc.ml.lms[i] = all_lms[i];
+		sc.ml.lm_flush_mask = left_flush | right_flush;
+		sc.ml.base_stage = base_stage;
+		sc.ml.nov_stages = nfree;
+		for (unsigned i = 0u; i < nfree; i++) sc.ml.ov_stages[i] = free_stages[i];
+		sc.ml.cursor_pool_idx = 0xffu;
+
+		for (unsigned c = 0u; c < SC_MAX_ML_PIPES; c++) {
+			const uint8_t idx = candidates[c];
+			if (sc_ml_sspp_is_dp_reserved(idx)) continue;
+			if ((boot_sspp_mask & (1u << idx)) != 0u) continue;
+			if ((busy_fetch & (1u << dpu_sspp[idx].fetch_bit)) != 0u) continue;
+			const uint8_t slot = sc.ml.npool++;
+			sc.ml.hw_pipes[slot] = (struct sc_ml_hw_pipe){
+				.sspp_idx = idx,
+				.ctl_idx = left_ctl_idx,
+				.active = 0u,
+				.pending_off = 0u,
+				.stage = 0xffu,
+				.is_cursor = 0u,
+				.blend_op = 0u,
+				.expected_iova = 0u,
+			};
+			if (idx == 8u) {
+				sc.ml.cursor_pool_idx = slot;
+			}
+		}
+		const uint32_t ov_cap = (sc.ml.npool < sc.ml.nov_stages) ? sc.ml.npool : sc.ml.nov_stages;
+		sc.ml.max_layers = 1u + ov_cap;
+		if (sc.ml.max_layers > BALDUR_DPU_MAX_LAYERS) {
+			sc.ml.max_layers = BALDUR_DPU_MAX_LAYERS;
+		}
+		sc.ml.capable = (sc.ml.max_layers >= 2u);
+	}
+
+	printf("BALDUR DPU: ml+cursor capable: split=%u ctl%u lms=%u(%u+%u=%ux%u) base_st=%u ov_st=%u(%u/%u/%u) "
+	       "max_layers=%u cursor=%u pool=%u (DMA0..3 reserved for WujiDp)\n",
+	       is_split_pair ? 1u : 0u, left_ctl, nall_lms, left_w, right_w, w, h,
+	       base_stage, nfree,
+	       nfree > 0u ? free_stages[0] : 0xffu,
+	       nfree > 1u ? free_stages[1] : 0xffu,
+	       nfree > 2u ? free_stages[2] : 0xffu,
+	       sc.ml.max_layers, sc.cur.capable ? 1u : 0u, sc.ml.npool);
 }
 
 int
@@ -687,6 +1224,30 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	if (!sc.smmu) {
 		printf("BALDUR DPU: scanout SMMU map failed\n");
 		return ENOMEM;
+	}
+
+	/* 1a. Validate RAW unfiltered CTL_0 topology BEFORE FB-address pipe filtering!
+	 *     Reject takeover if ANY CTL != 0 drives DSI INTF_1/2, or if CTL_0 has any
+	 *     non-DSI/INTF_0 bit, LM != 0x3, or ANY active fetch/pipe bit outside
+	 *     {VIG_0, VIG_1} (e.g. DMA_0 in 0x30001 pointing outside the boot FB). */
+	for (unsigned n = 1u; n < 6u; n++) {
+		const uint32_t other_intf = dpu_rd(DPU_CTL(n) + CTL_INTF_ACTIVE);
+		if ((other_intf & ((1u << 1) | (1u << 2))) != 0u) {
+			printf("BALDUR DPU: scanout rejected: non-CTL_0 ctl%u drives DSI intf_act=%08x -> CPU copy\n",
+			       n, other_intf);
+			return ENODEV;
+		}
+	}
+	const uint32_t raw_ctl0_intf  = dpu_rd(DPU_CTL(0) + CTL_INTF_ACTIVE);
+	const uint32_t raw_ctl0_layer = dpu_rd(DPU_CTL(0) + CTL_LAYER_ACTIVE);
+	const uint32_t raw_ctl0_fetch = dpu_rd(DPU_CTL(0) + CTL_FETCH_ACTIVE);
+	const uint32_t raw_ctl0_pipe  = dpu_rd(DPU_CTL(0) + CTL_PIPE_ACTIVE);
+	if (!sc_validate_raw_ctl0_topology(raw_ctl0_intf, raw_ctl0_layer,
+	                                   raw_ctl0_fetch, raw_ctl0_pipe)) {
+		printf("BALDUR DPU: scanout rejected by raw CTL_0 topology "
+		       "(intf_act=%08x lm_act=%08x fetch=%08x pipe=%08x) -> CPU copy\n",
+		       raw_ctl0_intf, raw_ctl0_layer, raw_ctl0_fetch, raw_ctl0_pipe);
+		return ENODEV;
 	}
 
 	/* 1. Discover active CTL(s) driving DSI0 (INTF_1) and/or DSI1 (INTF_2). */
@@ -758,6 +1319,33 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	if (sc.nctls == 0u || sc.npipes == 0u) {
 		printf("BALDUR DPU: scanout: no active DSI CTL/pipe reading fb %#llx\n",
 		       (unsigned long long)fb_pa);
+		return ENODEV;
+	}
+
+	/* 1b. Strict WujiDp topology isolation gate: verify CTL_0 only, LM_0+LM_1 (0x3) only,
+	 *     pure DSI INTF (1 or 2, never INTF_0), and boot pipes strictly VIG_0/VIG_1. */
+	struct baldur_dpu_topo_info topo = {};
+	topo.nctls = sc.nctls;
+	for (unsigned c = 0u; c < sc.nctls && c < SC_MAX_CTLS; c++) {
+		topo.ctls[c] = sc.ctls[c];
+	}
+	topo.ctl_intf_active = raw_ctl0_intf;
+	topo.ctl_layer_active = raw_ctl0_layer;
+	topo.ctl_fetch_active = raw_ctl0_fetch;
+	topo.ctl_pipe_active = raw_ctl0_pipe;
+	topo.intf = sc.intf;
+	topo.npipes = sc.npipes;
+	for (unsigned p = 0u; p < sc.npipes && p < SC_MAX_PIPES; p++) {
+		topo.pipe_sspp[p] = sc.pipes[p].sspp;
+	}
+	if (!sc_validate_panel_topology(&topo)) {
+		printf("BALDUR DPU: scanout rejected by WujiDp topology isolation "
+		       "(nctls=%u ctl0=%u intf_act=%08x lm_act=%08x fetch=%08x pipe=%08x intf=%u npipes=%u sspp0=%u sspp1=%u) -> CPU copy\n",
+		       topo.nctls, topo.ctls[0], topo.ctl_intf_active, topo.ctl_layer_active,
+		       topo.ctl_fetch_active, topo.ctl_pipe_active,
+		       topo.intf, topo.npipes,
+		       topo.npipes > 0u ? topo.pipe_sspp[0] : 0xffu,
+		       topo.npipes > 1u ? topo.pipe_sspp[1] : 0xffu);
 		return ENODEV;
 	}
 
@@ -900,6 +1488,8 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 		return EINVAL;
 	}
 	sc.tnext = (unsigned)sc.tables.table_pages;
+	sc.panel_lo = lo;
+	sc.panel_hi = hi;
 	clean_dcache64((addr64_t)sc.tpa, SC_TABLE_PAGES * 0x1000u, TRUE);
 	sc.mmio.mapping = (volatile unsigned char *)sc.smmu;
 	sc.mmio.bytes = SC_SMMU_BYTES;
@@ -970,28 +1560,39 @@ baldur_dpu_scanout_init(uint64_t fb_pa, uint64_t fb_bytes, uint32_t w, uint32_t 
 	sc.on_panel = true;
 	sc.panel_confirmed = true;
 	sc.last_ubwc = false;
-	sc_cursor_discover(w, h);
+	sc.direct_ml_mode = false;
+	sc_ml_and_cursor_discover(w, h);
 	__atomic_store_n(&sc.ready, true, __ATOMIC_RELEASE);
-	printf("BALDUR DPU: scanout READY on bank %u (%u rects, %u ctls, cursor=%u)\n",
-	       sc.bank, sc.npipes, sc.nctls, sc.cur.capable ? 1u : 0u);
+	/* Keep baldur_dpu_ml_state == 0 until BaldurDpuPresent explicitly enables direct ML mode
+	 * (baldur-dpu-layers>=2, baldur-fullframe==0, baldur-rotate==0). */
+	__atomic_store_n(&baldur_dpu_ml_state, 0u, __ATOMIC_RELEASE);
+	printf("BALDUR DPU: scanout READY on bank %u (%u rects, %u ctls, layers=%u, cursor=%u)\n",
+	       sc.bank, sc.npipes, sc.nctls, sc.ml.max_layers ? sc.ml.max_layers : 1u,
+	       sc.cur.capable ? 1u : 0u);
 	return 0;
 }
 
 uint32_t
 baldur_dpu_map(const uint64_t *pages, uint32_t npages)
 {
-	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || !pages || npages == 0u ||
-	    npages > SC_SLOT_BYTES / 0x1000u) {
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    !pages || npages == 0u || npages > SC_SLOT_BYTES / 0x1000u) {
 		return 0;
 	}
 	lck_mtx_lock(&sc_pt_mtx);
+	if (__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&sc_pt_mtx);
+		return 0;
+	}
 	for (unsigned i = 0; i < SC_DESKTOP_SLOTS; i++) {
 		struct sc_slot_info *sl = &sc.slots[i];
-		if (sl->used || sl->quarantined) {
+		if (sl->used || sl->quarantined || sl->owner != SC_SLOT_FREE || sl->pinned_count != 0u) {
 			continue;
 		}
 		const uint32_t iova = SC_SLOT_BASE + i * SC_SLOT_BYTES;
 		sl->used = true;
+		sl->owner = SC_SLOT_LEGACY;
 		sl->base = iova;
 		sl->npages = npages;
 		sl->valid_bytes = (uint64_t)npages * 0x1000ull;
@@ -999,6 +1600,7 @@ baldur_dpu_map(const uint64_t *pages, uint32_t npages)
 		if (!sc_map_locked(iova, pages, npages)) {
 			const bool cleaned = sc_unmap_locked(iova, npages);
 			sl->used = false;
+			sl->owner = SC_SLOT_FREE;
 			sl->npages = 0u;
 			sl->valid_bytes = 0u;
 			if (!cleaned) {
@@ -1037,7 +1639,8 @@ baldur_dpu_unmap(uint32_t iova, uint32_t npages)
 {
 	if (!sc.smmu || !sc.tva || npages == 0u || iova < SC_SLOT_BASE ||
 	    iova >= SC_SLOT_BASE + SC_DESKTOP_SLOTS * SC_SLOT_BYTES ||
-	    ((iova - SC_SLOT_BASE) % SC_SLOT_BYTES) != 0u) {
+	    ((iova - SC_SLOT_BASE) % SC_SLOT_BYTES) != 0u ||
+	    __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE)) {
 		return false;
 	}
 	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) && !sc.panel_confirmed) {
@@ -1047,7 +1650,8 @@ baldur_dpu_unmap(uint32_t iova, uint32_t npages)
 	const unsigned idx = (iova - SC_SLOT_BASE) / SC_SLOT_BYTES;
 	lck_mtx_lock(&sc_pt_mtx);
 	struct sc_slot_info *sl = &sc.slots[idx];
-	if (!sl->used || sl->quarantined || sl->base != iova || sl->npages != npages) {
+	if (!sl->used || sl->quarantined || sl->owner != SC_SLOT_LEGACY ||
+	    sl->pinned_count != 0u || sl->base != iova || sl->npages != npages) {
 		lck_mtx_unlock(&sc_pt_mtx);
 		return false;
 	}
@@ -1058,6 +1662,7 @@ baldur_dpu_unmap(uint32_t iova, uint32_t npages)
 		return false;
 	}
 	sl->used = false;
+	sl->owner = SC_SLOT_FREE;
 	sl->npages = 0u;
 	sl->valid_bytes = 0u;
 	sl->generation++;
@@ -1068,20 +1673,39 @@ baldur_dpu_unmap(uint32_t iova, uint32_t npages)
 bool
 baldur_dpu_show(uint32_t addr, uint32_t stride)
 {
-	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || addr < SC_SLOT_BASE ||
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    addr < SC_SLOT_BASE ||
 	    addr >= SC_SLOT_BASE + SC_DESKTOP_SLOTS * SC_SLOT_BYTES ||
 	    stride < 4u || stride >= 0x10000u) {
 		return false;
 	}
+	const unsigned slot_idx = (addr - SC_SLOT_BASE) / SC_SLOT_BYTES;
+	const uint32_t slot_bit = 1u << slot_idx;
 	lck_mtx_lock(&sc_ctl_mtx);
-	if (!sc_flush_idle()) {
+	if (__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    sc.legacy_pending_mask != 0u || !sc_flush_idle()) {
 		lck_mtx_unlock(&sc_ctl_mtx);
 		return false;
 	}
+	lck_mtx_lock(&sc_pt_mtx);
+	struct sc_slot_info *sl = &sc.slots[slot_idx];
+	if (!sl->used || sl->quarantined || sl->owner != SC_SLOT_LEGACY ||
+	    addr < sl->base || (uint64_t)(addr - sl->base) >= sl->valid_bytes) {
+		lck_mtx_unlock(&sc_pt_mtx);
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return false;
+	}
+	sl->pinned_count++;
+	lck_mtx_unlock(&sc_pt_mtx);
+
 	uint32_t addrs[SC_MAX_PIPES];
 	for (unsigned p = 0; p < sc.npipes; p++) {
 		addrs[p] = sc_pipe_addr(p, addr, stride);
 		if (!addrs[p]) {
+			lck_mtx_lock(&sc_pt_mtx);
+			sc_slot_unpin_mask_locked(slot_bit);
+			lck_mtx_unlock(&sc_pt_mtx);
 			lck_mtx_unlock(&sc_ctl_mtx);
 			return false;
 		}
@@ -1103,6 +1727,7 @@ baldur_dpu_show(uint32_t addr, uint32_t stride)
 	}
 	sc.last_ubwc = false;
 	sc_last_stride = stride;
+	sc.legacy_pending_mask = slot_bit;
 	sc_commit();
 	sc.on_panel = false;
 	sc.panel_confirmed = false;
@@ -1127,14 +1752,10 @@ baldur_dpu_show_ubwc(uint32_t pixel_iova, uint32_t pixel_stride,
 bool
 baldur_dpu_panel(void)
 {
-	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || sc.on_panel) {
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || (sc.on_panel && sc.panel_confirmed)) {
 		return true;
 	}
-	if (!sc_flush_idle()) {
-		return false;
-	}
-	sc_restore_panel_pipes();
-	return true;
+	return sc_restore_panel_pipes();
 }
 
 static bool
@@ -1164,12 +1785,43 @@ sc_pipes_at(uint32_t addr)
 static bool
 sc_confirm_panel_latched(void)
 {
-	sc_restore_panel_pipes();
+	if (sc_restore_panel_pipes()) {
+		return true;
+	}
 	for (unsigned step = 0; step < 240u; step++) {
-		if (sc_pipes_at(0u)) {
+		lck_mtx_lock(&sc_ctl_mtx);
+		bool fl_busy = false;
+		for (unsigned c = 0u; c < sc.nctls; c++) {
+			const uint32_t mask = sc.ctl_flush[c] | sc.ml.pending_flush[c];
+			if ((dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & mask) != 0u) {
+				fl_busy = true;
+				break;
+			}
+		}
+		const bool idle = !fl_busy && sc_pipes_at(0u) && sc_ml_pipes_fetch_idle_locked();
+		if (idle) {
+			for (unsigned k = 0u; k < sc.ml.npool; k++) {
+				sc.ml.hw_pipes[k].active = 0u;
+				sc.ml.hw_pipes[k].pending_off = 0u;
+				sc.ml.hw_pipes[k].stage = 0xffu;
+				sc.ml.hw_pipes[k].is_cursor = 0u;
+				sc.ml.hw_pipes[k].blend_op = 0u;
+				sc.ml.hw_pipes[k].expected_iova = 0u;
+			}
+			sc.ml.pending_active = false;
+			sc.ml.pending_gen = 0u;
+			sc.ml.latched_gen = 0u;
+			sc.ml.gen++;
+			if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+			sc.ml.pending_flush[0] = 0u;
+			sc.ml.pending_flush[1] = 0u;
+			sc.ml.cur_active_layers = 0u;
+			sc.on_panel = true;
 			sc.panel_confirmed = true;
+			lck_mtx_unlock(&sc_ctl_mtx);
 			return true;
 		}
+		lck_mtx_unlock(&sc_ctl_mtx);
 		delay(step < 40u ? 50 : 250);
 	}
 	sc.panel_confirmed = false;
@@ -1207,8 +1859,22 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			       fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u),
 			       sc_rd(sc.cb_off + 0x68u), (unsigned long long)sc.shows);
 			sc_wr(sc.cb_off + 0x58u, fsr);
+			lck_mtx_lock(&sc_ctl_mtx);
+			sc.ml.faulted = true;
+			sc.ml.pending_active = false;
+			sc.ml.pending_gen = 0u;
+			sc.ml.latched_gen = 0u;
+			sc.ml.gen++;
+			if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+			lck_mtx_lock(&sc_pt_mtx);
+			sc_slot_quarantine_mask_locked(sc.legacy_shown_mask | sc.legacy_pending_mask |
+			                               sc.ml.shown_slot_mask | sc.ml.pending_slot_mask);
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
 			(void)sc_confirm_panel_latched();
 			__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&sc.direct_ml_mode, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&baldur_dpu_ml_state, 0u, __ATOMIC_RELEASE);
 			return false;
 		}
 		if (sc_pipes_at(addr)) {
@@ -1223,9 +1889,21 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 			if (us > sc.latch_max_us) {
 				sc.latch_max_us = us;
 			}
+			lck_mtx_lock(&sc_ctl_mtx);
+			lck_mtx_lock(&sc_pt_mtx);
 			if (addr == 0u) {
+				sc_slot_unpin_mask_locked(sc.legacy_shown_mask);
+				sc_slot_unpin_mask_locked(sc.legacy_pending_mask);
+				sc.legacy_shown_mask = 0u;
+				sc.legacy_pending_mask = 0u;
 				sc.panel_confirmed = true;
+			} else {
+				sc_slot_unpin_mask_locked(sc.legacy_shown_mask);
+				sc.legacy_shown_mask = sc.legacy_pending_mask;
+				sc.legacy_pending_mask = 0u;
 			}
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
 			return true;
 		}
 		const uint64_t now = mach_absolute_time();
@@ -1285,8 +1963,15 @@ baldur_dpu_wait(uint32_t addr, uint32_t limit_ms)
 	}
 	if (addr != 0u && sc.shows <= 2u) {
 		printf("BALDUR DPU: first flip did not latch -> scanout off\n");
+		lck_mtx_lock(&sc_ctl_mtx);
+		lck_mtx_lock(&sc_pt_mtx);
+		sc_slot_quarantine_mask_locked(sc.legacy_shown_mask | sc.legacy_pending_mask);
+		lck_mtx_unlock(&sc_pt_mtx);
+		lck_mtx_unlock(&sc_ctl_mtx);
 		(void)sc_confirm_panel_latched();
 		__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&sc.direct_ml_mode, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&baldur_dpu_ml_state, 0u, __ATOMIC_RELEASE);
 	}
 	return false;
 }
@@ -1307,10 +1992,23 @@ bool
 baldur_dpu_confirm_panel(void)
 {
 	if (!sc.smmu || !sc.npipes) return true;
-	if (!sc.panel_confirmed && sc_pipes_at(0u)) {
-		sc.panel_confirmed = true;
+	lck_mtx_lock(&sc_ctl_mtx);
+	if (!sc.panel_confirmed) {
+		bool fl_busy = false;
+		for (unsigned c = 0u; c < sc.nctls; c++) {
+			const uint32_t mask = sc.ctl_flush[c] | sc.ml.pending_flush[c];
+			if ((dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & mask) != 0u) {
+				fl_busy = true;
+				break;
+			}
+		}
+		if (!fl_busy && sc_pipes_at(0u) && sc_ml_pipes_fetch_idle_locked()) {
+			sc.panel_confirmed = true;
+		}
 	}
-	return sc.panel_confirmed;
+	const bool confirmed = sc.panel_confirmed;
+	lck_mtx_unlock(&sc_ctl_mtx);
+	return confirmed;
 }
 
 bool
@@ -1450,7 +2148,10 @@ baldur_dpu_cursor_capable(void)
 uint32_t
 baldur_dpu_cursor_map(const uint64_t *pages, uint32_t npages, uint64_t valid_bytes)
 {
-	if (!baldur_dpu_cursor_capable() || !pages || npages == 0u || npages > SC_CURSOR_MAX_PGS ||
+	/* Strictly mutually exclusive with direct ML mode (which owns DMA4 for overlays/cursor). */
+	if (!baldur_dpu_cursor_capable() ||
+	    __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    !pages || npages == 0u || npages > SC_CURSOR_MAX_PGS ||
 	    valid_bytes == 0u || valid_bytes > (uint64_t)npages * 0x1000ull) {
 		return 0u;
 	}
@@ -1461,11 +2162,12 @@ baldur_dpu_cursor_map(const uint64_t *pages, uint32_t npages, uint64_t valid_byt
 	}
 	lck_mtx_lock(&sc_pt_mtx);
 	struct sc_slot_info *sl = &sc.slots[SC_CURSOR_SLOT];
-	if (sl->used || sl->quarantined) {
+	if (sl->used || sl->quarantined || sl->owner != SC_SLOT_FREE || sl->pinned_count != 0u) {
 		lck_mtx_unlock(&sc_pt_mtx);
 		return 0u;
 	}
 	sl->used = true;
+	sl->owner = SC_SLOT_CURSOR;
 	sl->base = SC_CURSOR_IOVA;
 	sl->npages = npages;
 	sl->valid_bytes = valid_bytes;
@@ -1473,6 +2175,7 @@ baldur_dpu_cursor_map(const uint64_t *pages, uint32_t npages, uint64_t valid_byt
 	if (!sc_map_locked(SC_CURSOR_IOVA, pages, npages)) {
 		const bool cleaned = sc_unmap_locked(SC_CURSOR_IOVA, npages);
 		sl->used = false;
+		sl->owner = SC_SLOT_FREE;
 		sl->npages = 0u;
 		sl->valid_bytes = 0u;
 		if (!cleaned) {
@@ -1505,7 +2208,8 @@ baldur_dpu_cursor_unmap(uint32_t npages)
 	lck_mtx_lock(&sc_pt_mtx);
 	struct sc_slot_info *sl = &sc.slots[SC_CURSOR_SLOT];
 	const uint32_t pgs = npages ? npages : sl->npages;
-	if (!sl->used || sl->quarantined || sl->npages != pgs || pgs == 0u) {
+	if (!sl->used || sl->quarantined || sl->owner != SC_SLOT_CURSOR ||
+	    sl->pinned_count != 0u || sl->npages != pgs || pgs == 0u) {
 		lck_mtx_unlock(&sc_pt_mtx);
 		return false;
 	}
@@ -1515,6 +2219,7 @@ baldur_dpu_cursor_unmap(uint32_t npages)
 		return false;
 	}
 	sl->used = false;
+	sl->owner = SC_SLOT_FREE;
 	sl->npages = 0u;
 	sl->valid_bytes = 0u;
 	sl->generation++;
@@ -1546,6 +2251,10 @@ baldur_dpu_cursor_hide(void)
 		sc.cur.side[0].active = 0u;
 		sc.cur.side[1].active = 0u;
 		sc.cur.hides++;
+	} else {
+		lck_mtx_lock(&sc_pt_mtx);
+		sc_slot_quarantine_mask_locked(1u << SC_CURSOR_SLOT);
+		lck_mtx_unlock(&sc_pt_mtx);
 	}
 	lck_mtx_unlock(&sc_ctl_mtx);
 	return idle;
@@ -1555,7 +2264,9 @@ bool
 baldur_dpu_cursor_set(uint32_t iova, uint32_t stride, uint32_t surf_w, uint32_t surf_h,
                       int32_t panel_x, int32_t panel_y, uint32_t w, uint32_t h)
 {
-	if (!baldur_dpu_cursor_capable() || !sc.cur.mapped || iova != SC_CURSOR_IOVA ||
+	if (!baldur_dpu_cursor_capable() ||
+	    __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    !sc.cur.mapped || iova != SC_CURSOR_IOVA ||
 	    surf_w == 0u || surf_h == 0u || surf_w > SC_CURSOR_MAX_DIM || surf_h > SC_CURSOR_MAX_DIM ||
 	    w == 0u || h == 0u || w > surf_w || h > surf_h ||
 	    stride < surf_w * 4u || (stride & 3u) != 0u || stride >= 0x10000u ||
@@ -1583,32 +2294,45 @@ baldur_dpu_cursor_set(uint32_t iova, uint32_t stride, uint32_t surf_w, uint32_t 
 	const uint16_t sh = (uint16_t)(b - t);
 	const uint16_t sy = (uint16_t)(t - raw_t);
 	const uint16_t oy = (uint16_t)t;
-	if (l < seam) {
-		const int64_t lr = r < seam ? r : seam;
+	if (sc.cur.split_pair) {
+		/* Source-split dual-LM pair (LM0 bit31=0 + LM1 bit31=1): one shared [0, panel_w)
+		 * coordinate space driven by DMA4 across both mixers. */
 		plan[0].want = true;
 		plan[0].sx = (uint16_t)(l - raw_l);
 		plan[0].sy = sy;
 		plan[0].ox = (uint16_t)l;
 		plan[0].oy = oy;
-		plan[0].sw = (uint16_t)(lr - l);
+		plan[0].sw = (uint16_t)(r - l);
 		plan[0].sh = sh;
-	}
-	if (r > seam) {
-		const int64_t rl = l > seam ? l : seam;
-		plan[1].want = true;
-		plan[1].sx = (uint16_t)(rl - raw_l);
-		plan[1].sy = sy;
-		plan[1].ox = (uint16_t)(rl - seam);
-		plan[1].oy = oy;
-		plan[1].sw = (uint16_t)(r - rl);
-		plan[1].sh = sh;
+	} else {
+		if (l < seam) {
+			const int64_t lr = r < seam ? r : seam;
+			plan[0].want = true;
+			plan[0].sx = (uint16_t)(l - raw_l);
+			plan[0].sy = sy;
+			plan[0].ox = (uint16_t)l;
+			plan[0].oy = oy;
+			plan[0].sw = (uint16_t)(lr - l);
+			plan[0].sh = sh;
+		}
+		if (r > seam) {
+			const int64_t rl = l > seam ? l : seam;
+			plan[1].want = true;
+			plan[1].sx = (uint16_t)(rl - raw_l);
+			plan[1].sy = sy;
+			plan[1].ox = (uint16_t)(rl - seam);
+			plan[1].oy = oy;
+			plan[1].sw = (uint16_t)(r - rl);
+			plan[1].sh = sh;
+		}
 	}
 
 	lck_mtx_lock(&sc_ctl_mtx);
 	uint32_t side_flush[2] = { 0u, 0u };
 	uint32_t deactivate_flush[2] = { 0u, 0u };
 	const uint32_t st_off = LM_STAGE_OFF(sc.cur.stage);
-	for (unsigned s = 0u; s < 2u; s++) {
+	const unsigned nsides = sc.cur.split_pair ? 1u : 2u;
+	for (unsigned s = 0u; s < nsides; s++) {
 		struct sc_cursor_side *sd = &sc.cur.side[s];
 		const uint32_t ctl = DPU_CTL(sd->ctl_id);
 		const uint32_t sspp_base = DPU_MDP + dpu_sspp[sd->sspp_idx].base;
@@ -1691,6 +2415,644 @@ baldur_dpu_cursor_set(uint32_t iova, uint32_t stride, uint32_t surf_w, uint32_t 
 	sc.cur.sets++;
 	lck_mtx_unlock(&sc_ctl_mtx);
 	return true;
+}
+
+/* ---------------- DPU v13.0 Multi-Layer Hardware Composition & Slot Mapper ---------------- */
+
+bool
+baldur_dpu_set_direct_mode(bool enable)
+{
+	if (enable) {
+		if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || !sc.ml.capable) {
+			return false;
+		}
+		/* Standalone cursor API and direct ML mode are strictly mutually exclusive. */
+		if (sc.cur.mapped || sc.cur.side[0].active || sc.cur.side[1].active) {
+			if (!baldur_dpu_cursor_unmap(sc.cur.mapped_pages)) {
+				return false;
+			}
+		}
+		lck_mtx_lock(&sc_ctl_mtx);
+		lck_mtx_lock(&sc_pt_mtx);
+		if (sc.legacy_shown_mask != 0u || sc.legacy_pending_mask != 0u) {
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+		__atomic_store_n(&sc.direct_ml_mode, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&baldur_dpu_ml_state, (1u << 31) | 2u, __ATOMIC_RELEASE);
+		lck_mtx_unlock(&sc_pt_mtx);
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return true;
+	}
+	lck_mtx_lock(&sc_ctl_mtx);
+	lck_mtx_lock(&sc_pt_mtx);
+	__atomic_store_n(&baldur_dpu_ml_state, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&sc.direct_ml_mode, false, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&sc_pt_mtx);
+	lck_mtx_unlock(&sc_ctl_mtx);
+	return true;
+}
+
+bool
+baldur_dpu_direct_mode_active(void)
+{
+	return __atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) &&
+	       __atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE);
+}
+
+/* Display-owned slot-addressed SMMU mapper exported to NativeLegacyDisplay::directSlot().
+ * Strictly enforces BALDUR_DPU_ML_SLOT_MASK (slots 0..6, 8..11; never touches
+ * slot 7 SC_CURSOR_IOVA or >=12 WB), rejects pinned/quarantined/legacy-owned slots,
+ * and preserves arm_vm_dp_low identity range. */
+uint32_t
+baldur_dpu_ml_map(unsigned slot, const uint64_t *pages, unsigned count)
+{
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    !pages || count == 0u ||
+	    count > SC_SLOT_BYTES / 0x1000u || slot >= SC_SLOTS ||
+	    ((BALDUR_DPU_ML_SLOT_MASK & (1u << slot)) == 0u)) {
+		return 0u;
+	}
+	const uint32_t iova = SC_SLOT_BASE + slot * SC_SLOT_BYTES;
+	lck_mtx_lock(&sc_pt_mtx);
+	if (!__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&sc_pt_mtx);
+		return 0u;
+	}
+	struct sc_slot_info *sl = &sc.slots[slot];
+	/* Reject quarantined slots, slots still pinned by any active/pending DPU pipe,
+	 * or slots owned by legacy/cursor allocators! */
+	if (sl->quarantined || sl->pinned_count != 0u ||
+	    (sl->used && sl->owner != SC_SLOT_ML)) {
+		sc.map_failures++;
+		lck_mtx_unlock(&sc_pt_mtx);
+		return 0u;
+	}
+	if (sl->used && sl->npages > 0u) {
+		if (!sc_unmap_locked(iova, sl->npages)) {
+			sl->quarantined = true;
+			sc.map_failures++;
+			lck_mtx_unlock(&sc_pt_mtx);
+			return 0u;
+		}
+		sl->used = false;
+		sl->owner = SC_SLOT_FREE;
+		sl->npages = 0u;
+		sl->valid_bytes = 0u;
+		sl->generation++;
+	}
+	sl->used = true;
+	sl->owner = SC_SLOT_ML;
+	sl->base = iova;
+	sl->npages = count;
+	sl->valid_bytes = (uint64_t)count * 0x1000ull;
+	sl->generation++;
+	if (!sc_map_locked(iova, pages, count)) {
+		const bool cleaned = sc_unmap_locked(iova, count);
+		sl->used = false;
+		sl->owner = SC_SLOT_FREE;
+		sl->npages = 0u;
+		sl->valid_bytes = 0u;
+		if (!cleaned) {
+			sl->quarantined = true;
+		}
+		sc.map_failures++;
+		lck_mtx_unlock(&sc_pt_mtx);
+		return 0u;
+	}
+	sc.maps++;
+	lck_mtx_unlock(&sc_pt_mtx);
+	return iova;
+}
+
+bool
+baldur_dpu_slot_valid_iova(uint32_t iova, uint64_t needed_bytes)
+{
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || needed_bytes == 0u ||
+	    iova < SC_SLOT_BASE || iova >= SC_SLOT_BASE + SC_SLOTS * SC_SLOT_BYTES) {
+		return false;
+	}
+	const unsigned idx = (iova - SC_SLOT_BASE) / SC_SLOT_BYTES;
+	/* Strictly enforce BALDUR_DPU_ML_SLOT_MASK (0x0f7f): reject slot 7 (cursor) in ML! */
+	if (idx >= SC_SLOTS || ((BALDUR_DPU_ML_SLOT_MASK & (1u << idx)) == 0u)) {
+		return false;
+	}
+	lck_mtx_lock(&sc_pt_mtx);
+	const struct sc_slot_info *sl = &sc.slots[idx];
+	const uint64_t off = (uint64_t)(iova - sl->base);
+	const bool ok = sl->used && !sl->quarantined && sl->owner == SC_SLOT_ML &&
+	                sl->npages > 0u && iova >= sl->base && off < sl->valid_bytes &&
+	                needed_bytes <= sl->valid_bytes - off;
+	lck_mtx_unlock(&sc_pt_mtx);
+	return ok;
+}
+
+uint32_t
+baldur_dpu_quarantined_slot_mask(void)
+{
+	uint32_t mask = 0u;
+	lck_mtx_lock(&sc_pt_mtx);
+	for (unsigned i = 0u; i < SC_SLOTS; i++) {
+		if (sc.slots[i].quarantined) {
+			mask |= (1u << i);
+		}
+	}
+	lck_mtx_unlock(&sc_pt_mtx);
+	return mask;
+}
+
+static void
+sc_ml_build_caps(struct baldur_dpu_ml_caps *caps)
+{
+	memset(caps, 0, sizeof(*caps));
+	caps->panel_w = sc.ml.panel_w;
+	caps->panel_h = sc.ml.panel_h;
+	caps->max_layers = sc.ml.max_layers;
+	caps->nov_stages = sc.ml.nov_stages;
+	for (uint8_t i = 0u; i < sc.ml.nov_stages && i < SC_MAX_OV_STAGES; i++) {
+		caps->ov_stages[i] = sc.ml.ov_stages[i];
+	}
+	caps->npool = sc.ml.npool;
+	for (uint8_t k = 0u; k < sc.ml.npool && k < SC_MAX_ML_PIPES; k++) {
+		caps->pool_sspp[k] = sc.ml.hw_pipes[k].sspp_idx;
+	}
+	caps->cursor_pool_idx = sc.ml.cursor_pool_idx;
+}
+
+/* Caller MUST hold sc_ctl_mtx. */
+static bool
+sc_ml_detach_all_locked(uint32_t extra_ctl_flush[SC_MAX_CTLS])
+{
+	if (!sc.ml.capable || !dpu_va) {
+		return false;
+	}
+	bool detached = false;
+	const uint32_t ctl = DPU_CTL(sc.ml.ctl_id);
+	uint32_t flush = 0u;
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		if (!hp->active && !hp->pending_off) continue;
+		if (hp->stage < 11u) {
+			const uint32_t st_off = LM_STAGE_OFF(hp->stage);
+			for (uint8_t m = 0u; m < sc.ml.nlms; m++) {
+				const uint32_t lm = DPU_LM(sc.ml.lms[m]) + st_off;
+				dpu_wr(lm + LM_FG_SRC_SEL, LM_NO_SOURCE);
+				dpu_wr(lm + LM_BLEND_OP, 0u);
+				dpu_wr(lm + LM_CONST_ALPHA, 0u);
+			}
+		}
+		const uint32_t fbit = 1u << dpu_sspp[hp->sspp_idx].fetch_bit;
+		dpu_wr(ctl + CTL_FETCH_ACTIVE, dpu_rd(ctl + CTL_FETCH_ACTIVE) & ~fbit);
+		dpu_wr(ctl + CTL_PIPE_ACTIVE, dpu_rd(ctl + CTL_PIPE_ACTIVE) & ~fbit);
+		flush |= (1u << dpu_sspp[hp->sspp_idx].flush_bit) | sc.ml.lm_flush_mask | CTL_ACTIVE_BIT;
+		if (hp->is_cursor) {
+			sc.cur.hides++;
+		}
+		hp->pending_off = 1u;
+		detached = true;
+	}
+	if (detached && extra_ctl_flush && sc.ml.ctl_idx < SC_MAX_CTLS) {
+		extra_ctl_flush[sc.ml.ctl_idx] |= flush;
+	}
+	return detached;
+}
+
+bool
+baldur_dpu_ml_capable(void)
+{
+	return __atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) && sc.ml.capable;
+}
+
+uint32_t
+baldur_dpu_ml_max_layers(void)
+{
+	return baldur_dpu_ml_capable() ? sc.ml.max_layers : 1u;
+}
+
+bool
+baldur_dpu_ml_can_scanout(const struct baldur_dpu_ml_layer *layers, uint32_t count,
+                          uint32_t background_argb, bool allow_cursor)
+{
+	if (!baldur_dpu_ml_capable()) {
+		return false;
+	}
+	struct baldur_dpu_ml_caps caps;
+	struct baldur_dpu_ml_assignment plan;
+	sc_ml_build_caps(&caps);
+	return sc_ml_plan_frame(&caps, layers, count, background_argb, allow_cursor, &plan);
+}
+
+bool
+baldur_dpu_ml_present(const struct baldur_dpu_ml_layer *layers, uint32_t count,
+                      uint32_t background_argb, bool fast_flip, bool allow_cursor)
+{
+	if (!baldur_dpu_ml_capable() ||
+	    !__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    !layers || count == 0u || count > BALDUR_DPU_MAX_LAYERS) {
+		return false;
+	}
+	struct baldur_dpu_ml_caps caps;
+	struct baldur_dpu_ml_assignment plan;
+	sc_ml_build_caps(&caps);
+	if (!sc_ml_plan_frame(&caps, layers, count, background_argb, allow_cursor, &plan)) {
+		return false;
+	}
+
+	lck_mtx_lock(&sc_ctl_mtx);
+	/* Reject if standalone cursor API still owns DMA4, if an SMMU fault occurred,
+	 * if a previous ML commit has not yet confirmed latch, or if any CTL flush is still busy. */
+	if (!__atomic_load_n(&sc.direct_ml_mode, __ATOMIC_ACQUIRE) ||
+	    sc.ml.faulted ||
+	    sc.cur.side[0].active || sc.cur.side[1].active ||
+	    sc.ml.pending_active || !sc_flush_idle()) {
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return false;
+	}
+
+	/* Atomically validate AND pin every active layer's SMMU slot & generation under
+	 * sc_pt_mtx BEFORE touching any DPU register (prevents concurrent unmap/reuse and
+	 * enforces BALDUR_DPU_ML_SLOT_MASK = 0x0f7f, strictly rejecting slot 7 cursor!). */
+	uint32_t new_slot_mask = 0u;
+	uint32_t new_slot_gen[SC_SLOTS] = { 0u };
+	lck_mtx_lock(&sc_pt_mtx);
+	for (uint32_t l = 0u; l < count; l++) {
+		if (!layers[l].active) continue;
+		const uint64_t rows = (uint64_t)layers[l].sy + (uint64_t)layers[l].sh;
+		const uint64_t need = rows * (uint64_t)layers[l].stride;
+		if ((layers[l].iova & 3u) != 0u || need == 0u) {
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+		const bool boot_fb_ok = (l == 0u && plan.active_count == 1u &&
+		                         sc.panel_hi > sc.panel_lo &&
+		                         (uint64_t)layers[l].iova >= sc.panel_lo &&
+		                         (uint64_t)layers[l].iova < sc.panel_hi &&
+		                         need <= sc.panel_hi - (uint64_t)layers[l].iova);
+		if (boot_fb_ok) {
+			continue;
+		}
+		if (layers[l].iova < SC_SLOT_BASE ||
+		    layers[l].iova >= SC_SLOT_BASE + SC_SLOTS * SC_SLOT_BYTES) {
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+		const unsigned idx = (layers[l].iova - SC_SLOT_BASE) / SC_SLOT_BYTES;
+		if (idx >= SC_SLOTS || ((BALDUR_DPU_ML_SLOT_MASK & (1u << idx)) == 0u)) {
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+		const struct sc_slot_info *sl = &sc.slots[idx];
+		const uint64_t off = (uint64_t)(layers[l].iova - sl->base);
+		if (!sl->used || sl->quarantined || sl->owner != SC_SLOT_ML ||
+		    sl->npages == 0u || layers[l].iova < sl->base ||
+		    off >= sl->valid_bytes || need > sl->valid_bytes - off) {
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+		new_slot_mask |= (1u << idx);
+		new_slot_gen[idx] = sl->generation;
+	}
+	sc_slot_pin_mask_locked(new_slot_mask);
+	lck_mtx_unlock(&sc_pt_mtx);
+
+	/* Layer 0: compute boot pipe addresses (VIG0+VIG1). */
+	const struct baldur_dpu_ml_layer *l0 = &layers[0];
+	uint32_t l0_addrs[SC_MAX_PIPES];
+	for (unsigned p = 0u; p < sc.npipes; p++) {
+		l0_addrs[p] = sc_pipe_addr(p, l0->iova, l0->stride);
+		if (!l0_addrs[p]) {
+			lck_mtx_lock(&sc_pt_mtx);
+			sc_slot_unpin_mask_locked(new_slot_mask);
+			lck_mtx_unlock(&sc_pt_mtx);
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+	}
+	for (unsigned p = 0u; p < sc.npipes; p++) {
+		const uint32_t rec = sc.pipes[p].rec;
+		if (sc.last_ubwc) {
+			dpu_wr(rec + SC_SRC_FORMAT, sc.pipes[p].orig_format);
+			dpu_wr(rec + SC_SRC_UNPACK, sc.pipes[p].orig_unpack);
+			dpu_wr(rec + SC_OP_MODE, sc.pipes[p].orig_op_mode);
+			dpu_wr(rec + SC_SRC_XY, sc.pipes[p].orig_src_xy);
+			dpu_wr(rec + SC_SRC2_ADDR, sc.pipes[p].orig_src2);
+			dpu_wr(rec + SC_YSTRIDE1, sc.pipes[p].orig_ystride1);
+			dpu_wr(rec + SC_CDP_CNTL, sc.pipes[p].orig_cdp_cntl);
+			dpu_wr(rec + SC_UBWC_STATIC_CTRL, sc.pipes[p].orig_ubwc_static);
+		}
+		dpu_wr(rec + SC_SRC0_ADDR, l0_addrs[p]);
+		dpu_wr(rec + SC_YSTRIDE0, (sc.pipes[p].orig_stride & ~0xffffu) | (l0->stride & 0xffffu));
+	}
+	sc.last_ubwc = false;
+	sc_last_stride = l0->stride;
+
+	/* Two-pass overlay/cursor programming so departing stages clear BEFORE arriving stages write. */
+	uint32_t extra_flush[SC_MAX_CTLS] = { 0u, 0u };
+	const uint32_t ctl = DPU_CTL(sc.ml.ctl_id);
+	uint32_t ov_flush = 0u;
+	bool stage_changed_any = false;
+
+	/* Pass 1: detach pipes that are leaving or moving to a different blend stage. */
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		if (!hp->active) continue;
+		const bool staying = plan.pipe_used[k];
+		const bool stage_moved = staying && (hp->stage != plan.pipe_stage[k]);
+		if (!staying || stage_moved) {
+			if (hp->stage < 11u) {
+				const uint32_t st_off = LM_STAGE_OFF(hp->stage);
+				for (uint8_t m = 0u; m < sc.ml.nlms; m++) {
+					const uint32_t lm = DPU_LM(sc.ml.lms[m]) + st_off;
+					dpu_wr(lm + LM_FG_SRC_SEL, LM_NO_SOURCE);
+					dpu_wr(lm + LM_BLEND_OP, 0u);
+					dpu_wr(lm + LM_CONST_ALPHA, 0u);
+				}
+			}
+			const uint32_t fbit = 1u << dpu_sspp[hp->sspp_idx].fetch_bit;
+			const uint32_t pflush = 1u << dpu_sspp[hp->sspp_idx].flush_bit;
+			if (!staying) {
+				dpu_wr(ctl + CTL_FETCH_ACTIVE, dpu_rd(ctl + CTL_FETCH_ACTIVE) & ~fbit);
+				dpu_wr(ctl + CTL_PIPE_ACTIVE, dpu_rd(ctl + CTL_PIPE_ACTIVE) & ~fbit);
+				if (hp->is_cursor) {
+					sc.cur.hides++;
+				}
+				hp->pending_off = 1u;
+				hp->expected_iova = 0u;
+			}
+			ov_flush |= pflush | sc.ml.lm_flush_mask | CTL_ACTIVE_BIT;
+			stage_changed_any = true;
+		}
+	}
+
+	/* Pass 2: program active overlay & cursor pipes. */
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		if (!plan.pipe_used[k]) continue;
+		struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		const struct baldur_dpu_ml_layer *ly = &layers[plan.pipe_layer[k]];
+		const uint32_t sspp_base = DPU_MDP + dpu_sspp[hp->sspp_idx].base;
+		const uint32_t rec = sspp_base + DPU_REC0;
+		const uint32_t fbit = 1u << dpu_sspp[hp->sspp_idx].fetch_bit;
+		const uint32_t pflush = 1u << dpu_sspp[hp->sspp_idx].flush_bit;
+		const bool starting = (hp->active == 0u) || (hp->pending_off != 0u);
+		const bool need_lm = starting || (hp->stage != plan.pipe_stage[k]) ||
+		                     (hp->blend_op != plan.pipe_blend[k]);
+		const uint32_t sz = ((uint32_t)ly->sh << 16) | (uint32_t)ly->sw;
+		const uint32_t sxy = ((uint32_t)ly->sy << 16) | (uint32_t)ly->sx;
+		const uint32_t oxy = ((uint32_t)ly->dy << 16) | (uint32_t)ly->dx;
+
+		if (starting) {
+			dpu_wr(sspp_base + 0x10u, 0u);
+			for (unsigned q = 0u; q < 5u; q++) {
+				dpu_wr(sspp_base + 0x28u + q * 4u, sc.cur.qos_regs[q]);
+			}
+			dpu_wr(rec + SC_CDP_CNTL, sc.cur.cdp_cntl);
+			dpu_wr(rec + SC_SRC_FORMAT, SC_FMT_LINEAR_BGRA);
+			dpu_wr(rec + SC_SRC_UNPACK, SC_UNPACK_BGRA);
+			dpu_wr(rec + SC_OP_MODE, SC_OP_PE_OVERRIDE);
+			dpu_wr(rec + SC_CONST_COLOR, 0u);
+			dpu_wr(rec + SC_SW_PIX_EXT_LR, 0u);
+			dpu_wr(rec + SC_SW_PIX_EXT_TB, 0u);
+			dpu_wr(rec + SC_ODX_EXT_LR, 0u);
+			dpu_wr(rec + SC_ODX_EXT_TB, 0u);
+			dpu_wr(rec + SC_SRC1_ADDR, 0u);
+			dpu_wr(rec + SC_SRC2_ADDR, 0u);
+			dpu_wr(rec + SC_SRC3_ADDR, 0u);
+			dpu_wr(rec + SC_YSTRIDE1, 0u);
+		}
+		dpu_wr(rec + SC_SRC_SIZE, sz);
+		dpu_wr(rec + SC_SRC_XY, sxy);
+		dpu_wr(rec + SC_OUT_SIZE, sz);
+		dpu_wr(rec + SC_OUT_XY, oxy);
+		dpu_wr(rec + SC_SRC0_ADDR, ly->iova);
+		dpu_wr(rec + SC_YSTRIDE0, ly->stride & 0xffffu);
+
+		if (need_lm) {
+			const uint32_t st_off = LM_STAGE_OFF(plan.pipe_stage[k]);
+			const uint32_t src_sel = 0xc000u | dpu_sspp[hp->sspp_idx].src_sel_byte;
+			for (uint8_t m = 0u; m < sc.ml.nlms; m++) {
+				const uint32_t lm = DPU_LM(sc.ml.lms[m]) + st_off;
+				dpu_wr(lm + LM_CONST_ALPHA, LM_CONST_ALPHA_1);
+				dpu_wr(lm + LM_BLEND_OP, plan.pipe_blend[k]);
+				dpu_wr(lm + LM_FG_SRC_SEL, src_sel);
+			}
+			dpu_wr(ctl + CTL_FETCH_ACTIVE, dpu_rd(ctl + CTL_FETCH_ACTIVE) | fbit);
+			dpu_wr(ctl + CTL_PIPE_ACTIVE, dpu_rd(ctl + CTL_PIPE_ACTIVE) | fbit);
+			ov_flush |= pflush | sc.ml.lm_flush_mask | CTL_ACTIVE_BIT;
+			stage_changed_any = true;
+		} else {
+			ov_flush |= pflush;
+		}
+
+		hp->active = 1u;
+		hp->pending_off = 0u;
+		hp->stage = plan.pipe_stage[k];
+		hp->blend_op = plan.pipe_blend[k];
+		hp->is_cursor = plan.pipe_is_cursor[k] ? 1u : 0u;
+		hp->expected_iova = ly->iova;
+		hp->addr = ly->iova;
+		hp->stride = ly->stride;
+		hp->sx = ly->sx;
+		hp->sy = ly->sy;
+		hp->ox = ly->dx;
+		hp->oy = ly->dy;
+		hp->w = ly->dw;
+		hp->h = ly->dh;
+		if (plan.pipe_is_cursor[k]) {
+			sc.cur.sets++;
+		}
+	}
+
+	if (sc.ml.ctl_idx < SC_MAX_CTLS) {
+		extra_flush[sc.ml.ctl_idx] |= ov_flush;
+	}
+	sc_commit_extra(extra_flush);
+	for (unsigned c = 0u; c < sc.nctls; c++) {
+		sc.ml.pending_flush[c] = sc.ctl_flush[c] | extra_flush[c];
+	}
+	sc.ml.pending_l0_iova = l0->iova;
+	sc.ml.pending_l0_stride = l0->stride;
+	sc.ml.pending_slot_mask = new_slot_mask;
+	memcpy(sc.ml.pending_slot_gen, new_slot_gen, sizeof(sc.ml.pending_slot_gen));
+	sc.ml.gen++;
+	if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+	sc.ml.pending_gen = sc.ml.gen;
+	sc.ml.latched_gen = 0u;
+	sc.ml.flip_start_abs = mach_absolute_time();
+	sc.ml.pending_active = true;
+	sc.ml.cur_active_layers = plan.active_count;
+	sc.on_panel = false;
+	sc.panel_confirmed = false;
+	sc.shows++;
+	sc.ml.flips++;
+	if (fast_flip && !stage_changed_any) {
+		sc.ml.fast_flips++;
+	}
+	lck_mtx_unlock(&sc_ctl_mtx);
+	return true;
+}
+
+bool
+baldur_dpu_ml_poll_latched(void)
+{
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE)) {
+		/* Never falsely report latched after a fault or when scanout is inactive! */
+		return false;
+	}
+	/* Check SMMU context fault first: quarantine ALL in-flight slots, clear pending state
+	 * and bump ml_gen, roll back to boot FB, disable scanout, and ALWAYS return false
+	 * (even on subsequent polls after recovery!). */
+	const uint32_t fsr = sc_rd(sc.cb_off + 0x58u);
+	if (fsr & SC_FSR_FAULT) {
+		sc.faults++;
+		printf("BALDUR DPU: ML FAULT fsr=%08x far=%08x%08x fsynr0=%08x shows=%llu -> quarantine & fallback CPU copy\n",
+		       fsr, sc_rd(sc.cb_off + 0x64u), sc_rd(sc.cb_off + 0x60u),
+		       sc_rd(sc.cb_off + 0x68u), (unsigned long long)sc.shows);
+		sc_wr(sc.cb_off + 0x58u, fsr);
+		lck_mtx_lock(&sc_ctl_mtx);
+		sc.ml.faulted = true;
+		sc.ml.pending_active = false;
+		sc.ml.pending_gen = 0u;
+		sc.ml.latched_gen = 0u;
+		sc.ml.gen++;
+		if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+		lck_mtx_lock(&sc_pt_mtx);
+		sc_slot_quarantine_mask_locked(sc.ml.shown_slot_mask | sc.ml.pending_slot_mask |
+		                               sc.legacy_shown_mask | sc.legacy_pending_mask);
+		lck_mtx_unlock(&sc_pt_mtx);
+		lck_mtx_unlock(&sc_ctl_mtx);
+		(void)sc_confirm_panel_latched();
+		__atomic_store_n(&sc.ready, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&sc.direct_ml_mode, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&baldur_dpu_ml_state, 0u, __ATOMIC_RELEASE);
+		return false;
+	}
+	lck_mtx_lock(&sc_ctl_mtx);
+	if (sc.ml.faulted) {
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return false;
+	}
+	if (!sc.ml.pending_active) {
+		const bool already = (sc.ml.latched_gen != 0u && sc.ml.latched_gen == sc.ml.gen);
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return already;
+	}
+	if (sc.ml.pending_gen == 0u || sc.ml.pending_gen != sc.ml.gen) {
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return false;
+	}
+	for (unsigned c = 0u; c < sc.nctls; c++) {
+		if (sc.ml.pending_flush[c] &&
+		    (dpu_rd(DPU_CTL(sc.ctls[c]) + CTL_FLUSH) & sc.ml.pending_flush[c]) != 0u) {
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+	}
+	for (unsigned p = 0u; p < sc.npipes; p++) {
+		const uint32_t want = sc_pipe_addr(p, sc.ml.pending_l0_iova, sc.ml.pending_l0_stride);
+		if (!want || dpu_rd(sc.pipes[p].rec + SC_CURRENT0) != want) {
+			lck_mtx_unlock(&sc_ctl_mtx);
+			return false;
+		}
+	}
+	const uint32_t ml_ctl = DPU_CTL(sc.ml.ctl_id);
+	const uint32_t fetch_act = dpu_rd(ml_ctl + CTL_FETCH_ACTIVE);
+	const uint32_t pipe_act = dpu_rd(ml_ctl + CTL_PIPE_ACTIVE);
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		const struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		if (hp->pending_off) {
+			const uint32_t fbit = 1u << dpu_sspp[hp->sspp_idx].fetch_bit;
+			if ((fetch_act & fbit) != 0u || (pipe_act & fbit) != 0u) {
+				lck_mtx_unlock(&sc_ctl_mtx);
+				return false;
+			}
+		} else if (hp->active && hp->expected_iova) {
+			const uint32_t rec = DPU_MDP + dpu_sspp[hp->sspp_idx].base + DPU_REC0;
+			if (dpu_rd(rec + SC_CURRENT0) != hp->expected_iova) {
+				lck_mtx_unlock(&sc_ctl_mtx);
+				return false;
+			}
+		}
+	}
+	/* All flushed bits cleared, detached pipes confirmed fetch-idle, and all active pipes at target IOVAs.
+	 * Validate pending slot generations under sc_pt_mtx, then release previous frame's slot pins
+	 * and promote pending_slot_mask -> shown_slot_mask! */
+	for (uint8_t k = 0u; k < sc.ml.npool; k++) {
+		struct sc_ml_hw_pipe *hp = &sc.ml.hw_pipes[k];
+		if (hp->pending_off) {
+			hp->active = 0u;
+			hp->pending_off = 0u;
+			hp->stage = 0xffu;
+			hp->is_cursor = 0u;
+			hp->blend_op = 0u;
+			hp->expected_iova = 0u;
+		}
+	}
+	lck_mtx_lock(&sc_pt_mtx);
+	bool slot_gen_ok = true;
+	for (unsigned i = 0u; i < SC_SLOTS; i++) {
+		if ((sc.ml.pending_slot_mask & (1u << i)) != 0u) {
+			if (sc.slots[i].quarantined ||
+			    sc.slots[i].generation != sc.ml.pending_slot_gen[i]) {
+				slot_gen_ok = false;
+				break;
+			}
+		}
+	}
+	if (!slot_gen_ok) {
+		lck_mtx_unlock(&sc_pt_mtx);
+		sc.ml.pending_active = false;
+		sc.ml.pending_gen = 0u;
+		sc.ml.latched_gen = 0u;
+		sc.ml.gen++;
+		if (sc.ml.gen == 0u) sc.ml.gen = 1u;
+		lck_mtx_unlock(&sc_ctl_mtx);
+		return false;
+	}
+	sc_slot_unpin_mask_locked(sc.ml.shown_slot_mask);
+	sc.ml.shown_slot_mask = sc.ml.pending_slot_mask;
+	sc.ml.pending_slot_mask = 0u;
+	lck_mtx_unlock(&sc_pt_mtx);
+
+	sc.ml.latched_gen = sc.ml.pending_gen;
+	sc.ml.pending_active = false;
+	sc.ml.pending_gen = 0u;
+	sc.ml.pending_flush[0] = 0u;
+	sc.ml.pending_flush[1] = 0u;
+	uint64_t ns = 0u;
+	absolutetime_to_nanoseconds(mach_absolute_time() - sc.ml.flip_start_abs, &ns);
+	const uint64_t us = ns / 1000u;
+	sc.latches++;
+	sc.latch_us += us;
+	if (us > sc.latch_max_us) {
+		sc.latch_max_us = us;
+	}
+	lck_mtx_unlock(&sc_ctl_mtx);
+	return true;
+}
+
+uint32_t
+baldur_dpu_frame_counter(void)
+{
+	if (!__atomic_load_n(&sc.ready, __ATOMIC_ACQUIRE) || !dpu_va) {
+		return 0u;
+	}
+	return dpu_rd(DPU_INTF(sc.intf) + INTF_FRAME_COUNT);
+}
+
+void
+baldur_dpu_ml_counts(uint64_t *ml_flips, uint64_t *ml_fast_flips,
+                     uint32_t *hw_max_layers, uint32_t *cur_active_layers)
+{
+	if (ml_flips)          *ml_flips          = sc.ml.flips;
+	if (ml_fast_flips)     *ml_fast_flips     = sc.ml.fast_flips;
+	if (hw_max_layers)     *hw_max_layers     = sc.ml.capable ? sc.ml.max_layers : 1u;
+	if (cur_active_layers) *cur_active_layers = sc.ml.cur_active_layers;
 }
 
 /* ---------------- DPU v13.0 Hardware VSync (GIC SPI 83 / INTF_1 or INTF_2) ---------------- */

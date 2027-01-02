@@ -38,6 +38,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "BaldurUsbMfindex.h"
+
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_usbhost_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurUsbHost.cpp");
 extern "C" bool baldur_xhcihost_register(void);
@@ -163,6 +165,8 @@ constexpr uint32_t kSmmuFsrFaultMask = 0xc00001feu;
 uint32_t gUsbHostStarted = 0;
 uint32_t gUsbHostMode = 1u;
 bool gHidPersonalitiesAdded = false;
+baldur_usb::MfindexTimeoutState gMfindexTimeout = {};
+baldur_usb::MonitorStopState gPortWatchStop = {};
 
 IOMemoryMap *gDwcMap = nullptr;
 IOMemoryMap *gQsMap = nullptr;
@@ -361,13 +365,15 @@ bool interrupterPending(uint32_t s, bool *outIeZero)
     if (outIeZero) {
         *outIeZero = false;
     }
-    if (s >= kNumIrqSources || !gDwcVa || gXhciCap.rtsoff == 0u) {
+    if (s >= kNumIrqSources || !gDwcVa ||
+        !baldur_usb::rtsoffInWindow(gXhciCap.rtsoff, kDwc3MapBytes)) {
         return false;
     }
-    const uint32_t off = gXhciCap.rtsoff + 0x20u + 0x20u * s;
-    if (off + 0x20u > kDwc3MapBytes) {
+    const uint32_t relOff = 0x20u + 0x20u * s;
+    if (!baldur_usb::mmioSubrangeInWindow(gXhciCap.rtsoff, relOff, 0x20u, kDwc3MapBytes)) {
         return false;
     }
+    const uint32_t off = gXhciCap.rtsoff + relOff;
     const uintptr_t ir = gDwcVa + off;
     if (rd32(ir + 0x08u) == 0u) { /* ERSTSZ == 0: ring not initialized yet */
         return false;
@@ -1586,6 +1592,20 @@ bool parseXhciCapabilities(uint32_t *outMaxPorts, uintptr_t *outOpBase)
     const uint32_t rtsoff = rd32(gDwcVa + 0x18u) & ~0x1fu;
     const uint32_t maxPorts = (hcs1 >> 24) & 0xffu;
 
+    if (capLen < 0x20u || capLen >= 0x400u || maxPorts == 0u ||
+        capLen + kXhciOpPortBase + kXhciOpPortStride * maxPorts > kDwc3MapBytes) {
+        printf("BALDUR UsbHost: invalid xHCI CAP0=%08x capLen=%#x maxPorts=%u\n",
+               cap0, capLen, maxPorts);
+        return false;
+    }
+    // Validate RTSOFF + runtime register window using overflow-safe subtraction BEFORE saving rtsoff.
+    if (!baldur_usb::rtsoffInWindow(rtsoff, kXhciWindowBytes) ||
+        !baldur_usb::rtsoffInWindow(rtsoff, kDwc3MapBytes)) {
+        printf("BALDUR UsbHost: invalid xHCI RTSOFF=%#x (window=%#x map=%#x)\n",
+               rtsoff, kXhciWindowBytes, kDwc3MapBytes);
+        return false;
+    }
+
     gXhciCap.cap0 = cap0;
     gXhciCap.capLen = capLen;
     gXhciCap.hcs1 = hcs1;
@@ -1595,19 +1615,14 @@ bool parseXhciCapabilities(uint32_t *outMaxPorts, uintptr_t *outOpBase)
     gXhciCap.rtsoff = rtsoff;
     gXhciCap.maxPorts = maxPorts;
 
-    if (capLen < 0x20u || capLen >= 0x400u || maxPorts == 0u ||
-        capLen + kXhciOpPortBase + kXhciOpPortStride * maxPorts > kDwc3MapBytes) {
-        printf("BALDUR UsbHost: invalid xHCI CAP0=%08x capLen=%#x maxPorts=%u\n",
-               cap0, capLen, maxPorts);
-        return false;
-    }
-
     uint32_t maxUsedOff = capLen + kXhciOpPortBase + kXhciOpPortStride * maxPorts;
-    if (dboff + 4u * ((hcs1 & 0xffu) + 1u) > maxUsedOff) {
-        maxUsedOff = dboff + 4u * ((hcs1 & 0xffu) + 1u);
+    const uint32_t dbBytes = 4u * ((hcs1 & 0xffu) + 1u);
+    if (baldur_usb::mmioSubrangeInWindow(dboff, 0u, dbBytes, kDwc3MapBytes) &&
+        dboff + dbBytes > maxUsedOff) {
+        maxUsedOff = dboff + dbBytes;
     }
-    if (rtsoff + 0x40u > maxUsedOff) {
-        maxUsedOff = rtsoff + 0x40u;
+    if (rtsoff + baldur_usb::kXhciRuntimeMinBytes > maxUsedOff) {
+        maxUsedOff = rtsoff + baldur_usb::kXhciRuntimeMinBytes;
     }
 
     uint32_t xecpOff = ((hcc1 >> 16) & 0xffffu) * 4u;
@@ -2131,7 +2146,7 @@ void dumpHostSnapshot(const char *stage, uintptr_t opBase, uint32_t maxPorts)
         const uint64_t dcbaap = rd64LoHi(opBase + kXhciOpDcbaap);
         uint32_t iman = 0u, imod = 0u, erstsz = 0u;
         uint64_t erstba = 0ull, erdp = 0ull;
-        if (gXhciCap.rtsoff != 0u && gXhciCap.rtsoff + 0x40u <= kDwc3MapBytes) {
+        if (baldur_usb::rtsoffInWindow(gXhciCap.rtsoff, kDwc3MapBytes)) {
             const uintptr_t rt = gDwcVa + gXhciCap.rtsoff;
             iman = rd32(rt + kXhciRtIman0);
             imod = rd32(rt + kXhciRtImod0);
@@ -2561,10 +2576,16 @@ void ensureUsbHostStackLoaded(void)
     OSSafeReleaseNULL(resources);
 }
 
+void resetMfindexTimeout(void);
+
 /* Read-only host/port/SMMU/mmio64 monitor (runs in ALL port modes 0/1/2).
  * Only toggles TLMM GPIO 30 when gPortMode == 2 (auto-scan). */
 void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
 {
+    if (!gPortWatchStop.enterMonitor()) {
+        return;
+    }
+
     const uint32_t count = maxPorts < 16u ? maxPorts : 16u;
     const uint64_t startMs = nowMs();
     uint32_t prevPortsc[16];
@@ -2608,10 +2629,18 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         dumpPortPowerStates("T3-started");
     }
 
-    for (;;) {
+    while (!gPortWatchStop.isStopRequested()) {
         const uint64_t preNow = nowMs();
         const uint32_t sleepMs = (watchVerbose != 0u) ? ((preNow < fastUntilMs) ? 2u : 50u) : 500u;
-        IOSleep(sleepMs);
+        uint32_t remaining = sleepMs;
+        while (remaining > 0u && !gPortWatchStop.isStopRequested()) {
+            const uint32_t step = (remaining > 50u) ? 50u : remaining;
+            IOSleep(step);
+            remaining -= step;
+        }
+        if (gPortWatchStop.isStopRequested()) {
+            break;
+        }
         const uint64_t now = nowMs();
         maybePinUsb20PortsOn(now);
         if (watchVerbose != 0u && (now - lastEnumPollMs) >= 500ull) {
@@ -2664,7 +2693,7 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
         const bool hceEdge = ((usbsts & (1u << 12)) != 0u) && ((prevStsFiltered & (1u << 12)) == 0u);
         uint32_t iman = 0u;
         uint64_t erdp = 0ull;
-        if (gXhciCap.rtsoff != 0u && gXhciCap.rtsoff + 0x40u <= kDwc3MapBytes) {
+        if (baldur_usb::rtsoffInWindow(gXhciCap.rtsoff, kDwc3MapBytes)) {
             const uintptr_t rt = gDwcVa + gXhciCap.rtsoff;
             iman = rd32(rt + kXhciRtIman0);
             erdp = rd64LoHi(rt + kXhciRtErdp0);
@@ -2750,6 +2779,36 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             }
         }
     }
+    gPortWatchStop.finishMonitorAndResetIfStopped([]() { resetMfindexTimeout(); });
+}
+
+void setMfindexTimeout(void)
+{
+    const bool wasActive = gMfindexTimeout.isActive();
+    const int err = gMfindexTimeout.apply(
+        kDwc3Phys, gXhciCap.rtsoff, kXhciWindowBytes,
+        [](uint64_t pa, size_t len, uint32_t readUs, uint32_t writeUs) -> int {
+            return ml_io_increase_timeouts_phys(pa, len, readUs, writeUs);
+        });
+    if (err != 0) {
+        printf("BALDUR UsbHost: MFINDEX read timeout registration failed (%d)\n", err);
+    } else if (!wasActive && gMfindexTimeout.isActive()) {
+        printf("BALDUR UsbHost: MFINDEX read timeout %u us at %#llx\n",
+               baldur_usb::kXhciMfindexReadUs,
+               (unsigned long long)(kDwc3Phys + baldur_usb::kXhciMfindexOffset));
+    }
+}
+
+void resetMfindexTimeout(void)
+{
+    const int err = gMfindexTimeout.reset(
+        kDwc3Phys,
+        [](uint64_t pa, size_t len) -> int {
+            return ml_io_reset_timeouts_phys(pa, len);
+        });
+    if (err != 0) {
+        printf("BALDUR UsbHost: MFINDEX read timeout removal failed (%d)\n", err);
+    }
 }
 
 }  // namespace
@@ -2758,6 +2817,7 @@ class BaldurUsbHostNub : public IOService {
     OSDeclareDefaultStructors(BaldurUsbHostNub)
 
 public:
+    void stop(IOService *provider) override;
     IOReturn getInterruptType(int source, int *interruptType) override;
     IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) override;
     IOReturn unregisterInterrupt(int source) override;
@@ -2765,6 +2825,19 @@ public:
     IOReturn disableInterrupt(int source) override;
 };
 OSDefineMetaClassAndStructors(BaldurUsbHostNub, IOService)
+
+void BaldurUsbHostNub::stop(IOService *provider)
+{
+    const bool stopped = gPortWatchStop.stopAndResetIfIdle(
+        100u,
+        []() { IOSleep(10); },
+        []() { resetMfindexTimeout(); });
+    if (!stopped) {
+        printf("BALDUR UsbHost: port watch loop did not exit within 1000ms; "
+               "deferring MFINDEX timeout reset to monitor exit\n");
+    }
+    IOService::stop(provider);
+}
 
 IOReturn BaldurUsbHostNub::getInterruptType(int source, int *interruptType)
 {
@@ -3245,12 +3318,14 @@ void usbHostWorker(void *, wait_result_t)
     gUsbHostStep = "xhci-start";
     bool started = false;
     if (initOk && xhci->attach(nub)) {
+        setMfindexTimeout();
         started = xhci->start(nub);
         if (!started) {
             xhci->detach(nub);
         }
     }
     if (!started) {
+        resetMfindexTimeout();
         gUsbHostStep = "xhci-start-fail";
         gUsbHostErr = initOk ? 1u : 0u;
         printf("BALDUR UsbHost: BaldurXhciHost init/attach/start failed (init=%u)\n", initOk ? 1u : 0u);
@@ -3274,6 +3349,7 @@ void usbHostWorker(void *, wait_result_t)
 
     /* (h) Always run read-only port/SMMU/mmio64 monitor; only toggle GPIO 30 in auto mode (gPortMode == 2). */
     runPortWatchLoop(opBase, maxPorts);
+    resetMfindexTimeout();
 
     thread_terminate(current_thread());
 }

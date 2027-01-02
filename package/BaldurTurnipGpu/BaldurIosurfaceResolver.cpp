@@ -178,6 +178,29 @@ constexpr uintptr_t kSymbolFixtures26C5035r[SymCount] = {
     0xfffffff00aee5bfcull,
 };
 
+enum : unsigned {
+    SymEventRetainFromTask = 0,
+    SymEventGetCompletedValue,
+    SymEventListener,
+    SymEventNotifyListener,
+    SymSharedEventCount
+};
+
+static_assert(SymSharedEventCount == 4u);
+
+constexpr const char *kSharedEventNames[SymSharedEventCount] = {
+    "IOSurfaceSharedEvent::retainFromTask",
+    "IOSurfaceSharedEvent::getCompletedValue",
+    "IOSurfaceSharedEventListener::listener",
+    "IOSurfaceSharedEvent::notifyListener",
+};
+constexpr uintptr_t kSharedEventFixtures26C5035r[SymSharedEventCount] = {
+    0xfffffff00aed74a8ull,
+    0xfffffff00aed7584ull,
+    0xfffffff00aed5354ull,
+    0xfffffff00aed7d2cull,
+};
+
 bool isCanonicalKernelVa(uintptr_t addr)
 {
     return (addr >> 48) == 0xffffull && (addr & 1u) == 0;
@@ -391,7 +414,9 @@ enum ResolveStatus {
     ResolvePermanentFail = 2,
 };
 
-ResolveStatus resolveFromVerifiedMetaclasses(uintptr_t outAddrs[SymCount], uintptr_t *outTextStart, uint64_t *outTextSize)
+ResolveStatus resolveFromVerifiedMetaclasses(uintptr_t outAddrs[SymCount],
+                                             uintptr_t outSharedAddrs[SymSharedEventCount],
+                                             uintptr_t *outTextStart, uint64_t *outTextSize)
 {
     uintptr_t slide = 0;
     for (unsigned i = 0; i < 4u; ++i) {
@@ -426,6 +451,9 @@ ResolveStatus resolveFromVerifiedMetaclasses(uintptr_t outAddrs[SymCount], uintp
     for (unsigned k = 0; k < SymCount; ++k) {
         outAddrs[k] = kSymbolFixtures26C5035r[k] + slide;
     }
+    for (unsigned k = 0; k < SymSharedEventCount; ++k) {
+        outSharedAddrs[k] = kSharedEventFixtures26C5035r[k] + slide;
+    }
     return ResolveOk;
 }
 
@@ -454,9 +482,10 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
 
     uintptr_t addrs[SymCount] = {};
+    uintptr_t sharedAddrs[SymSharedEventCount] = {};
     uintptr_t textStart = 0;
     uint64_t textSize = 0;
-    const ResolveStatus rstat = resolveFromVerifiedMetaclasses(addrs, &textStart, &textSize);
+    const ResolveStatus rstat = resolveFromVerifiedMetaclasses(addrs, sharedAddrs, &textStart, &textSize);
     if (rstat == ResolveRetryable) {
         /* Allow caller to retry once IOSurface.kext finishes loading its metaclasses. */
         __atomic_store_n(&gState, 0u, __ATOMIC_RELEASE);
@@ -468,6 +497,16 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
             if (!textEntryLooksLive(addrs[k], textStart, textSize)) {
                 printf("BALDUR TurnipGpu: IOSurface core symbol %s failed __TEXT_EXEC/bti c validation\n",
                        kSymbolNames[k]);
+                coreOk = false;
+                break;
+            }
+        }
+    }
+    if (coreOk) {
+        for (unsigned k = 0; k < SymSharedEventCount; ++k) {
+            if (!textEntryLooksLive(sharedAddrs[k], textStart, textSize)) {
+                printf("BALDUR TurnipGpu: IOSurface shared-event symbol %s failed __TEXT_EXEC/bti c validation\n",
+                       kSharedEventNames[k]);
                 coreOk = false;
                 break;
             }
@@ -489,6 +528,10 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
     gApi.cacheSetCurrent = signKernelFn<decltype(gApi.cacheSetCurrent)>(addrs[SymCacheSetCurrent]);
     gApi.cacheProcessorDataUpdated = signKernelFn<decltype(gApi.cacheProcessorDataUpdated)>(addrs[SymCacheProcessorDataUpdated]);
     gApi.eventSignalCompleted = signKernelFn<decltype(gApi.eventSignalCompleted)>(addrs[SymEventSignalCompleted]);
+    gApi.eventRetainFromTask = signKernelFn<decltype(gApi.eventRetainFromTask)>(sharedAddrs[SymEventRetainFromTask]);
+    gApi.eventGetCompletedValue = signKernelFn<decltype(gApi.eventGetCompletedValue)>(sharedAddrs[SymEventGetCompletedValue]);
+    gApi.eventListener = signKernelFn<decltype(gApi.eventListener)>(sharedAddrs[SymEventListener]);
+    gApi.eventNotifyListener = signKernelFn<decltype(gApi.eventNotifyListener)>(sharedAddrs[SymEventNotifyListener]);
 
     bool videoOk = true;
     for (unsigned k = SymCoreCount; k < SymCount; ++k) {
@@ -523,18 +566,20 @@ const BaldurIosurfaceApi *BaldurIosurfaceResolve(void)
         gApi.videoReady = false;
     }
 
+    const unsigned resolvedCount = (videoOk ? unsigned(SymCount) : unsigned(SymCoreCount)) + unsigned(SymSharedEventCount);
+    const unsigned totalCount = unsigned(SymCount) + unsigned(SymSharedEventCount);
     if (debugLogsEnabled()) {
         printf("BALDUR TurnipGpu: resolved %u/%u com.apple.iokit.IOSurface KPIs via verified-meta-kc "
                "(videoReady=%u lookup=%#llx cache=%#llx)\n",
-               videoOk ? unsigned(SymCount) : unsigned(SymCoreCount),
-               unsigned(SymCount),
+               resolvedCount,
+               totalCount,
                unsigned(videoOk),
                static_cast<unsigned long long>(addrs[SymLookupSurface]),
                static_cast<unsigned long long>(addrs[SymDeviceCacheForAccelerator]));
     } else {
         printf("BALDUR TurnipGpu: resolved %u/%u com.apple.iokit.IOSurface KPIs via verified-meta-kc (videoReady=%u)\n",
-               videoOk ? unsigned(SymCount) : unsigned(SymCoreCount),
-               unsigned(SymCount),
+               resolvedCount,
+               totalCount,
                unsigned(videoOk));
     }
     __atomic_store_n(&gState, 2u, __ATOMIC_RELEASE);

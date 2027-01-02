@@ -2,6 +2,7 @@
 // Golden PM4 word assertions, preemption layout/Record ABI checks, AHB fence
 // non-blocking retry test, and shared-descriptor waitSurfaceMemory tests for
 // BaldurTurnipGpu (TB323FU / SM8850P Adreno 840v2).
+#include "BaldurA840FenceTracker.h"
 #include "BaldurA840Regs.h"
 #include "BaldurA840Rings.h"
 #include "BaldurA840Tables.h"
@@ -800,8 +801,8 @@ void testSingleRingAndSchedulerTickFix()
         job.context = 5u;
         job.desktop = false; /* non-Desktop client must still route to ring 0 in single-ring mode */
         sched.add(&job);
-        bool placed = false;
-        CHECK(sched.place(&placed) == kIOReturnSuccess && placed);
+        bool placed = false, ended = false;
+        CHECK(sched.place(&placed, &ended) == kIOReturnSuccess && placed && !ended);
         CHECK(tr.lastSubmitRing == 0);
         tr.lastSubmitRing = -1;
         CHECK(sched.tick());
@@ -824,8 +825,8 @@ void testSingleRingAndSchedulerTickFix()
         job.context = 5u;
         job.desktop = (targetRing == 0u);
         sched.add(&job);
-        bool placed = false;
-        CHECK(sched.place(&placed) == kIOReturnSuccess && placed);
+        bool placed = false, ended = false;
+        CHECK(sched.place(&placed, &ended) == kIOReturnSuccess && placed && !ended);
         CHECK(tr.lastSubmitRing == int(targetRing));
         tr.lastSubmitRing = -1;
         CHECK(sched.tick());
@@ -834,6 +835,423 @@ void testSingleRingAndSchedulerTickFix()
         CHECK(tr.lastSubmitRing == int(targetRing == 0u ? 1u : 0u));
     }
     std::printf("PASS: single-ring mode (routing + no pseudo/amble/yield + tick guard)\n");
+}
+
+void testSharedEventDeviceLossAndCleanup()
+{
+    /* 1. v1.3.0 IOSurfaceSharedEvent end-to-end on BaldurA840Rings:
+     *    wait refuses shared event; external signal unblocks job & signals output shared event. */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client a(rig, "se-a", false), b(rig, "se-b", true);
+        IOSurfaceSharedEvent *inSe = Rig::sharedEvent(301, {&a.task}, 0);
+        IOSurfaceSharedEvent *outSe = Rig::sharedEvent(302, {&a.task, &b.task}, 0);
+        const GpuEventCreated inEv = a.importEvent(301);
+        const GpuEventCreated outEv = a.importEvent(302);
+        const GpuQueueCreated qa = a.queue();
+        /* GpuMethodWait must refuse IOSurfaceSharedEvent handles. */
+        CHECK(a.wait({{inEv.handle, 1}}, GpuNow()) == kIOReturnBadArgument);
+
+        /* Job waits on inSe==2 and signals outSe==5. */
+        a.submit(qa.handle, {{a.ib(0x71u)}, {}, {{inEv.handle, 2}}, {{outEv.handle, 5}}});
+        rig.settle();
+        CHECK(rig.onRing() == 0u);
+        CHECK(outSe->completedValue() == 0u);
+
+        /* External signal reaches 2 -> notifies GpuDevice -> job enters ring and completes -> outSe==5. */
+        inSe->signal(2);
+        rig.settle();
+        CHECK(rig.onRing() == 1u);
+        rig.run();
+        CHECK(rig.ran == std::vector<uint32_t>{0x71u});
+        CHECK(outSe->completedValue() == 5u);
+        a.quit();
+        b.quit();
+        rig.settle();
+        CHECK(rig.device.wiredBytes() == 0u);
+    }
+
+    /* 2. v1.3.0 IOSurfaceSharedEvent held job + BALDUR SMMU fault device loss + client exit:
+     *    both clients drain cleanly with zero page/event leaks (Rig destructor checks refs==1). */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client waiter(rig, "se-waiter", false);
+        Client trigger(rig, "se-trigger", false);
+        IOSurfaceSharedEvent *se = Rig::sharedEvent(303, {&waiter.task}, 0);
+        const GpuEventCreated ev = waiter.importEvent(303);
+        const GpuQueueCreated wq = waiter.queue();
+        waiter.submit(wq.handle, {{waiter.ib(0x88u)}, {}, {{ev.handle, 9}}, {}});
+        rig.settle();
+        CHECK(rig.onRing() == 0u);
+        CHECK(se->pendingCount() == 1u);
+
+        const GpuBoCreated bo = trigger.bo(Page, GpuBoCached);
+        rig.fail_flush = true;
+        rig.fail_fault_verify = false;
+        CHECK(rig.device.closeHandle(trigger.c, bo.handle) == kIOReturnSuccess);
+        rig.settle();
+        CHECK(rig.space.dead() && rig.device.lost() && rig.onRing() == 0u);
+
+        waiter.quit();
+        trigger.quit();
+        rig.settle();
+        for (int t = 0; t < 3; ++t) {
+            rig.device.tick();
+            rig.settle();
+        }
+        CHECK(rig.onRing() == 0u);
+        CHECK(rig.pages_done == 2u);
+        CHECK(rig.device.wiredBytes() == 0u);
+        se->discardPending();
+        CHECK(se->references == 1);
+    }
+
+    std::printf("PASS: v1.3.0 IOSurfaceSharedEvent + BALDUR device-loss cleanup\n");
+}
+
+void testAbortUnplacedMarkingGuardAndPreLossEventSignal()
+{
+    /* (a) GpuScheduler::abortUnplacedClosed() MUST skip closed-owner jobs with marking==true
+     *     (preventing UAF while mark() runs outside lock_), drain marking==false closed-owner
+     *     jobs directly via returned list (NOT done_), leave open-owner jobs untouched, and
+     *     never advance timelines. */
+    {
+        struct NullRings final : GpuRings {
+            GpuTimes sw{};
+            IOReturn submit(unsigned, uint32_t, const GpuIb *, unsigned, uint32_t *) override { return kIOReturnSuccess; }
+            uint32_t completed(unsigned) const override { return 0u; }
+            void look() override {}
+            unsigned current() const override { return 0u; }
+            void enter(unsigned, uint64_t) override {}
+            uint64_t used(unsigned) const override { return 0u; }
+            void stop() override {}
+            GpuTimes &switches() override { return sw; }
+            bool singleRing() const override { return false; }
+        };
+
+        NullRings nr;
+        GpuScheduler sched;
+        CHECK(sched.init(&nr));
+
+        GpuConnection closedConn{};
+        closedConn.closed = true;
+        GpuConnection openConn{};
+        openConn.closed = false;
+        GpuTimeline qClosed{}, qOpen{};
+
+        GpuJob jPendingDone{};
+        jPendingDone.owner = &closedConn;
+        jPendingDone.queue = &qClosed;
+        jPendingDone.value = 1u;
+        jPendingDone.marking = false;
+
+        GpuJob jPendingMarking{};
+        jPendingMarking.owner = &closedConn;
+        jPendingMarking.queue = &qClosed;
+        jPendingMarking.value = 2u;
+        jPendingMarking.marking = true;
+
+        GpuJob jPendingOpen{};
+        jPendingOpen.owner = &openConn;
+        jPendingOpen.queue = &qOpen;
+        jPendingOpen.value = 1u;
+        jPendingOpen.marking = false;
+
+        GpuJob jBindDone{};
+        jBindDone.owner = &closedConn;
+        jBindDone.queue = &qClosed;
+        jBindDone.value = 3u;
+        jBindDone.ranges = 1u;
+        jBindDone.marking = false;
+
+        GpuJob jBindMarking{};
+        jBindMarking.owner = &closedConn;
+        jBindMarking.queue = &qClosed;
+        jBindMarking.value = 4u;
+        jBindMarking.ranges = 1u;
+        jBindMarking.marking = true;
+
+        sched.add(&jPendingDone);
+        sched.add(&jPendingMarking);
+        sched.add(&jPendingOpen);
+        sched.add(&jBindDone);
+        sched.add(&jBindMarking);
+
+        /* First abort: drains only marking==false closed-owner jobs from pending_ and binds_. */
+        GpuJob *aborted = sched.abortUnplacedClosed();
+        CHECK(aborted == &jPendingDone);
+        CHECK(aborted->skipped);
+        CHECK(aborted->next == &jBindDone);
+        CHECK(jBindDone.skipped);
+        CHECK(jBindDone.next == nullptr);
+        /* Must NOT pollute done_ or advance timelines. */
+        CHECK(sched.takeDone() == nullptr);
+        CHECK(qClosed.reached() == 0u);
+        CHECK(qOpen.reached() == 0u);
+        /* marking==true closed-owner jobs and open-owner job must remain queued. */
+        CHECK(!jPendingMarking.skipped);
+        CHECK(!jBindMarking.skipped);
+        CHECK(!jPendingOpen.skipped);
+        std::vector<GpuJob *> remainingPending;
+        sched.eachPending([&](GpuJob *j) { remainingPending.push_back(j); });
+        CHECK(remainingPending.size() == 2u);
+        CHECK(remainingPending[0] == &jPendingMarking);
+        CHECK(remainingPending[1] == &jPendingOpen);
+
+        /* Once mark() finishes and clears marking with release, second abort drains them. */
+        __atomic_store_n(&jPendingMarking.marking, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&jBindMarking.marking, false, __ATOMIC_RELEASE);
+        GpuJob *aborted2 = sched.abortUnplacedClosed();
+        CHECK(aborted2 == &jPendingMarking);
+        CHECK(jPendingMarking.skipped);
+        CHECK(aborted2->next == &jBindMarking);
+        CHECK(jBindMarking.skipped);
+        CHECK(jBindMarking.next == nullptr);
+        CHECK(sched.takeDone() == nullptr);
+        CHECK(qClosed.reached() == 0u);
+
+        /* Open connection's job remains untouched; subsequent abort returns nullptr. */
+        CHECK(sched.abortUnplacedClosed() == nullptr);
+        remainingPending.clear();
+        sched.eachPending([&](GpuJob *j) { remainingPending.push_back(j); });
+        CHECK(remainingPending.size() == 1u && remainingPending[0] == &jPendingOpen);
+    }
+
+    /* (b) GpuDevice::drainLostUnplaced() MUST preserve event_signal on genuine pre-loss
+     *     completed jobs sitting in done_ while NEVER signaling output shared events on
+     *     aborted unplaced jobs. */
+    {
+        HostManualCalls(true);
+        Rig rig;
+        Client producer(rig, "preloss-prod", false);
+        Client waiter(rig, "postloss-waiter", false);
+
+        IOSurfaceSharedEvent *outSeDone = Rig::sharedEvent(310, {&producer.task}, 0);
+        IOSurfaceSharedEvent *inSeHold = Rig::sharedEvent(311, {&waiter.task}, 0);
+        IOSurfaceSharedEvent *outSeAborted = Rig::sharedEvent(312, {&waiter.task}, 0);
+
+        const GpuEventCreated evDone = producer.importEvent(310);
+        const GpuEventCreated evHold = waiter.importEvent(311);
+        const GpuEventCreated evAborted = waiter.importEvent(312);
+        const GpuQueueCreated qp = producer.queue();
+        const GpuQueueCreated qw = waiter.queue();
+
+        /* Producer submits a job signaling outSeDone=7; waiter submits a held job signaling outSeAborted=9. */
+        producer.submit(qp.handle, {{producer.ib(0x91u)}, {}, {}, {{evDone.handle, 7}}});
+        waiter.submit(qw.handle, {{waiter.ib(0x92u)}, {}, {{evHold.handle, 1}}, {{evAborted.handle, 9}}});
+        rig.settle();
+        CHECK(rig.onRing() == 1u);
+
+        /* Producer's job genuinely finishes on hardware and fence interrupt pushes it to done_,
+         * BEFORE retired() runs! */
+        CHECK(rig.step());
+        rig.device.completed();
+        CHECK(outSeDone->completedValue() == 0u);
+        CHECK(outSeAborted->completedValue() == 0u);
+
+        /* Device loss triggers drainLostUnplaced() directly while producer's job is still in done_. */
+        rig.device.lose();
+        /* Genuine pre-loss hardware completion MUST have signaled outSeDone=7! */
+        CHECK(outSeDone->completedValue() == 7u);
+        CHECK(outSeAborted->completedValue() == 0u);
+
+        /* Closing waiter drains its unplaced held job via abortUnplacedClosed() WITHOUT signaling outSeAborted. */
+        waiter.quit();
+        producer.quit();
+        rig.settle();
+        CHECK(outSeDone->completedValue() == 7u);
+        CHECK(outSeAborted->completedValue() == 0u);
+        CHECK(rig.onRing() == 0u);
+        CHECK(rig.pages_done == 2u);
+        CHECK(rig.device.wiredBytes() == 0u);
+        inSeHold->discardPending();
+        CHECK(outSeDone->references == 1);
+        CHECK(inSeHold->references == 1);
+        CHECK(outSeAborted->references == 1);
+    }
+
+    std::printf("PASS: P0-1 abortUnplacedClosed marking guard + drainLostUnplaced pre-loss event_signal preservation\n");
+}
+
+void testPerRingFenceTracker()
+{
+    static_assert(BaldurPerRingFenceTracker::kRingCount == GpuRings::Count,
+                  "fence tracker ring count must match GpuRings::Count");
+    auto done = [](uint32_t retired, uint32_t target) -> bool {
+        return static_cast<int32_t>(retired - target) >= 0;
+    };
+
+    /* 1. Idle rings return retired == issued with zero queue growth. */
+    {
+        BaldurPerRingFenceTracker tracker;
+        tracker.reset();
+        const uint32_t sub[4] = {0u, 0x40000000u, 0x80000000u, 0xc0000000u};
+        const uint32_t ret[4] = {0u, 0x40000000u, 0x80000000u, 0xc0000000u};
+        for (int i = 0; i < 10; ++i) {
+            uint32_t issued = 99u, retired = 99u;
+            tracker.query(sub, ret, &issued, &retired);
+            CHECK(issued == 0u);
+            CHECK(retired == 0u);
+            CHECK(done(retired, issued));
+            CHECK(tracker.pendingCount() == 0u);
+        }
+    }
+
+    /* 2. Exact Codex P1-5 counterexample: Ring 1 has 1 in-flight job (0/1), display captures
+     *    fenceTarget; Ring 0 submits & completes 1/1, 2/2, ..., 50/50 unrelated jobs.
+     *    int32_t(retired - fenceTarget) < 0 MUST hold the entire time, and flip true
+     *    immediately once Ring 1 completes (even while Ring 0 has a new 50/51 in-flight job!). */
+    {
+        BaldurPerRingFenceTracker tracker;
+        tracker.reset();
+        uint32_t sub[4] = {0u, 1u, 0u, 0u};
+        uint32_t ret[4] = {0u, 0u, 0u, 0u};
+        uint32_t issued = 0u, retired = 0u;
+        tracker.query(sub, ret, &issued, &retired);
+        const uint32_t fenceTarget = issued;
+        CHECK(!done(retired, fenceTarget));
+        CHECK(tracker.pendingCount() == 1u);
+
+        /* Repeated polling with unchanged state must reuse tail without growing queue. */
+        for (int p = 0; p < 16; ++p) {
+            uint32_t pollIssued = 0u, pollRetired = 0u;
+            tracker.query(sub, ret, &pollIssued, &pollRetired);
+            CHECK(pollIssued == fenceTarget);
+            CHECK(!done(pollRetired, fenceTarget));
+            CHECK(tracker.pendingCount() == 1u);
+        }
+
+        /* Ring 0 completes 1/1 .. 50/50 while Ring 1 stays 0/1: NEVER false-positive! */
+        for (uint32_t k = 1u; k <= 50u; ++k) {
+            sub[0] = k;
+            ret[0] = k;
+            tracker.query(sub, ret, &issued, &retired);
+            CHECK(!done(retired, fenceTarget));
+            CHECK(tracker.pendingCount() <= BaldurPerRingFenceTracker::kCapacity);
+        }
+
+        /* Ring 1 completes (1/1) while Ring 0 simultaneously has a brand-new in-flight job (50/51):
+         * fenceTarget MUST flip done immediately, while the newly issued barrier remains pending. */
+        sub[0] = 51u;
+        ret[0] = 50u;
+        sub[1] = 1u;
+        ret[1] = 1u;
+        tracker.query(sub, ret, &issued, &retired);
+        CHECK(done(retired, fenceTarget));
+        CHECK(!done(retired, issued));
+        CHECK(tracker.pendingCount() == 1u);
+
+        /* Ring 0 completes job 51: new barrier retires and queue empties. */
+        const uint32_t ring0Target = issued;
+        ret[0] = 51u;
+        tracker.query(sub, ret, &issued, &retired);
+        CHECK(done(retired, ring0Target));
+        CHECK(issued == retired);
+        CHECK(tracker.pendingCount() == 0u);
+    }
+
+    /* 3. Queue-full coalescing with 45 distinct snapshots: never drop unretired head barriers,
+     *    never shrink coalesced tail targets, and never false-positive. */
+    {
+        BaldurPerRingFenceTracker tracker;
+        tracker.reset();
+        uint32_t sub[4] = {0u, 0u, 0u, 0u};
+        uint32_t ret[4] = {0u, 0u, 0u, 0u};
+        uint32_t targets[45]{};
+        for (uint32_t i = 0u; i < 45u; ++i) {
+            sub[0] = i + 1u;
+            sub[1] = (i == 0u) ? 1u : (i + 1u);
+            sub[2] = (i / 2u) + 1u;
+            sub[3] = (i / 3u) + 1u;
+            uint32_t issued = 0u, retired = 0u;
+            tracker.query(sub, ret, &issued, &retired);
+            targets[i] = issued;
+            CHECK(!done(retired, targets[0]));
+            CHECK(!done(retired, targets[i]));
+            CHECK(tracker.pendingCount() <= BaldurPerRingFenceTracker::kCapacity);
+            if (i >= BaldurPerRingFenceTracker::kCapacity) {
+                CHECK(tracker.pendingCount() == BaldurPerRingFenceTracker::kCapacity);
+                CHECK(targets[i] == targets[BaldurPerRingFenceTracker::kCapacity - 1u]);
+            }
+        }
+
+        /* Complete Ring 0, 2, 3 fully while Ring 1 only reaches 10 (head target[1]=1 is met,
+         * so barriers 0..9 retire, while barrier 10 requiring Ring1=11 MUST stay pending!). */
+        ret[0] = sub[0];
+        ret[1] = 10u;
+        ret[2] = sub[2];
+        ret[3] = sub[3];
+        uint32_t issued = 0u, retired = 0u;
+        tracker.query(sub, ret, &issued, &retired);
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            CHECK(done(retired, targets[i]));
+        }
+        for (uint32_t i = 10u; i < 45u; ++i) {
+            CHECK(!done(retired, targets[i]));
+        }
+
+        /* Complete Ring 1 to 44 (one short of coalesced tail target 45): barriers 10..30 retire,
+         * coalesced tail barrier (31..44) MUST still remain pending! */
+        ret[1] = 44u;
+        tracker.query(sub, ret, &issued, &retired);
+        for (uint32_t i = 0u; i < 31u; ++i) {
+            CHECK(done(retired, targets[i]));
+        }
+        for (uint32_t i = 31u; i < 45u; ++i) {
+            CHECK(!done(retired, targets[i]));
+        }
+        CHECK(tracker.pendingCount() == 1u);
+
+        /* Finally complete Ring 1 to 45: coalesced tail retires and queue drains to 0. */
+        ret[1] = 45u;
+        tracker.query(sub, ret, &issued, &retired);
+        for (uint32_t i = 0u; i < 45u; ++i) {
+            CHECK(done(retired, targets[i]));
+        }
+        CHECK(issued == retired);
+        CHECK(tracker.pendingCount() == 0u);
+    }
+
+    /* 4. 32-bit sequence wraparound (0xfffffffe -> 0x00000002) across multiple rings. */
+    {
+        BaldurPerRingFenceTracker tracker;
+        tracker.reset();
+        uint32_t sub[4] = {0xfffffffeu, 0xffffffffu, 0xfffffffeu, 0x00000000u};
+        uint32_t ret[4] = {0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0x00000000u};
+        uint32_t issued = 0u, retired = 0u;
+        tracker.query(sub, ret, &issued, &retired);
+        const uint32_t t1 = issued;
+        CHECK(!done(retired, t1));
+
+        /* Ring 0 wraps past 0xffffffff -> 0x00000002 while Ring 1 is still stuck at 0xfffffffe. */
+        for (uint32_t step = 0u; step < 4u; ++step) {
+            sub[0] = 0xffffffffu + step;
+            ret[0] = sub[0];
+            tracker.query(sub, ret, &issued, &retired);
+            CHECK(!done(retired, t1));
+        }
+
+        /* Ring 1 advances to 0x00000001 (past 0xffffffff) while Ring 2 wraps to 0x00000002 in flight. */
+        sub[1] = 0x00000001u;
+        ret[1] = 0x00000001u;
+        sub[2] = 0x00000002u;
+        ret[2] = 0xfffffffeu;
+        tracker.query(sub, ret, &issued, &retired);
+        const uint32_t t2 = issued;
+        CHECK(done(retired, t1));
+        CHECK(!done(retired, t2));
+
+        /* Ring 2 completes 0x00000002: t2 retires cleanly. */
+        ret[2] = 0x00000002u;
+        tracker.query(sub, ret, &issued, &retired);
+        CHECK(done(retired, t2));
+        CHECK(issued == retired);
+        CHECK(tracker.pendingCount() == 0u);
+    }
+
+    std::printf("PASS: P1-5 BaldurPerRingFenceTracker (cross-ring isolation, idle, coalescing, 32-bit wrap)\n");
 }
 
 } // namespace
@@ -846,6 +1264,9 @@ int main()
     testWaitSurfaceMemoryContract();
     testSegmentedSpaceAndMapFromPool();
     testRebindRollbackAndSmmuDoubleFaultQuarantine();
+    testSharedEventDeviceLossAndCleanup();
+    testAbortUnplacedMarkingGuardAndPreLossEventSignal();
+    testPerRingFenceTracker();
     HostShutdown();
     if (failures) {
         std::fprintf(stderr, "FAIL: %d checks failed\n", failures);

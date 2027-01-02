@@ -20,19 +20,25 @@ uint64_t GpuDevice::keptLocked() const
 }
 IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
 {
+    bool gave=false;
+    IOReturn status=kIOReturnNoResources;
     for(bool last=false;;) {
         bool enough;                                   /* the idle surfaces' pages would be */
         {
             GpuHeld held(lock_);
             const uint64_t all=wired_+bytes+(render_server?0:keptLocked()),budget=config_.info.budget_bytes;
-            if(all<=budget) {wired_+=bytes;return kIOReturnSuccess;}
+            if(all<=budget) {wired_+=bytes;status=kIOReturnSuccess;break;}
             uint64_t idle=0;
             for(const GpuSurfaceList &list:idle_)for(const GpuSurface *s=list.first;s;s=s->next_listed)idle+=s->memory.bytes();
             enough=all-idle<=budget;
         }
-        if(last)return kIOReturnNoResources;
-        last=!giveBack(enough);                        /* what was closed a moment ago may be all that is missing */
+        if(last)break;
+        const bool freed=giveBack(enough);             /* what was closed a moment ago may be all that is missing */
+        gave|=freed;
+        last=!freed;
     }
+    if(gave)bury();
+    return status;
 }
 void GpuDevice::refund(uint64_t bytes)
 {
@@ -383,7 +389,10 @@ void GpuDevice::destroy(GpuSurface *s)
     if(s->range.mapped)unpin(s);
     config_.space->release(&s->range);
     s->memory.release();
-    if(s->written.timeline)s->written.timeline->release();
+    if(s->written.timeline) {
+        GpuHeld held(lock_);
+        dropTimelineLocked(s->written.timeline);
+    }
     config_.services.surface_done(s->surface,s->watch);
     delete s;
 }
@@ -416,10 +425,13 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
         GpuHeld held(lock_);
         const GpuSurface *s=surfaceLocked(surface);
         if(!s || !s->written.timeline)return kIOReturnSuccess;
-        written=s->written;written.timeline->retain();
+        written=s->written;++written.timeline->references;
     }
     const IOReturn status=waitMoment(written,deadline,run);
-    written.timeline->release();
+    {
+        GpuHeld held(lock_);
+        dropTimelineLocked(written.timeline);
+    }
     return status;
 }
 IOReturn GpuDevice::waitSurfaceMemory(const IOMemoryDescriptor *memory,uint64_t deadline,GpuRun *run)
@@ -432,6 +444,7 @@ IOReturn GpuDevice::waitSurfaceMemory(const IOMemoryDescriptor *memory,uint64_t 
     GpuMoment *moments=inlineMoments;
     size_t count=0,capacity=InlineMoments;
     bool matched=false;
+    bool oom=false;
     {
         GpuHeld held(lock_);
         for(const GpuSurface *s=surfaces_;s;s=s->next) {
@@ -442,23 +455,34 @@ IOReturn GpuDevice::waitSurfaceMemory(const IOMemoryDescriptor *memory,uint64_t 
                 const size_t nextCap=capacity*2;
                 GpuMoment *grown=IONew(GpuMoment,nextCap);
                 if(!grown) {
-                    for(size_t i=0;i<count;++i)moments[i].timeline->release();
-                    if(moments!=inlineMoments)IODelete(moments,GpuMoment,capacity);
-                    return kIOReturnNoMemory;
+                    for(size_t i=0;i<count;++i)dropTimelineLocked(moments[i].timeline);
+                    oom=true;
+                    break;
                 }
                 for(size_t i=0;i<count;++i)grown[i]=moments[i];
                 if(moments!=inlineMoments)IODelete(moments,GpuMoment,capacity);
                 moments=grown;capacity=nextCap;
             }
-            s->written.timeline->retain();
+            ++s->written.timeline->references;
             moments[count++]=s->written;
         }
+    }
+    if(oom) {
+        if(moments!=inlineMoments)IODelete(moments,GpuMoment,capacity);
+        bury();
+        return kIOReturnNoMemory;
     }
     if(!matched)return kIOReturnNotFound;
     IOReturn status=kIOReturnSuccess;
     for(size_t i=0;i<count;++i) {
         if(status==kIOReturnSuccess)status=waitMoment(moments[i],deadline,outRun);
-        moments[i].timeline->release();
+    }
+    if(count) {
+        {
+            GpuHeld held(lock_);
+            for(size_t i=0;i<count;++i)dropTimelineLocked(moments[i].timeline);
+        }
+        bury();
     }
     if(moments!=inlineMoments)IODelete(moments,GpuMoment,capacity);
     return status;

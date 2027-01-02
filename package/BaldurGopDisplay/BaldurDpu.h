@@ -153,13 +153,49 @@ uint32_t baldur_dpu_vblank_wait_fallback(void);
 void baldur_dpu_vblank_suspend(bool off);
 void sheng_dpu_vblank_arm(bool enable);
 
-/* DPU v13.0 hardware cursor plane (DMA4 left + DMA5 right across dual-LM split). */
+/* DPU v13.0 hardware cursor plane (DMA4 across source-split LM0+LM1, or DMA4+DMA5 on 2-link). */
 bool baldur_dpu_cursor_capable(void);
 uint32_t baldur_dpu_cursor_map(const uint64_t *pages, uint32_t npages, uint64_t valid_bytes);
 bool baldur_dpu_cursor_unmap(uint32_t npages);
 bool baldur_dpu_cursor_set(uint32_t iova, uint32_t stride, uint32_t surf_w, uint32_t surf_h,
                            int32_t panel_x, int32_t panel_y, uint32_t w, uint32_t h);
 bool baldur_dpu_cursor_hide(void);
+
+/* DPU v13.0 multi-layer hardware composition (up to 4 layers on DP-disjoint SSPPs:
+ * Layer 0 = boot VIG0+VIG1; Overlays/Cursor = VIG2, VIG3, DMA4, DMA5;
+ * DMA0..DMA3 + CTL1 + LM2..LM5 + INTF0 remain 100% reserved for WujiDp external DP). */
+#define BALDUR_DPU_MAX_LAYERS     4u
+#define BALDUR_DPU_ML_SLOT_MASK   0x0f7fu /* 11 slots: 0..6, 8..11; reserves slot 7 (0x8e000000) for SC_CURSOR_IOVA */
+
+extern volatile uint32_t baldur_dpu_ml_state;
+uint32_t baldur_dpu_ml_map(unsigned slot, const uint64_t *pages, unsigned count);
+uint32_t baldur_dpu_quarantined_slot_mask(void);
+bool baldur_dpu_set_direct_mode(bool enable);
+bool baldur_dpu_direct_mode_active(void);
+void baldur_dpu_direct_disable(void);
+
+struct baldur_dpu_ml_layer {
+	bool active;
+	bool is_cursor;
+	uint32_t iova;
+	uint32_t stride;
+	uint32_t format;
+	uint32_t planes;
+	uint16_t sx, sy, sw, sh;
+	uint16_t dx, dy, dw, dh;
+};
+
+bool baldur_dpu_ml_capable(void);
+uint32_t baldur_dpu_ml_max_layers(void);
+bool baldur_dpu_ml_can_scanout(const struct baldur_dpu_ml_layer *layers, uint32_t count,
+                               uint32_t background_argb, bool allow_cursor);
+bool baldur_dpu_ml_present(const struct baldur_dpu_ml_layer *layers, uint32_t count,
+                           uint32_t background_argb, bool fast_flip, bool allow_cursor);
+bool baldur_dpu_ml_poll_latched(void);
+uint32_t baldur_dpu_frame_counter(void);
+bool baldur_dpu_slot_valid_iova(uint32_t iova, uint64_t needed_bytes);
+void baldur_dpu_ml_counts(uint64_t *ml_flips, uint64_t *ml_fast_flips,
+                          uint32_t *hw_max_layers, uint32_t *cur_active_layers);
 
 struct baldur_dpu_frame_meta {
 	uint32_t fourcc;
@@ -170,7 +206,10 @@ struct baldur_dpu_frame_meta {
 	bool valid;
 };
 
+void baldur_dpu_early_init(void);
 void baldur_dpu_start(void);
+bool baldur_dpu_hw_cursor_enabled(void);
+uint32_t baldur_dpu_desired_layers(void);
 void baldur_dpu_note_prepare(void);
 void baldur_dpu_note_skip_notfull(const uint32_t srcRect[4], const uint32_t dstRect[4],
                                   uint64_t surfW, uint64_t surfH,

@@ -6,6 +6,7 @@
 // GpuSpace on ArmSmmu4KPaged, 4-ring CP preemption BaldurA840Rings, GpuWalker with
 // TLBI + Qualcomm PRR discard, clock pairing, GIC SPI 300 IRQ, and genuine hang recovery).
 #include "BaldurA840Hw.h"
+#include "BaldurA840FenceTracker.h"
 #include "BaldurA840Regs.h"
 #include "BaldurA840Rings.h"
 #include "BaldurA840Tables.h"
@@ -61,6 +62,8 @@ static_assert(A840_PREEMPT_RECORD_BASE >= A840_GMEM_WINDOW_END,
               "preemption records must lie outside GMEM exclusion window [0x04000000, 0x20000000)");
 static_assert(A840_PREEMPT_RECORD_BASE + uint64_t(GpuRings::Count) * A840_PREEMPT_RECORD_STRIDE <= (1ull << 32),
               "all 4 preemption records must lie below 4 GiB");
+static_assert(BaldurPerRingFenceTracker::kRingCount == GpuRings::Count,
+              "per-ring fence tracker ring count must match GpuRings::Count");
 
 /* Exposed for thermal/body DCVS ceilings (matches BaldurA840Core.c contract). */
 extern "C" {
@@ -429,6 +432,8 @@ IOLock *gTlbLock = nullptr;
 /* Core TurnipMetal engine */
 GpuSpace gSpace;
 BaldurA840Rings gRings;
+BaldurPerRingFenceTracker gFenceTracker;
+IOSimpleLock *gFenceLock = nullptr;
 GpuDevice gDevice;
 BaldurA840ClockPair gBootClocks{};
 
@@ -2991,13 +2996,15 @@ extern "C" int baldur_turnip_hw_bringup(void)
     gHfiLock = IOLockAlloc();
     gApertureLock = IOLockAlloc();
     gDiagLock = IOLockAlloc();
+    gFenceLock = IOSimpleLockAlloc();
     gRetireCall = GpuCallAllocate(retireCallFn, nullptr);
     gRecoverCall = GpuCallAllocate(recoverCallFn, nullptr);
     if (!gScmLock || !gTlbLock || !gRecoverLock || !gHfiLock ||
-        !gApertureLock || !gDiagLock || !gRetireCall || !gRecoverCall) {
+        !gApertureLock || !gDiagLock || !gFenceLock || !gRetireCall || !gRecoverCall) {
         __atomic_store_n(&bringupState, 3u, __ATOMIC_RELEASE);
         return 0;
     }
+    gFenceTracker.reset();
 
     uint32_t preemptArg = 1u;
     (void)PE_parse_boot_argn("baldur-turnip-preempt", &preemptArg, sizeof(preemptArg));
@@ -3311,19 +3318,32 @@ extern "C" int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns)
 
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
-    if (!baldur_a840_ready()) {
+    if (!baldur_a840_ready() || gRings.failed() || !gFenceLock) {
         return false;
     }
-    if (submitted) *submitted = gRings[GpuRings::Desktop].lastSubmitted();
-    if (retired) *retired = gRings[GpuRings::Desktop].completed();
+    uint32_t issued = 0u;
+    uint32_t ret = 0u;
+    const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gFenceLock);
+    uint32_t curSub[BaldurPerRingFenceTracker::kRingCount]{};
+    uint32_t curRet[BaldurPerRingFenceTracker::kRingCount]{};
+    for (unsigned r = 0u; r < GpuRings::Count; ++r) {
+        curRet[r] = gRings[r].completed();
+        curSub[r] = gRings[r].lastSubmitted();
+    }
+    gFenceTracker.query(curSub, curRet, &issued, &ret);
+    IOSimpleLockUnlockEnableInterrupt(gFenceLock, ints);
+    if (submitted) *submitted = issued;
+    if (retired) *retired = ret;
     return true;
 }
 
 extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *ring_retired)
 {
-    if (!native_adreno_fences(submitted, retired)) {
+    uint32_t ret = 0u;
+    if (!native_adreno_fences(submitted, &ret)) {
         return false;
     }
-    if (ring_retired) *ring_retired = gRings[GpuRings::Desktop].completed();
+    if (retired) *retired = ret;
+    if (ring_retired) *ring_retired = ret;
     return true;
 }

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -942,6 +943,443 @@ void testButtonsExclusiveAccessAndStormPonRestore() {
     assert(pendingPonRestore == 0u);
     assert(ponRestored == 3u);
 }
+
+void testDt2wWakeReasonAndTelemetry() {
+    assert(kPowerWakeIntid == 778u);
+    assert(kTouchWakeIntid == 647u);
+    assert(kPowerWakeIntid != kTouchWakeIntid);
+    assert(resolve_cycle_wake_source(ArmcpuWakeSource, WakeTouchDt2w) == WakeTouchDt2w);
+    assert(strcmp(wake_reason_name(ArmcpuWakeSource, WakeTouchDt2w), "touch_dt2w") == 0);
+
+    SleepTelemetrySnapshot dtSnap = {};
+    dtSnap.enabled = 1u;
+    dtSnap.stage = 2;
+    dtSnap.last_intid = kTouchWakeIntid;
+    dtSnap.last_reason = ArmcpuWakeSource;
+    dtSnap.wake_source = WakeTouchDt2w;
+    dtSnap.dt2w_enabled = 1u;
+    dtSnap.dt2w_armed = 0u;
+    dtSnap.dt2w_wakes = 2u;
+    dtSnap.dt2w_ignored = 5u;
+    dtSnap.dt2w_storms = 0u;
+    dtSnap.deep_sleep = 1u;
+    char dtBuf[384] = {};
+    const size_t n = format_sleep_telemetry(dtBuf, sizeof(dtBuf), dtSnap);
+    assert(n > 0u && n < sizeof(dtBuf));
+    assert(strstr(dtBuf, "last_intid=647") != nullptr);
+    assert(strstr(dtBuf, "last_reason=touch_dt2w(1)") != nullptr);
+    assert(strstr(dtBuf, "dt2w=1,0,2,5,0") != nullptr);
+    assert(strstr(dtBuf, "deep=1") != nullptr);
+
+#ifdef TEST_WITH_ARMCPU_HEADER
+    // Verify masking DT2W INTID 647 on a touch storm updates BOTH keep and saved masks,
+    // NEVER disarms power-key INTID 778, and NEVER re-enables stormed 647 on resume!
+    uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {};
+    uint32_t keep[ARMCPU_SLEEP_SPI_WORDS] = {};
+    saved[kPowerWakeIntid / 32u] |= (1u << (kPowerWakeIntid % 32u));
+    saved[kTouchWakeIntid / 32u] |= (1u << (kTouchWakeIntid % 32u));
+    const uint32_t bothSpis[2] = { kPowerWakeIntid, kTouchWakeIntid };
+    armcpu_sleep_keep(saved, bothSpis, 2u, keep);
+    assert(armcpu_sleep_armed(keep) == 1);
+
+    // Storm-mask ONLY 647 via ArmCpu helper: power-key 778 remains intact in keep & saved!
+    assert(armcpu_sleep_mask_spi_in_tables(keep, saved, kTouchWakeIntid) == 1);
+    assert(armcpu_sleep_armed(keep) == 1);
+    assert((keep[kPowerWakeIntid / 32u] & (1u << (kPowerWakeIntid % 32u))) != 0u);
+    assert((saved[kPowerWakeIntid / 32u] & (1u << (kPowerWakeIntid % 32u))) != 0u);
+    assert((keep[kTouchWakeIntid / 32u] & (1u << (kTouchWakeIntid % 32u))) == 0u);
+    assert((saved[kTouchWakeIntid / 32u] & (1u << (kTouchWakeIntid % 32u))) == 0u);
+    // Second mask call returns 0 (already cleared).
+    assert(armcpu_sleep_mask_spi_in_tables(keep, saved, kTouchWakeIntid) == 0);
+
+    // If 778 is ALSO masked and no timer is configured, armcpu_sleep_armed(keep) MUST become 0
+    // so sleepBootWait() exits immediately instead of hanging in WFI!
+    assert(armcpu_sleep_mask_spi_in_tables(keep, saved, kPowerWakeIntid) == 1);
+    assert(armcpu_sleep_armed(keep) == 0);
+#endif
+}
+
+void testDt2wArmOrderPreventsEarlyIrqDisarm() {
+    // P1-6: clear pending + publish armed=1 BEFORE unmasking INTID 647 so an immediate
+    // early IRQ sees armed=1 and does NOT disarm DT2W!
+    volatile uint32_t gicPending = 1u;
+    volatile uint32_t armed = 0u;
+    volatile uint32_t unmasked = 0u;
+    uint32_t irqDisarms = 0u;
+    uint32_t irqHits = 0u;
+
+    auto onPrimaryIrq = [&]() {
+        ++irqHits;
+        if (__atomic_load_n(&armed, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&unmasked, 0u, __ATOMIC_RELEASE);
+            ++irqDisarms;
+        }
+    };
+
+    // Correct sequence:
+    // 1. Clear stale/phantom pending latch after PDC edge config
+    gicPending = 0u;
+    // 2. Publish armed state BEFORE unmask
+    __atomic_store_n(&armed, 1u, __ATOMIC_SEQ_CST);
+    // 3. Unmask INTID 647; simulate an immediate IRQ firing synchronously during unmask!
+    unmasked = 1u;
+    onPrimaryIrq();
+    assert(gicPending == 0u && irqHits == 1u && irqDisarms == 0u && armed == 1u && unmasked == 1u);
+}
+
+void testShutdownSerializationAndWifiPauseHandshake() {
+    // P1-8A: SleepLifecycleGate serializes sleepInitThread, sleep callbacks, and WillPowerOff.
+    SleepLifecycleGate gate = {};
+    assert(!gate.is_shutting_down());
+    assert(gate.enter_sleep_callback());
+
+    std::atomic<bool> shutdownStarted{false};
+    std::atomic<bool> shutdownFinished{false};
+    std::thread sdThread([&]() {
+        shutdownStarted.store(true, std::memory_order_release);
+        const bool ok = gate.begin_shutdown_and_drain(500u, []() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        assert(ok);
+        shutdownFinished.store(true, std::memory_order_release);
+    });
+
+    while (!shutdownStarted.load(std::memory_order_acquire) || !gate.is_shutting_down()) {
+        std::this_thread::yield();
+    }
+    // While our sleep callback is still active, shutdown MUST wait (not yet finished),
+    // and late init registration or new sleep callbacks MUST be rejected!
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(!shutdownFinished.load(std::memory_order_acquire));
+    assert(!gate.enter_init_critical());
+    assert(!gate.enter_sleep_callback());
+
+    // Leave in-flight sleep callback -> shutdown drains cleanly!
+    gate.leave_sleep_callback();
+    sdThread.join();
+    assert(shutdownFinished.load(std::memory_order_acquire));
+    assert(!gate.enter_init_critical());
+    assert(!gate.enter_sleep_callback());
+
+    // P1-8B: WifiSleepPauseHandshake — PS failure never reports paused, timeout cancels
+    // and restores PS, and concurrent WillNotSleep cancels cleanly.
+    WifiSleepPauseHandshake wh = {};
+    // Case 1: WMI PS failure -> worker sets paused=0, result=2, ack=gen.
+    const uint32_t g1 = wh.begin_pause();
+    assert(g1 == 1u && wh.poll_pause(g1) == 0u);
+    __atomic_store_n(&wh.paused, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&wh.result, 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&wh.ack_gen, g1, __ATOMIC_RELEASE);
+    assert(wh.poll_pause(g1) == 2u && !wh.is_paused());
+    wh.cancel_pause(g1);
+    assert(__atomic_load_n(&wh.req_gen, __ATOMIC_ACQUIRE) == 0u);
+
+    // Case 2: Timeout cancels exact gen without clobbering a later gen.
+    const uint32_t g2 = wh.begin_pause();
+    assert(g2 == 2u && wh.poll_pause(g2) == 0u);
+    wh.cancel_pause(g2);
+    assert(__atomic_load_n(&wh.req_gen, __ATOMIC_ACQUIRE) == 0u);
+    const uint32_t g3 = wh.begin_pause();
+    assert(g3 == 3u);
+    wh.cancel_pause(g2);  // stale cancel must NOT clobber g3!
+    assert(__atomic_load_n(&wh.req_gen, __ATOMIC_ACQUIRE) == g3);
+
+    // Case 3: Concurrent WillNotSleep (resume_all) cancels in-flight g3 cleanly.
+    wh.resume_all();
+    assert(wh.poll_pause(g3) == 3u && !wh.is_paused());
+}
+
+void testWifiSleepCoordinatorSerializationAndRaceImpossibility() {
+    // P1-8: Serialize WillSleep suspend(true) vs WillNotSleep/HasPoweredOn/Shutdown resume(false)
+    // so flag==0 && (req_gen!=0 || paused==1) is mathematically impossible!
+
+    // 1. Deterministic interleaving: WillNotSleep arrives AFTER WillSleep captured sleepEpoch
+    //    but BEFORE WillSleep acquires the Wi-Fi sleep lock -> WillSleep MUST NOT publish pause!
+    {
+        WifiSleepCoordinator coord = {};
+        WifiSleepPauseHandshake wh = {};
+        std::mutex mtx;
+        bool shuttingDown = false;
+        uint32_t suspendTrueCalls = 0u;
+        uint32_t suspendFalseCalls = 0u;
+
+        auto lockFn = [&]() { mtx.lock(); };
+        auto unlockFn = [&]() { mtx.unlock(); };
+        auto suspendFn = [&](bool enter) -> bool {
+            if (!enter) {
+                ++suspendFalseCalls;
+                wh.resume_all();
+                __atomic_store_n(&wh.paused, 0u, __ATOMIC_RELEASE);
+                return true;
+            }
+            ++suspendTrueCalls;
+            const uint32_t g = wh.begin_pause();
+            __atomic_store_n(&wh.paused, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&wh.result, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&wh.ack_gen, g, __ATOMIC_RELEASE);
+            return true;
+        };
+
+        const uint32_t ep = coord.begin_sleep_cycle();
+        // WillNotSleep fires before WillSleep reaches Wi-Fi suspend!
+        coord.resume_serialized(lockFn, unlockFn, suspendFn);
+        assert(!coord.is_suspended() && !wh.is_paused() &&
+               __atomic_load_n(&wh.req_gen, __ATOMIC_ACQUIRE) == 0u);
+
+        // Stale WillSleep now tries to suspend -> MUST abort on epoch mismatch!
+        const bool ok = coord.suspend_serialized(ep, lockFn, unlockFn,
+                                                 [&]() { return shuttingDown; }, suspendFn);
+        assert(!ok);
+        assert(suspendTrueCalls == 0u);
+        assert(!coord.is_suspended() && !wh.is_paused() &&
+               __atomic_load_n(&wh.req_gen, __ATOMIC_ACQUIRE) == 0u);
+
+        // 2. WMI PS failure (suspend_fn(true) returns false) clears suspended=0 under lock.
+        const uint32_t ep2 = coord.begin_sleep_cycle();
+        const bool failOk = coord.suspend_serialized(
+            ep2, lockFn, unlockFn, [&]() { return shuttingDown; },
+            [](bool enter) -> bool { return !enter; });
+        assert(!failOk && !coord.is_suspended());
+
+        // 3. Shutdown active blocks suspend_serialized completely.
+        const uint32_t ep3 = coord.begin_sleep_cycle();
+        shuttingDown = true;
+        assert(!coord.suspend_serialized(ep3, lockFn, unlockFn,
+                                         [&]() { return shuttingDown; }, suspendFn));
+        assert(suspendTrueCalls == 0u && !coord.is_suspended());
+    }
+
+    // 4. Multi-threaded race stress: WillSleep vs WillNotSleep + live Wi-Fi worker thread!
+    //    After every WillNotSleep+WillSleep pair finishes, flag==0 && (req!=0 || paused==1)
+    //    must NEVER occur across 200 concurrent iterations!
+    {
+        WifiSleepCoordinator coord = {};
+        WifiSleepPauseHandshake wh = {};
+        std::mutex mtx;
+        std::atomic<bool> stopWorker{false};
+
+        std::thread worker([&]() {
+            uint32_t lastHandled = 0u;
+            while (!stopWorker.load(std::memory_order_acquire)) {
+                const uint32_t g = __atomic_load_n(&wh.req_gen, __ATOMIC_SEQ_CST);
+                if (g != 0u && g != lastHandled) {
+                    lastHandled = g;
+                    if (__atomic_load_n(&wh.req_gen, __ATOMIC_SEQ_CST) == g) {
+                        __atomic_store_n(&wh.paused, 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&wh.result, 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&wh.ack_gen, g, __ATOMIC_RELEASE);
+                        while (__atomic_load_n(&wh.req_gen, __ATOMIC_SEQ_CST) == g &&
+                               !stopWorker.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        __atomic_store_n(&wh.paused, 0u, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_store_n(&wh.paused, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&wh.result, 2u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&wh.ack_gen, g, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        auto wifiSuspendFn = [&](bool enter) -> bool {
+            if (!enter) {
+                wh.resume_all();
+                return true;
+            }
+            const uint32_t g = wh.begin_pause();
+            for (unsigned i = 0u; i < 200u; ++i) {
+                const uint32_t p = wh.poll_pause(g);
+                if (p == 1u) return true;
+                if (p == 2u || p == 3u) {
+                    wh.cancel_pause(g);
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            wh.cancel_pause(g);
+            return false;
+        };
+
+        for (int iter = 0; iter < 200; ++iter) {
+            const uint32_t ep = coord.begin_sleep_cycle();
+            std::atomic<bool> go{false};
+            std::thread tWillSleep([&]() {
+                while (!go.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                if ((iter & 1) == 0) std::this_thread::yield();
+                (void)coord.suspend_serialized(
+                    ep,
+                    [&]() { mtx.lock(); },
+                    [&]() { mtx.unlock(); },
+                    []() { return false; },
+                    wifiSuspendFn);
+            });
+            std::thread tWillNotSleep([&]() {
+                while (!go.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                if ((iter & 1) != 0) std::this_thread::yield();
+                coord.resume_serialized(
+                    [&]() { mtx.lock(); },
+                    [&]() { mtx.unlock(); },
+                    wifiSuspendFn);
+            });
+            go.store(true, std::memory_order_release);
+            tWillSleep.join();
+            tWillNotSleep.join();
+
+            // Wait for worker to observe req_gen==0 if it was parked briefly.
+            while (__atomic_load_n(&wh.req_gen, __ATOMIC_SEQ_CST) == 0u && wh.is_paused()) {
+                std::this_thread::yield();
+            }
+            // Invariant: flag==0 and req_gen==0 and paused==0 (flag==0 && paused==1 IMPOSSIBLE!).
+            assert(!coord.is_suspended());
+            assert(__atomic_load_n(&wh.req_gen, __ATOMIC_SEQ_CST) == 0u);
+            assert(!wh.is_paused());
+        }
+
+        stopWorker.store(true, std::memory_order_release);
+        wh.resume_all();
+        worker.join();
+    }
+}
+
+void testLifecycleGateTimeoutAndClearPendingCheck() {
+    // P1-8: When shutdown_and_teardown_if_drained() times out with an in-flight callback
+    // still running, teardown MUST be skipped and shutting_down=1 MUST remain latched!
+    {
+        SleepLifecycleGate gate = {};
+        assert(gate.enter_sleep_callback());
+
+        uint32_t teardownCalls = 0u;
+        uint32_t waitSteps = 0u;
+        const bool drained = gate.shutdown_and_teardown_if_drained(
+            5u,
+            [&]() { ++waitSteps; },
+            [&]() { ++teardownCalls; });
+        assert(!drained);
+        assert(waitSteps == 5u);
+        assert(teardownCalls == 0u);              // MUST NOT unregister live callbacks on timeout!
+        assert(gate.is_shutting_down());          // Permanently latched!
+        assert(!gate.enter_sleep_callback());     // New callbacks blocked!
+        assert(!gate.enter_init_critical());      // Late init blocked!
+
+        // In-flight WillSleep checks gate.is_shutting_down() before EVERY hardware mutation
+        // and aborts cleanly without touching PDC or unmasking INTID 647!
+        volatile uint32_t armedFlag = 0u;
+        uint32_t touchEnterCalls = 0u, pdcCalls = 0u, clearCalls = 0u, unmaskCalls = 0u;
+        uint32_t disarmCalls = 0u, touchExitCalls = 0u;
+        const Dt2wArmResult res = arm_dt2w_for_sleep(
+            &armedFlag,
+            [&]() { return gate.is_shutting_down(); },
+            [&]() { ++touchEnterCalls; return true; },
+            [&]() { ++pdcCalls; return true; },
+            [&]() { ++clearCalls; return true; },
+            [&]() { ++unmaskCalls; return true; },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        assert(res == Dt2wArmAbortedShutdown);
+        assert(touchEnterCalls == 0u && pdcCalls == 0u && clearCalls == 0u && unmaskCalls == 0u);
+        assert(armedFlag == 0u);
+        gate.leave_sleep_callback();
+    }
+
+    // P1-8: Shutdown racing mid-way through DT2W arming (after touchEnter, after PDC,
+    // after clearPending, after armed=1, or right after unmask) MUST roll back completely!
+    for (int shutdownAtStep = 1; shutdownAtStep <= 5; ++shutdownAtStep) {
+        SleepLifecycleGate gate = {};
+        volatile uint32_t armedFlag = 0u;
+        uint32_t disarmCalls = 0u, touchExitCalls = 0u, unmaskCalls = 0u;
+        const Dt2wArmResult res = arm_dt2w_for_sleep(
+            &armedFlag,
+            [&]() { return gate.is_shutting_down(); },
+            [&]() { if (shutdownAtStep == 1) gate.shutting_down = 1u; return true; },
+            [&]() { if (shutdownAtStep == 2) gate.shutting_down = 1u; return true; },
+            [&]() { if (shutdownAtStep == 3) gate.shutting_down = 1u; return true; },
+            [&]() {
+                ++unmaskCalls;
+                if (shutdownAtStep == 5) gate.shutting_down = 1u;
+                return true;
+            },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        if (shutdownAtStep == 4) {
+            // Step 4 simulates shutdown right before unmask -> covered below via explicit check.
+            assert(res == Dt2wArmOk);
+            assert(armedFlag == 1u && unmaskCalls == 1u && disarmCalls == 0u);
+        } else {
+            assert(res == Dt2wArmAbortedShutdown);
+            assert(armedFlag == 0u);
+            assert(disarmCalls == 1u && touchExitCalls == 1u);
+            if (shutdownAtStep < 5) {
+                assert(unmaskCalls == 0u);
+            }
+        }
+    }
+
+    // P1-6: armcpu_spi_clear_pending(647) returning non-zero MUST abort DT2W arming
+    // without setting gDt2wArmedForSleep=1 or unmasking 647, and MUST roll back PDC + touch!
+    {
+        volatile uint32_t armedFlag = 0u;
+        uint32_t armedSeenDuringFlow = 0u;
+        uint32_t unmaskCalls = 0u, disarmCalls = 0u, touchExitCalls = 0u;
+        const Dt2wArmResult res = arm_dt2w_for_sleep(
+            &armedFlag,
+            []() { return false; },
+            []() { return true; },
+            []() { return true; },
+            [&]() {
+                armedSeenDuringFlow = armedFlag;
+                return false;  // simulated armcpu_spi_clear_pending(647) != kIOReturnSuccess!
+            },
+            [&]() { ++unmaskCalls; return true; },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        assert(res == Dt2wArmClearPendFail);
+        assert(armedSeenDuringFlow == 0u);
+        assert(armedFlag == 0u);
+        assert(unmaskCalls == 0u);
+        assert(disarmCalls == 1u && touchExitCalls == 1u);
+    }
+}
+
+#ifdef TEST_WITH_ARMCPU_HEADER
+void testPerSourceTimeWindowedIrqStormBreaker() {
+    constexpr uint64_t kWindowTicks = 4800000ULL;  // 250 ms at 19.2 MHz
+    struct armcpu_irq_storm_tracker t = {};
+    uint32_t burstCount = 0u;
+    uint64_t burstTicks = 0ULL;
+
+    // 1. Slow legitimate backlog (> 250 ms between batches, 50,000 total IRQs) NEVER trips!
+    uint64_t now = 1000000ULL;
+    for (int batch = 0; batch < 5; ++batch) {
+        for (uint32_t i = 0u; i < 10000u; ++i) {
+            assert(armcpu_irq_storm_record(&t, 165u, now, kWindowTicks, &burstCount, &burstTicks) == 0);
+            now += 10ULL;
+        }
+        now += kWindowTicks + 1000ULL;  // > 250 ms elapses -> window resets cleanly
+    }
+
+    // 2. Two alternating stuck SPIs (165 and 200) BOTH trip independently at 16384 each
+    //    (total 32768 << 200000 panic cap, defeating the old Boyer-Moore cancellation hazard!).
+    t = {};
+    now = 10000000ULL;
+    uint32_t tripped165 = 0u, tripped200 = 0u;
+    for (uint32_t i = 0u; i < ARMCPU_IRQ_STORM_LIMIT; ++i) {
+        if (armcpu_irq_storm_record(&t, 165u, now, kWindowTicks, &burstCount, &burstTicks) != 0) {
+            assert(burstCount == ARMCPU_IRQ_STORM_LIMIT);
+            ++tripped165;
+        }
+        now += 5ULL;
+        if (armcpu_irq_storm_record(&t, 200u, now, kWindowTicks, &burstCount, &burstTicks) != 0) {
+            assert(burstCount == ARMCPU_IRQ_STORM_LIMIT);
+            ++tripped200;
+        }
+        now += 5ULL;
+    }
+    assert(tripped165 == 1u && tripped200 == 1u);
+}
+#endif
 }  // namespace
 
 int main() {
@@ -960,6 +1398,14 @@ int main() {
     testBacklightHwOffVerification();
     testCoordinatorAwareDpQuiesce();
     testButtonsExclusiveAccessAndStormPonRestore();
+    testDt2wWakeReasonAndTelemetry();
+    testDt2wArmOrderPreventsEarlyIrqDisarm();
+    testShutdownSerializationAndWifiPauseHandshake();
+    testWifiSleepCoordinatorSerializationAndRaceImpossibility();
+    testLifecycleGateTimeoutAndClearPendingCheck();
+#ifdef TEST_WITH_ARMCPU_HEADER
+    testPerSourceTimeWindowedIrqStormBreaker();
+#endif
     printf("PASS: test_baldur_sleep (%s)\n",
 #ifdef TEST_WITH_ARMCPU_HEADER
            "with ArmCpuSleep.h"

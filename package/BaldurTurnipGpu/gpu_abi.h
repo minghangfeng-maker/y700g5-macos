@@ -7,7 +7,7 @@
  * itself a timeline). A handle names one of them within one connection. A field documented as zero is refused when it is not. */
 /* What a program opens the driver with carries this version, and the kernel knows its own only: raised by every change of this file that a
  * program and a kernel built apart would not both understand. */
-enum { GpuAbiVersion = 2, GpuOpenType = 0x41330000 | GpuAbiVersion };
+enum { GpuAbiVersion = 3, GpuOpenType = 0x41330000 | GpuAbiVersion };
 enum { GpuWindowOpenType = 0x20 };                   /* IOKit's, of its IOAccelSurface functions: GpuWindows.cpp */
 
 enum GpuMethod {               /* input -> output */
@@ -16,7 +16,6 @@ enum GpuMethod {               /* input -> output */
     GpuMethodBoState,          /* GpuBoState -> GpuBoState, the state it was in */
     GpuMethodQueueCreate,      /* none -> GpuQueueCreated */
     GpuMethodEventCreate,      /* GpuEventCreate -> GpuEventCreated */
-    GpuMethodEventExport,      /* GpuHandle -> GpuPort */
     GpuMethodEventSignal,      /* GpuPoint -> none */
     GpuMethodSubmit,           /* GpuSubmit and its arrays -> GpuSubmitted */
     GpuMethodWait,             /* GpuWait and its points -> none; Success, Timeout (also early, when a signal interrupts the thread), or
@@ -30,7 +29,6 @@ enum GpuMethod {               /* input -> output */
 enum { GpuMaxInput = 4096 };   /* what IOKit copies inline */
 
 struct GpuHandle { uint64_t handle; };
-struct GpuPort { uint32_t name, zero; };             /* a Mach send right in the caller's task */
 struct GpuPoint { uint64_t handle, value; };         /* of an Event or a Queue: reached once its value is at least this */
 
 /* Mapped read only into the task at open: everything a client polls. */
@@ -87,7 +85,9 @@ struct GpuBoState { uint64_t handle; uint32_t state, zero; };
  * queue did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
 struct GpuQueueCreated { uint64_t handle; uint32_t value_slot, fault_slot; };
 
-struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an event exported by another task, and initial zero; or zero */
+/* port: zero, or the caller's of an IOSurfaceSharedEvent, and initial zero: then the two have one value, which others raise as well. The
+ * slot of such an event may be behind until a job waits for it, and GpuMethodWait refuses it: IOSurface waits for it. */
+struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };
 struct GpuEventCreated { uint64_t handle; uint32_t value_slot, zero; };
 
 /* Followed by GpuIb[ibs], GpuSurfaceUse[surfaces], GpuPoint[waits], GpuPoint[signals]; the input is exactly that long. The job runs in

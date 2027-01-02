@@ -929,8 +929,8 @@ public:
         return false;
     }
     // macOS only asks here whether a timing generator runs, and it asks at more than one place (the log of its 5 s limit, a display without
-    // clients). Nothing is cancelled by it: the family empties its queue elsewhere, if at all, and track() sees that. No timing generator.
-    bool cancelSwapsAfterTimeout() override { return false; }
+    // clients). Nothing is cancelled by it: the family empties its queue at slot 471 (clear_up_swap_queue_gated), and track() sees that.
+    bool are_timings_enabled() const override { return false; }
 
     // The notices held back so far go to those who asked for them; none is left (read == write).
     void tellSwapInfo() {
@@ -1045,6 +1045,7 @@ public:
     // native_baldur_ext_adopt() replaces every unowned slot with the live family entry at boot.
     void completeCurrentSwap() override { native_legacy_parent_complete_current_swap(this); }
     void create_default_fb_surface() override { native_legacy_parent_create_default_surface(this); }
+    void clear_up_swap_queue_gated() override { native_legacy_parent_clear_swap_queue(this); }
 #define BALDUR_EXT_LEAF(n) __attribute__((noreturn)) void opaque##n() override { panic("BALDUR ExtDisplay: unowned slot %u", (unsigned)(n)); }
     BALDUR_EXT_LEAVES(BALDUR_EXT_LEAF)
 #undef BALDUR_EXT_LEAF

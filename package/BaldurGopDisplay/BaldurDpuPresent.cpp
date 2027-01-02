@@ -22,6 +22,7 @@
 #include <sys/sysctl.h>
 #include "BaldurDpu.h"
 #include "GopDisplayLayout.h"
+#include "NativeDpuBackend.h"
 
 SYSCTL_DECL(_kern);
 
@@ -31,6 +32,7 @@ uint32_t baldur_a840_issued(void);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 boolean_t preemption_enabled(void);
 bool baldur_internal_display_is_on(void);
+bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 /* Optional per-surface GPU write wait overridden strongly by libBaldurTurnipGpu.a.
  * Returns -1 when absent (BaldurA840), 0 when GPU writes to memory are done, else errno. */
 __attribute__((weak)) int baldur_gpu_wait_memory(IOMemoryDescriptor *memory, uint64_t timeout_ns) {
@@ -73,7 +75,7 @@ struct State {
     IOLock *lock;
     IOLock *cursorLock;
     bool on, pending, presenting;
-    bool ubwcEnabled, cursorEnabled;
+    bool ubwcEnabled, cursorEnabled, backendRegistered, directActive;
     Frame frame;
     uint64_t prepareSeq, offeredSeq, restoredSeq, prepareAt;
     uint64_t *pages;
@@ -82,6 +84,7 @@ struct State {
     Slot cursorSlot;
     int shown, previous;
     uint32_t mode, panelW, panelH;
+    uint32_t desiredLayers;
     uint64_t clock;
     uint64_t stats[10];
     uint64_t rej[6];      // [0] !on, [1] !powered, [2] !meta, [3] !ctx, [4] fmt/geom, [5] pending
@@ -95,7 +98,250 @@ struct State {
 State g;
 struct sysctl_oid gDpuOid;
 bool gDpuSysctlReg;
+NativeDpuBackendOps gBackendOps = {};
 void worker(void *, wait_result_t);
+
+static bool parseHwCursorBootArg() {
+    uint32_t cur = 1u;
+    if (PE_parse_boot_argn("baldur-hw-cursor", &cur, sizeof(cur))) {
+        return cur != 0u;
+    }
+    uint32_t legacy = 1u;
+    if (PE_parse_boot_argn("baldur-dpu-cursor", &legacy, sizeof(legacy))) {
+        return legacy != 0u;
+    }
+    return true;
+}
+
+static uint32_t parseDesiredLayersBootArg(uint32_t hwMax) {
+    if (hwMax < 1u) hwMax = 1u;
+    if (hwMax > BALDUR_DPU_MAX_LAYERS) hwMax = BALDUR_DPU_MAX_LAYERS;
+    uint32_t rot = 0u;
+    PE_parse_boot_argn("baldur-rotate", &rot, sizeof(rot));
+    if (rot == 90u || rot == 180u || rot == 270u) {
+        return 1u;
+    }
+    uint32_t explicitFull = 0u;
+    if (PE_parse_boot_argn("baldur-fullframe", &explicitFull, sizeof(explicitFull)) && explicitFull != 0u) {
+        return 1u;
+    }
+    uint32_t want = hwMax;
+    if (!PE_parse_boot_argn("baldur-dpu-layers", &want, sizeof(want))) {
+        if (!PE_parse_boot_argn("dpu-layers", &want, sizeof(want))) {
+            want = hwMax;
+        }
+    }
+    if (want < 1u) want = 1u;
+    if (want > hwMax) want = hwMax;
+    return want;
+}
+
+static bool convertBackendLayers(const native_dpu::LayerDesc *src, uint32_t count,
+                                 struct baldur_dpu_ml_layer out[BALDUR_DPU_MAX_LAYERS],
+                                 uint32_t *outCount) {
+    if (!src || count == 0u || count > BALDUR_DPU_MAX_LAYERS) return false;
+    /* Trim trailing empty/disabled layer slots (GopFramebuffer pads arrays to kMaxLayers=4). */
+    uint32_t trimmed = count;
+    while (trimmed > 0u && !src[trimmed - 1u].active) {
+        trimmed--;
+    }
+    if (trimmed == 0u) return false;
+    uint32_t activeCount = 0u;
+    for (uint32_t i = 0u; i < trimmed; ++i) {
+        out[i] = {};
+        if (!src[i].active) continue;
+        if (src[i].ubwc.active || src[i].video.enabled() || src[i].transfer != 0u) {
+            return false;
+        }
+        const uint32_t fmt = src[i].format;
+        if (fmt != kFourccLinearBgra && fmt != kFourccUbwcBga) {
+            return false;
+        }
+        const native_dpu::Geometry &gm = src[i].geom;
+        if (gm.scaled() || gm.sw == 0u || gm.sh == 0u || gm.dw == 0u || gm.dh == 0u ||
+            gm.sx > 0xffffu || gm.sy > 0xffffu || gm.sw > 0xffffu || gm.sh > 0xffffu ||
+            gm.dx > 0xffffu || gm.dy > 0xffffu || gm.dw > 0xffffu || gm.dh > 0xffffu) {
+            return false;
+        }
+        out[i].active = true;
+        /* NEVER blindly guess unpremultiplied LM_BLEND_COVERAGE from layer size <= 512x512:
+         * normal macOS overlays (and macOS premultiplied cursor surfaces) require LM_BLEND_PREMULTI.
+         * Only explicit cursor metadata/flag may select LM_BLEND_COVERAGE. */
+        out[i].is_cursor = false;
+        out[i].iova = src[i].iova;
+        out[i].stride = src[i].stride;
+        out[i].format = fmt;
+        out[i].planes = (fmt == kFourccUbwcBga) ? 1u : 0u;
+        out[i].sx = static_cast<uint16_t>(gm.sx);
+        out[i].sy = static_cast<uint16_t>(gm.sy);
+        out[i].sw = static_cast<uint16_t>(gm.sw);
+        out[i].sh = static_cast<uint16_t>(gm.sh);
+        out[i].dx = static_cast<uint16_t>(gm.dx);
+        out[i].dy = static_cast<uint16_t>(gm.dy);
+        out[i].dw = static_cast<uint16_t>(gm.dw);
+        out[i].dh = static_cast<uint16_t>(gm.dh);
+        activeCount++;
+    }
+    if (activeCount == 0u) return false;
+    if (outCount) *outCount = trimmed;
+    return true;
+}
+
+static bool baldurDpuBackendBlank(void *, bool blankOn);
+
+static bool baldurDpuBackendStart(void *, uint32_t width, uint32_t height, uint32_t) {
+    if (!baldur_dpu_ready() || !baldur_dpu_ml_capable() ||
+        width != g.panelW || height != g.panelH) {
+        return false;
+    }
+    if (!baldur_dpu_set_direct_mode(true)) {
+        return false;
+    }
+    __atomic_store_n(&g.directActive, true, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void baldurDpuBackendStop(void *ctx) {
+    (void)baldurDpuBackendBlank(ctx, true);
+    __atomic_store_n(&g.directActive, false, __ATOMIC_RELEASE);
+    (void)baldur_dpu_set_direct_mode(false);
+}
+
+static bool baldurDpuBackendCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
+    if (!baldur_dpu_ready() || !baldur_dpu_ml_capable() || !baldur_internal_display_is_on()) {
+        return false;
+    }
+    struct baldur_dpu_ml_layer ml[BALDUR_DPU_MAX_LAYERS];
+    uint32_t n = 0u;
+    if (!convertBackendLayers(layers, layerCount, ml, &n)) {
+        return false;
+    }
+    return baldur_dpu_ml_can_scanout(ml, n, 0xff000000u, g.cursorEnabled);
+}
+
+static bool baldurDpuBackendPresentBg(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                                      uint32_t backgroundArgb, bool fastFlip, uint64_t *) {
+    if (!baldur_dpu_ready() || !baldur_dpu_ml_capable() || !baldur_internal_display_is_on()) {
+        return false;
+    }
+    struct baldur_dpu_ml_layer ml[BALDUR_DPU_MAX_LAYERS];
+    uint32_t n = 0u;
+    if (!convertBackendLayers(layers, layerCount, ml, &n)) {
+        return false;
+    }
+    return baldur_dpu_ml_present(ml, n, backgroundArgb, fastFlip, g.cursorEnabled);
+}
+
+static bool baldurDpuBackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                                    bool fastFlip, uint64_t *outLatchHint) {
+    return baldurDpuBackendPresentBg(ctx, layers, layerCount, 0xff000000u, fastFlip, outLatchHint);
+}
+
+static bool baldurDpuBackendBlank(void *, bool blankOn) {
+    if (!blankOn) return baldur_dpu_ready();
+    if (!baldur_dpu_ready()) return baldur_dpu_confirm_panel();
+    if (baldur_dpu_on_panel() && baldur_dpu_confirm_panel()) return true;
+    if (!baldur_dpu_panel()) return false;
+    return baldur_dpu_wait(0u, kLatchMs);
+}
+
+static bool baldurDpuBackendPollLatched(void *, uint64_t *outConfirmAbs) {
+    if (!baldur_dpu_ml_poll_latched()) {
+        return false;
+    }
+    if (outConfirmAbs) *outConfirmAbs = mach_absolute_time();
+    return true;
+}
+
+static bool baldurDpuBackendQueryFences(void *, const native_dpu::SurfaceKey *keys, uint32_t count,
+                                        uint32_t *issued, uint32_t *retired, uint32_t *status) {
+    if (!issued || !retired || !status) return false;
+    if (g.mode == 3u) {
+        *issued = 0u;
+        *retired = 0u;
+        *status = native_dpu::kFenceReadyGlobal;
+        return true;
+    }
+    if (!keys || count == 0u) {
+        *issued = 0u;
+        *retired = 0u;
+        *status = native_dpu::kFenceInvalidKey;
+        return false;
+    }
+    uint32_t sub = 0u, ret = 0u;
+    if (&native_adreno_fences && native_adreno_fences(&sub, &ret)) {
+        *issued = sub;
+        *retired = ret;
+        *status = native_dpu::kFenceReadyGlobal;
+        return true;
+    }
+    /* Fail-closed: if native_adreno_fences is unavailable or fails, defer commit
+     * (NEVER falsely claim kFenceReadyGlobal!). */
+    *issued = 0u;
+    *retired = 0u;
+    *status = native_dpu::kFenceUnavailable;
+    return false;
+}
+
+static uint32_t baldurDpuBackendFrameCounter(void *) {
+    if (!baldur_internal_display_is_on()) return 0u;
+    return baldur_dpu_frame_counter();
+}
+
+static void registerDpuBackend() {
+    if (g.backendRegistered || g.desiredLayers < 2u || !baldur_dpu_ml_capable() ||
+        !&native_dpu_register_backend) {
+        return;
+    }
+    /* Register in standby WITHOUT activating direct mode yet: direct mode is entered
+     * ONLY when NativeLegacyDisplay::startDirect() verifies dpu-scanout != 0 and
+     * calls baldurDpuBackendStart(). This ensures dpu-scanout=0 leaves the legacy
+     * 1-layer worker alive instead of occupying direct mode with no consumer. */
+    gBackendOps = {};
+    gBackendOps.abiVersion = native_dpu::kBackendAbiVersionV2;
+    gBackendOps.structSize = sizeof(NativeDpuBackendOps);
+    gBackendOps.capabilities = native_dpu::kCapMultiLayer | native_dpu::kCapFastFlip |
+                               native_dpu::kCapDefaultMultiLayer;
+    gBackendOps.name = "baldur-dpu13-v2";
+    gBackendOps.context = nullptr;
+    gBackendOps.start = baldurDpuBackendStart;
+    gBackendOps.stop = baldurDpuBackendStop;
+    gBackendOps.canScanout = baldurDpuBackendCanScanout;
+    gBackendOps.present = baldurDpuBackendPresent;
+    gBackendOps.blank = baldurDpuBackendBlank;
+    gBackendOps.pollLatched = baldurDpuBackendPollLatched;
+    gBackendOps.querySurfaceFences = baldurDpuBackendQueryFences;
+    gBackendOps.presentWithBackground = baldurDpuBackendPresentBg;
+    gBackendOps.frameCounter = baldurDpuBackendFrameCounter;
+    gBackendOps.internalSlotMask = BALDUR_DPU_ML_SLOT_MASK;
+    gBackendOps.defaultMaxLayers = g.desiredLayers;
+    if (native_dpu_register_backend(&gBackendOps) == 0) {
+        g.backendRegistered = true;
+        /* Advertise standby ML availability (bit 31 = 1, mode = 1) so startDirect()
+         * reaches ops->start(); sc.direct_ml_mode and g.directActive stay false until
+         * baldurDpuBackendStart() commits direct mode. */
+        __atomic_store_n(&baldur_dpu_ml_state, (1u << 31) | 1u, __ATOMIC_RELEASE);
+        printf("BALDUR DPU: registered NativeDpuBackendOps v2 standby (layers=%u/%u cursor=%u slots=0x%04x)\n",
+               g.desiredLayers, baldur_dpu_ml_max_layers(),
+               g.cursorEnabled ? 1u : 0u, gBackendOps.internalSlotMask);
+    }
+}
+
+static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req);
+
+static void registerDpuSysctl() {
+    if (gDpuSysctlReg) return;
+    gDpuOid.oid_parent = &sysctl__kern_children;
+    gDpuOid.oid_number = OID_AUTO;
+    gDpuOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gDpuOid.oid_name = "baldur_dpu";
+    gDpuOid.oid_handler = dpuSysctlHandler;
+    gDpuOid.oid_fmt = "A";
+    gDpuOid.oid_descr = "";
+    gDpuOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpuOid);
+    gDpuSysctlReg = true;
+}
 
 static void dpuActivate(uint32_t mode, bool explicitSysctl) {
     PE_Video video = {};
@@ -114,18 +360,12 @@ static void dpuActivate(uint32_t mode, bool explicitSysctl) {
         return;
     }
     if (mode >= 2u && !__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
-        uint32_t ubwcArg = 0u, curArg = 0u;
+        uint32_t ubwcArg = 0u;
         PE_parse_boot_argn("baldur-dpu-ubwc", &ubwcArg, sizeof(ubwcArg));
-        PE_parse_boot_argn("baldur-dpu-cursor", &curArg, sizeof(curArg));
-        /* Strictly fail-closed until hardware-verified (P1-7 / P1-8). */
         if (ubwcArg != 0u) {
             printf("BALDUR DPU: baldur-dpu-ubwc=%u refused (ENOTSUP: unverified DPU v13 UBWC switch)\n", ubwcArg);
         }
-        if (curArg != 0u) {
-            printf("BALDUR DPU: baldur-dpu-cursor=%u refused (ENOTSUP: requires atomic multi-layer commit queue)\n", curArg);
-        }
         g.ubwcEnabled = false;
-        g.cursorEnabled = false;
         g.shown = g.previous = -1;
         g.mode = mode;
         g.panelW = (uint32_t)video.v_width;
@@ -139,10 +379,22 @@ static void dpuActivate(uint32_t mode, bool explicitSysctl) {
             baldur_dpu_scanout_init(fb, bytes, g.panelW, g.panelH) == 0 &&
             kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
+            const bool wantCursor = parseHwCursorBootArg();
+            g.cursorEnabled = wantCursor && baldur_dpu_cursor_capable();
+            g.desiredLayers = parseDesiredLayersBootArg(baldur_dpu_ml_max_layers());
+            if (!explicitSysctl && g.desiredLayers >= 2u && baldur_dpu_ml_capable()) {
+                registerDpuBackend();
+            } else {
+                (void)baldur_dpu_set_direct_mode(false);
+                __atomic_store_n(&g.directActive, false, __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
-            printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u ubwc=%u cursor=%u/%u)\n",
-                   g.panelW, g.panelH, g.mode, g.ubwcEnabled ? 1u : 0u,
-                   g.cursorEnabled ? 1u : 0u, baldur_dpu_cursor_capable() ? 1u : 0u);
+            printf("BALDUR DPU: zero-copy scanout ACTIVE (%ux%u mode=%u direct=%u layers=%u/%u ubwc=%u cursor=%u/%u)\n",
+                   g.panelW, g.panelH, g.mode,
+                   __atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE) ? 1u : 0u,
+                   g.desiredLayers, baldur_dpu_ml_max_layers(),
+                   g.ubwcEnabled ? 1u : 0u, g.cursorEnabled ? 1u : 0u,
+                   baldur_dpu_cursor_capable() ? 1u : 0u);
         }
     }
 }
@@ -165,6 +417,9 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
     uint64_t ubwcFlips = 0, curSets = 0, curHides = 0;
     bool curCap = false;
     baldur_dpu_ext_counts(&ubwcFlips, &curSets, &curHides, &curCap);
+    uint64_t mlFlips = 0, mlFastFlips = 0;
+    uint32_t hwMaxLayers = 1u, curActiveLayers = 0u;
+    baldur_dpu_ml_counts(&mlFlips, &mlFastFlips, &hwMaxLayers, &curActiveLayers);
     uint64_t vbIrqs = 0;
     uint32_t vbArmed = 0, vbStray = 0, vbStorm = 0;
     int32_t vbRc = 0;
@@ -177,6 +432,7 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              "mode=%u on=%d pwr=%u ready=%d on_panel=%d panel=%ux%u flips=%llu latched=%llu "
              "mean_us=%llu max_us=%llu to=%llu faults=%llu offers=%llu done=%llu fb=%llu surf=%llu/%llu "
              "rej=%llu/%llu/%llu/%llu/%llu/%llu nf=%llu "
+             "layers=%u/%u(act=%u,ml=%llu,fast=%llu) "
              "ubwc=%u(flips=%llu) cursor=%u/%u(set=%llu,hide=%llu) vb=%llu(a=%u,s=%u,st=%u,wf=%u,rc=%d,hw=%x->%x,i=%u)",
              g.mode, __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ? 1 : 0,
              baldur_internal_display_is_on() ? 1u : 0u,
@@ -195,6 +451,8 @@ static int dpuSysctlHandler(struct sysctl_oid *, void *, int, struct sysctl_req 
              (unsigned long long)__atomic_load_n(&g.rej[4], __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g.rej[5], __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g.skipNotFull, __ATOMIC_RELAXED),
+             g.desiredLayers ? g.desiredLayers : 1u, hwMaxLayers, curActiveLayers,
+             (unsigned long long)mlFlips, (unsigned long long)mlFastFlips,
              g.ubwcEnabled ? 1u : 0u, (unsigned long long)ubwcFlips,
              g.cursorEnabled ? 1u : 0u, curCap ? 1u : 0u,
              (unsigned long long)curSets, (unsigned long long)curHides,
@@ -405,6 +663,22 @@ void present(const Frame &f) {
 void worker(void *, wait_result_t) {
     IOLockLock(g.lock);
     for (;;) {
+        /* Strictly mutually exclusive with direct NativeDpuBackendOps v2 mode:
+         * NEVER arm the 4 ms toPanel watchdog or revert layers while direct mode owns DPU! */
+        if (__atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE)) {
+            if (g.pending) {
+                const Frame dropped = g.frame;
+                g.pending = false;
+                IOLockUnlock(g.lock);
+                native_legacy_gpu_complete(dropped.display, kIOReturnUnsupported);
+                if (dropped.memory) dropped.memory->release();
+                IOLockLock(g.lock);
+            }
+            g.restoredSeq = g.prepareSeq;
+            g.offeredSeq = g.prepareSeq;
+            IOLockSleep(g.lock, &g.frame, THREAD_UNINT);
+            continue;
+        }
         if (!baldur_internal_display_is_on()) {
             Frame dropped = {};
             bool hadPending = false;
@@ -469,18 +743,7 @@ void startThread(void *, wait_result_t) {
     IOSleep(kSurveyDelayMs);
     const uint32_t mode = baldur_dpu_mode();
     g.mode = mode;
-    if (!gDpuSysctlReg) {
-        gDpuOid.oid_parent = &sysctl__kern_children;
-        gDpuOid.oid_number = OID_AUTO;
-        gDpuOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
-        gDpuOid.oid_name = "baldur_dpu";
-        gDpuOid.oid_handler = dpuSysctlHandler;
-        gDpuOid.oid_fmt = "A";
-        gDpuOid.oid_descr = "";
-        gDpuOid.oid_version = SYSCTL_OID_VERSION;
-        sysctl_register_oid(&gDpuOid);
-        gDpuSysctlReg = true;
-    }
+    registerDpuSysctl();
     if (mode >= 1u) {
         dpuActivate(mode, false);
     }
@@ -488,25 +751,72 @@ void startThread(void *, wait_result_t) {
 }
 }  // namespace
 
+extern "C" void baldur_dpu_early_init(void) {
+    static uint32_t earlyDone = 0u;
+    if (__atomic_exchange_n(&earlyDone, 1u, __ATOMIC_ACQ_REL)) return;
+    const uint32_t mode = baldur_dpu_mode();
+    g.mode = mode;
+    registerDpuSysctl();
+    /* Synchronously initialize DPU scanout & register NativeDpuBackendOps v2 BEFORE
+     * NativeLegacyDisplay::start()/registerService() when baldur-dpu>=2 so multi-layer
+     * IOMFBNumLayers and CursorPlane=1 are published before WindowServer opens IOMFB. */
+    if (mode >= 2u) {
+        dpuActivate(mode, false);
+    }
+}
+
 extern "C" void baldur_dpu_start(void) {
     static uint32_t started = 0;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
     }
 }
 
+extern "C" bool baldur_dpu_hw_cursor_enabled(void) {
+    return __atomic_load_n(&g.on, __ATOMIC_ACQUIRE) && g.cursorEnabled && baldur_dpu_cursor_capable();
+}
+
+extern "C" uint32_t baldur_dpu_desired_layers(void) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE) ||
+        !baldur_dpu_ml_capable()) {
+        return 1u;
+    }
+    return g.desiredLayers ? g.desiredLayers : 1u;
+}
+
+extern "C" void baldur_dpu_direct_disable(void) {
+    __atomic_store_n(&g.directActive, false, __ATOMIC_RELEASE);
+    (void)baldur_dpu_set_direct_mode(false);
+    if (g.backendRegistered && &native_dpu_unregister_backend) {
+        native_dpu_unregister_backend(&gBackendOps);
+        g.backendRegistered = false;
+    }
+    if (g.lock && !ml_at_interrupt_context() && ml_get_interrupts_enabled() && preemption_enabled()) {
+        IOLockLock(g.lock);
+        g.offeredSeq = g.prepareSeq;
+        g.restoredSeq = g.prepareSeq;
+        IOLockWakeup(g.lock, &g.frame, true);
+        IOLockUnlock(g.lock);
+    }
+}
+
 extern "C" void baldur_dpu_note_prepare(void) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE) ||
         !baldur_internal_display_is_on() ||
         ml_at_interrupt_context() || !ml_get_interrupts_enabled() || !preemption_enabled()) {
         return;
     }
     IOLockLock(g.lock);
-    g.prepareSeq++;
-    g.prepareAt = mach_absolute_time();
-    IOLockWakeup(g.lock, &g.frame, true);
+    if (!__atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE)) {
+        g.prepareSeq++;
+        g.prepareAt = mach_absolute_time();
+        IOLockWakeup(g.lock, &g.frame, true);
+    }
     IOLockUnlock(g.lock);
 }
 
@@ -558,7 +868,8 @@ extern "C" void baldur_dpu_note_skip_notfull(const uint32_t srcRect[4], const ui
 extern "C" bool baldur_dpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                  uint32_t width, uint32_t height, uint32_t format,
                                  const struct baldur_dpu_frame_meta *meta) {
-    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_add(&g.rej[0], 1u, __ATOMIC_RELAXED);
         return false;
     }
@@ -612,6 +923,7 @@ extern "C" bool baldur_dpu_cursor_offer(IOMemoryDescriptor *memory, uint32_t str
                                         int32_t panel_x, int32_t panel_y,
                                         uint32_t w, uint32_t h) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g.directActive, __ATOMIC_ACQUIRE) ||
         !baldur_internal_display_is_on() ||
         !g.cursorEnabled || !baldur_dpu_cursor_capable() ||
         !memory || !g.cursorLock || !g.cursorPages ||

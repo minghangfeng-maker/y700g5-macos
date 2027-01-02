@@ -1956,7 +1956,8 @@
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
-  "cancelSwapsAfterTimeout": 470,
+  "are_timings_enabled": 470,
+  "clear_up_swap_queue_gated": 471,
   "setNotifyTagMaskGated": 318,
   "factoryPortal": 361,
   "executeFactoryConfigurations": 362,
@@ -1983,7 +1984,8 @@
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
-  "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
+  "are_timings_enabled": "bool are_timings_enabled() const",
+  "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
   "create_default_fb_surface": "void create_default_fb_surface()",
   "setNotifyTagMaskGated": "IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0",
   "factoryPortal": "IOReturn factoryPortal(void *,task_t)=0",
@@ -2842,14 +2844,6 @@
   ],
   "opaque469": [
    "opaque469_114276",
-   "Ev"
-  ],
-  "cancelSwapsAfterTimeout": [
-   "opaque470_169538",
-   "Ev"
-  ],
-  "opaque471": [
-   "opaque471_150913",
    "Ev"
   ],
   "opaque472": [

@@ -56,9 +56,9 @@ IOReturn GpuScheduler::emit(GpuJob *job,unsigned on)
     return kIOReturnSuccess;
 }
 
-IOReturn GpuScheduler::place(bool *placed)
+IOReturn GpuScheduler::place(bool *placed,bool *ended)
 {
-    *placed=false;
+    *placed=*ended=false;
     if(halted_)return kIOReturnSuccess;
     IOReturn status=kIOReturnSuccess;
     for(;;) {                                          /* a job placed can be what an earlier one waits for */
@@ -87,7 +87,7 @@ IOReturn GpuScheduler::place(bool *placed)
         if(!next)pending_.last=best;
         *placed=true;
     }
-    complete();                                        /* a short one may have passed before it was on the list */
+    *ended=complete();                                 /* a short one may have passed before it was on the list */
     return status==kIOReturnBusy?kIOReturnSuccess:status;   /* a full ring: its next completion places more */
 }
 
@@ -133,17 +133,18 @@ void GpuScheduler::bound(GpuJob *job)
     end(job);
 }
 
-void GpuScheduler::abortUnplacedClosed()
+GpuJob *GpuScheduler::abortUnplacedClosed()
 {
-    GpuHeld held(completion_);
+    GpuJobList aborted;
     const auto drainList=[&](GpuJobList &list) {
         for(GpuJob **at=&list.first;*at;) {
             GpuJob *job=*at;
-            if(__atomic_load_n(&job->owner->closed,__ATOMIC_ACQUIRE)) {
+            if(__atomic_load_n(&job->owner->closed,__ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&job->marking,__ATOMIC_ACQUIRE)) {
                 *at=job->next;
                 if(!*at)list.last=at;
                 job->skipped=true;
-                done_.add(job);
+                aborted.add(job);
             } else {
                 at=&job->next;
             }
@@ -151,6 +152,7 @@ void GpuScheduler::abortUnplacedClosed()
     };
     drainList(pending_);
     drainList(binds_);
+    return aborted.take();
 }
 
 bool GpuScheduler::complete()

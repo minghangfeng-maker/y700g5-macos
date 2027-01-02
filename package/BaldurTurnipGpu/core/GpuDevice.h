@@ -19,6 +19,14 @@ struct GpuServices {
     IOMemoryMap *(*map)(IOMemoryDescriptor *,void *task,bool cached,uint64_t *address);
     void (*unmap)(IOMemoryMap *);
     void (*page_done)(void *page_owner);               /* nothing writes a connection's shared page any more */
+    /* The IOSurfaceSharedEvent (retained) that a port of the task names, or null; and its value, which takes no lock. */
+    void *(*event)(void *task,uint32_t port);
+    uint64_t (*event_value)(const void *event);
+    /* These call out, so never under a lock of the device's. event_notify: eventSignaled is called, on another thread, once the value is
+     * reached, at once when it is already. */
+    void (*event_signal)(void *event,uint64_t value);
+    IOReturn (*event_notify)(void *event,uint64_t value);
+    void (*event_done)(void *event);
 };
 struct GpuDeviceConfig {
     GpuRings *rings;
@@ -136,9 +144,9 @@ public:
     IOReturn useSurface(GpuConnection *,void *surface,IOMemoryDescriptor *,uint64_t offset,uint64_t bytes,GpuBoCreated *);
     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
-    IOReturn createEvent(GpuConnection *,GpuTimeline *shared,uint64_t initial,GpuEventCreated *);
-    GpuTimeline *copyEvent(GpuConnection *,uint64_t handle);                  /* retained; null unless it is an Event */
+    IOReturn createEvent(GpuConnection *,void *task,uint32_t port,uint64_t initial,GpuEventCreated *);
     IOReturn signal(GpuConnection *,const GpuPoint &);
+    void eventSignaled(const void *shared);
     IOReturn submit(GpuConnection *,const void *input,size_t bytes,uint64_t *value);
     IOReturn bind(GpuConnection *,const void *input,size_t bytes,uint64_t *value);
     IOReturn wait(GpuConnection *,const void *input,size_t bytes);
@@ -154,7 +162,7 @@ public:
 
     /* The fence interrupt. */
     void completed() {if(started_)scheduler_.complete();}
-    /* Soon after it, on a thread: references go, waiting jobs get their turn. */
+    /* Soon after it, on a thread: other programs hear of shared events, references go, waiting jobs get their turn. */
     void retired();
     /* About once a second, whether the GPU sleeps or not: when the system is short of memory, surfaces nothing used since the last tick give
      * their pages back; a lost interrupt is made good, and a job that never ends is found. */
@@ -172,13 +180,15 @@ public:
     size_t describe(char *out,size_t size);
     uint64_t wiredBytes() const {return __atomic_load_n(&wired_,__ATOMIC_RELAXED);}
     GpuSpace &space() {return *config_.space;}
+#ifdef GPU_HOST_TEST
+    bool holdsCoreLock() {return pages_.held() || lock_.held() || scheduler_.completion().held();}
+#endif
 
 private:
     enum : uint32_t {MaxHandles=65536,MaxIbDwords=0xfffff};   /* CP_INDIRECT_BUFFER's IB_SIZE, bits 0..19 (adreno_pm4.xml) */
     static constexpr uint64_t RenderAddresses=UINT64_C(64)<<30;   /* of the space's 512 GiB, what only the render server may take */
     GpuDeviceConfig config_{};
-    /* pages_ serializes what wires buffers and what gives pages back; lock_ everything else. pages_ comes first, then lock_, the scheduler's
-     * and the space's. */
+    /* pages_ serializes what wires buffers and what gives pages back; lock_ everything else: pages_ -> lock_ -> completion_ -> space. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
     GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr;
@@ -197,10 +207,19 @@ private:
     bool started_=false,lost_=false;
 
     GpuConnection *buried_=nullptr;                    /* unreferenced, to be freed outside lock_ */
+    enum : unsigned {EventLists=64};
+    GpuTimeline *shared_[EventLists]={};               /* the shared events', by their IOSurfaceSharedEvent */
+    GpuTimeline *buried_events_=nullptr;               /* and the unreferenced, to be freed outside lock_ */
+    GpuTimeline *to_arm_=nullptr;                      /* each counted */
 
     /* Suffix Locked: under lock_. */
     void dropLocked(GpuConnection *);
+    void dropTimelineLocked(GpuTimeline *);
     void bury();
+    GpuTimeline **sharedLocked(const void *shared);    /* what points to its timeline, or to the null where that one goes */
+    bool followLocked(GpuTimeline *);
+    void awaitLocked(GpuTimeline *,uint64_t value);
+    void arm();                                        /* without lock_, after whatever may have lined jobs up */
     uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
     IOReturn charge(uint64_t bytes,bool render_server);
     void refund(uint64_t bytes);
@@ -238,6 +257,7 @@ private:
     void mark(GpuJob *);
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);
+    bool retireDone();
     void drainLostUnplaced();
     void drive();
     void work();

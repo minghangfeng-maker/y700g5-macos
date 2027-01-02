@@ -41,8 +41,10 @@ void GpuDevice::close(GpuConnection *c)
         c->slots.wake();
     }
     mark(marked);
+    arm();
     GpuCallEnter(sweeper_);
     drive();
+    bury();
 }
 void GpuDevice::forget(GpuConnection *c)
 {
@@ -60,18 +62,32 @@ void GpuDevice::dropLocked(GpuConnection *c)
     *at=c->next;
     c->next=buried_;buried_=c;
 }
+void GpuDevice::dropTimelineLocked(GpuTimeline *t)
+{
+    if(--t->references)return;
+    if(!t->shared) {delete t;return;}
+    *sharedLocked(t->shared)=t->next_shared;
+    t->next_shared=buried_events_;buried_events_=t;
+}
 void GpuDevice::bury()
 {
     GpuConnection *dead;
+    GpuTimeline *events;
     {
         GpuHeld held(lock_);
         dead=buried_;buried_=nullptr;
+        events=buried_events_;buried_events_=nullptr;
     }
     while(GpuConnection *c=dead) {
         dead=c->next;
         config_.services.page_done(c->page_owner);
         delete[] c->handles;
         delete c;
+    }
+    while(GpuTimeline *t=events) {
+        events=t->next_shared;
+        config_.services.event_done(t->shared);
+        delete t;
     }
 }
 
@@ -146,7 +162,7 @@ void GpuDevice::dropHandleLocked(GpuConnection *c,GpuHandleEntry &e)
             GpuHeld held(scheduler_.completion());
             t->faults={};
         }
-        t->release();
+        dropTimelineLocked(t);
     }
     e.kind=GpuHandleEntry::None;e.view=nullptr;
     const size_t index=size_t(&e-c->handles);
@@ -160,6 +176,7 @@ IOReturn GpuDevice::closeHandle(GpuConnection *c,uint64_t handle)
         if(!e)return kIOReturnBadArgument;
         dropHandleLocked(c,*e);
     }
+    bury();
     GpuCallEnter(sweeper_);
     return kIOReturnSuccess;
 }
@@ -185,32 +202,90 @@ IOReturn GpuDevice::createQueue(GpuConnection *c,GpuQueueCreated *out)
     t->faults={&c->slots,out->fault_slot};
     return kIOReturnSuccess;
 }
-IOReturn GpuDevice::createEvent(GpuConnection *c,GpuTimeline *shared,uint64_t initial,GpuEventCreated *out)
+IOReturn GpuDevice::createEvent(GpuConnection *c,void *task,uint32_t port,uint64_t initial,GpuEventCreated *out)
 {
     *out={};
-    GpuTimeline *t=shared;
-    if(t)t->retain();
-    else if((t=new GpuTimeline))t->value=initial;
-    else return kIOReturnNoMemory;
-    IOReturn status;
+    if(port && initial)return kIOReturnBadArgument;
+    void *shared=port?config_.services.event(task,port):nullptr;
+    if(port && !shared)return kIOReturnBadArgument;
+    IOReturn status=kIOReturnAborted;
     {
         GpuHeld held(lock_);
-        status=c->closed?kIOReturnAborted:addTimelineLocked(c,t,GpuHandleEntry::Event,&out->handle,&out->value_slot);
+        GpuTimeline **const at=shared?sharedLocked(shared):nullptr,*t=at?*at:nullptr;
+        if(t)++t->references;
+        else if((t=new GpuTimeline)) {
+            t->value=shared?config_.services.event_value(shared):initial;
+            if(at) {t->shared=shared;shared=nullptr;*at=t;}
+        } else status=kIOReturnNoMemory;
+        if(t && !c->closed)status=addTimelineLocked(c,t,GpuHandleEntry::Event,&out->handle,&out->value_slot);
+        if(t && status)dropTimelineLocked(t);
     }
-    if(status)t->release();
+    if(shared)config_.services.event_done(shared);
+    if(status)bury();
     return status;
 }
-GpuTimeline *GpuDevice::copyEvent(GpuConnection *c,uint64_t handle)
+GpuTimeline **GpuDevice::sharedLocked(const void *shared)
 {
-    GpuHeld held(lock_);
-    GpuHandleEntry *e=entryLocked(c,handle,1u<<GpuHandleEntry::Event);
-    if(!e)return nullptr;
-    e->timeline->retain();
-    return e->timeline;
+    GpuTimeline **at=&shared_[reinterpret_cast<uintptr_t>(shared)*UINT64_C(0x9e3779b97f4a7c15)>>58];
+    while(*at && (*at)->shared!=shared)at=&(*at)->next_shared;
+    return at;
+}
+/* Whether what its held jobs wait for has to be looked at again: the event moved, or nobody will be told of it any more. */
+bool GpuDevice::followLocked(GpuTimeline *t)
+{
+    const uint64_t before=t->reached(),now=config_.services.event_value(t->shared);
+    {
+        GpuHeld held(scheduler_.completion());
+        t->advance(now);
+    }
+    const bool told=t->armed && t->armed<=t->reached();
+    if(told)t->armed=0;
+    return told || t->reached()!=before;
+}
+void GpuDevice::awaitLocked(GpuTimeline *t,uint64_t value)
+{
+    if(t->armed && t->armed<=value)return;
+    t->armed=value;
+    if(t->to_arm)return;
+    t->to_arm=true;++t->references;
+    t->next_to_arm=to_arm_;to_arm_=t;
+}
+void GpuDevice::arm()
+{
+    bool any=false;
+    while(__atomic_load_n(&to_arm_,__ATOMIC_RELAXED)) {
+        GpuTimeline *t;
+        uint64_t value;
+        {
+            GpuHeld held(lock_);
+            if(!(t=to_arm_))break;
+            to_arm_=t->next_to_arm;
+            t->to_arm=false;
+            value=t->armed;
+        }
+        const bool refused=value && config_.services.event_notify(t->shared,value);
+        GpuJob *marked=nullptr;
+        {
+            GpuHeld held(lock_);
+            if(refused) {                              /* no memory to be told with: what waits runs nothing and still signals */
+                {
+                    GpuHeld completion(scheduler_.completion());
+                    for(GpuJob *job=t->held.first;job;job=job->next)job->skipped=true;
+                }
+                t->armed=0;
+                marked=lineUpLocked(t->held);
+            }
+            dropTimelineLocked(t);
+        }
+        mark(marked);
+        any=true;
+    }
+    if(any)bury();
 }
 IOReturn GpuDevice::signal(GpuConnection *c,const GpuPoint &point)
 {
     GpuJob *marked;
+    GpuTimeline *shared=nullptr;
     {
         GpuHeld held(lock_);
         const GpuHandleEntry *e=entryLocked(c,point.handle,1u<<GpuHandleEntry::Event);
@@ -220,10 +295,34 @@ IOReturn GpuDevice::signal(GpuConnection *c,const GpuPoint &point)
             e->timeline->advance(point.value);
         }
         marked=lineUpLocked(e->timeline->held);
+        if(e->timeline->shared) {shared=e->timeline;++shared->references;}
     }
     mark(marked);
+    arm();
     drive();
+    if(shared) {
+        config_.services.event_signal(shared->shared,point.value);
+        {
+            GpuHeld held(lock_);
+            dropTimelineLocked(shared);
+        }
+        bury();
+    }
     return kIOReturnSuccess;
+}
+/* On a thread that all of IOSurface's listeners share. */
+void GpuDevice::eventSignaled(const void *shared)
+{
+    GpuJob *marked=nullptr;
+    {
+        GpuHeld held(lock_);
+        GpuTimeline *const t=*sharedLocked(shared);
+        if(t && followLocked(t))marked=lineUpLocked(t->held);
+    }
+    mark(marked);
+    arm();
+    if(config_.power.awake(config_.power.context))drive();
+    else GpuCallEnter(worker_);
 }
 
 IOReturn GpuDevice::wait(GpuConnection *c,const void *input,size_t bytes)
@@ -242,7 +341,7 @@ IOReturn GpuDevice::wait(GpuConnection *c,const void *input,size_t bytes)
         for(uint32_t i=0;i<request.count;++i) {
             const auto point=read<GpuPoint>(at);
             const GpuHandleEntry *e=entryLocked(c,point.handle,1u<<GpuHandleEntry::Queue|1u<<GpuHandleEntry::Event);
-            if(!e) {status=kIOReturnBadArgument;break;}
+            if(!e || e->timeline->shared) {status=kIOReturnBadArgument;break;}
             slots[i]={e->view->slot,point.value};
         }
     }
@@ -275,7 +374,7 @@ IOReturn GpuDevice::queueLocked(GpuConnection *c,GpuJob *job,uint64_t handle)
     if(c->unfinished==GpuConnection::MaxJobs)return kIOReturnNoResources;
     const GpuHandleEntry *queue=entryLocked(c,handle,1u<<GpuHandleEntry::Queue);
     if(c->closed || !queue)return kIOReturnBadArgument;
-    job->queue=queue->timeline;job->queue->retain();
+    job->queue=queue->timeline;++job->queue->references;
     return kIOReturnSuccess;
 }
 /* The caller's waits, then the signals. */
@@ -286,7 +385,7 @@ bool GpuDevice::pointsLocked(GpuConnection *c,GpuJob *job,const uint8_t *at)
             const auto point=read<GpuPoint>(at);
             const GpuHandleEntry *e=entryLocked(c,point.handle,kinds);
             if(!e)return false;
-            out[i]={e->timeline,point.value};e->timeline->retain();
+            out[i]={e->timeline,point.value};++e->timeline->references;
         }
         return true;
     };
@@ -347,13 +446,13 @@ GpuJob *GpuDevice::appendLocked(GpuConnection *c,GpuJob *job)
     submitted.add(job);
     return lineUpLocked(submitted);
 }
-/* The first timeline that nothing in the line brings to where the job waits for it. */
-static GpuTimeline *missing(GpuJob *job)
+/* The first moment that nothing in the line brings about. */
+static GpuMoment missing(GpuJob *job)
 {
-    if(!job->queue->certain(job->value-1))return job->queue;
+    if(!job->queue->certain(job->value-1))return {job->queue,job->value-1};
     if(!job->skipped)for(unsigned i=job->surfaces;i<job->waits;++i)
-        if(const GpuMoment &moment=job->wait()[i];!moment.timeline->certain(moment.value))return moment.timeline;
-    return nullptr;
+        if(const GpuMoment &moment=job->wait()[i];!moment.timeline->certain(moment.value))return moment;
+    return {};
 }
 GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
 {
@@ -361,20 +460,28 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
     GpuJob *marked=nullptr;
     jobs.add(released);
     while(GpuJob *job=jobs.pop()) {
-        if((job->held_by=missing(job))) {job->held_by->held.add(job);continue;}
+        const GpuMoment moment=missing(job);
+        if((job->held_by=moment.timeline)) {
+            GpuTimeline *const t=moment.timeline;
+            t->held.add(job);
+            if(!t->shared)continue;
+            if(followLocked(t))jobs.add(t->held);
+            else awaitLocked(t,moment.value);
+            continue;
+        }
         if(!job->skipped) {
             for(unsigned i=0;i<job->surfaces;++i) {
                 GpuSurface *s=job->surface()[i];
                 if(s->written.timeline && s->written.timeline->reached()<s->written.value) {
                     job->wait()[i]=s->written;
-                    s->written.timeline->retain();
+                    ++s->written.timeline->references;
                 }
                 if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server);}
             }
             for(unsigned i=0;i<job->writes;++i) {
                 GpuMoment &written=job->surface()[i]->written;
-                job->queue->retain();
-                if(written.timeline)written.timeline->release();
+                ++job->queue->references;
+                if(written.timeline)dropTimelineLocked(written.timeline);
                 written={job->queue,job->value};
             }
             if(job->writes) {job->marking=true;job->next_marked=marked;marked=job;}
@@ -416,8 +523,8 @@ void GpuDevice::mark(GpuJob *job)
 void GpuDevice::letGoLocked(GpuJob *job)
 {
     for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i])leaveLocked(s);
-    for(unsigned i=0;i<unsigned(job->waits)+job->signals;++i)if(GpuTimeline *t=job->wait()[i].timeline)t->release();
-    if(job->queue)job->queue->release();
+    for(unsigned i=0;i<unsigned(job->waits)+job->signals;++i)if(GpuTimeline *t=job->wait()[i].timeline)dropTimelineLocked(t);
+    if(job->queue)dropTimelineLocked(job->queue);
 }
 IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint64_t *value)
 {
@@ -441,8 +548,9 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
         }
     }
     const uint64_t placed=GpuNow();
-    if(status) {deleteJob(job);return status;}
+    if(status) {deleteJob(job);bury();return status;}
     mark(writers);
+    arm();
     const uint64_t marked=GpuNow();
     /* The caller goes on with its next frame while a surface's pages come or the GPU wakes. */
     if(config_.power.awake(config_.power.context))drive();
@@ -478,8 +586,9 @@ IOReturn GpuDevice::bind(GpuConnection *c,const void *input,size_t bytes,uint64_
             *value=job->value;
         }
     }
-    if(status) {deleteJob(job);return status;}
+    if(status) {deleteJob(job);bury();return status;}
     mark(marked);
+    arm();
     if(config_.power.awake(config_.power.context))drive();
     else GpuCallEnter(worker_);
     return kIOReturnSuccess;
@@ -500,15 +609,15 @@ void GpuDevice::drainLostUnplaced()
                 m=next;
             }
         }
-        scheduler_.abortUnplacedClosed();
     }
     if(marked)mark(marked);
-    bool work=false;
-    for(GpuJob *done=scheduler_.takeDone();done;) {
+    arm();
+    bool work=retireDone();
+    {
         GpuHeld held(lock_);
-        for(unsigned batch=0;done && batch<16;++batch) {
-            GpuJob *job=done;
-            done=job->next;
+        for(GpuJob *aborted=scheduler_.abortUnplacedClosed();aborted;) {
+            GpuJob *job=aborted;
+            aborted=job->next;
             work=true;
             retireLocked(job);
         }
@@ -527,7 +636,7 @@ void GpuDevice::drive()
     const GpuPower &power=config_.power;
     if(power.acquire(power.context))return;      /* whatever ends that calls retired() */
     IOReturn status=kIOReturnSuccess;
-    bool placed=false;
+    bool placed=false,ended=false;
     bool spaceDied=false;
     {
         GpuHeld held(lock_);
@@ -535,12 +644,13 @@ void GpuDevice::drive()
         if(lost_ || config_.space->dead() || config_.space->dmaQuarantined()) {
             spaceDied|=config_.space->dead() || config_.space->dmaQuarantined();
         } else {
-            status=scheduler_.place(&placed);
+            status=scheduler_.place(&placed,&ended);
             if(scheduler_.bindable())GpuCallEnter(binder_);
         }
     }
     power.release(power.context);
     if(spaceDied)lose();
+    if(ended)GpuCallEnter(sweeper_);                   /* its interrupt may have come before, and others wait for the shared events it signals */
     if(placed)power.placed(power.context);
     if(status)power.ring_failed(power.context);
 }
@@ -555,12 +665,16 @@ void GpuDevice::retireLocked(GpuJob *job)
     deleteJob(job);
     dropLocked(c);
 }
-void GpuDevice::retired()
+bool GpuDevice::retireDone()
 {
-    if(!started_)return;
     scheduler_.complete();
+    GpuJob *done=scheduler_.takeDone();
+    for(GpuJob *job=done;job;job=job->next)
+        for(unsigned i=0;i<job->signals;++i)
+            if(const GpuMoment &signal=job->signal()[i];signal.timeline->shared)
+                config_.services.event_signal(signal.timeline->shared,signal.value);
     bool work=false;
-    for(GpuJob *done=scheduler_.takeDone();done;) {
+    while(done) {
         GpuHeld held(lock_);
         for(unsigned batch=0;done && batch<16;++batch) {
             GpuJob *job=done;
@@ -569,6 +683,12 @@ void GpuDevice::retired()
             retireLocked(job);
         }
     }
+    return work;
+}
+void GpuDevice::retired()
+{
+    if(!started_)return;
+    const bool work=retireDone();
     drive();
     if(work)GpuCallEnter(sweeper_);
     bury();
@@ -608,6 +728,7 @@ uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
         config_.power.log(line);
     }
     mark(marked);
+    arm();
     return 1;
 }
 void GpuDevice::lose()

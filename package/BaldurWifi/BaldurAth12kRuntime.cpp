@@ -117,6 +117,11 @@ volatile uint32_t gStopEpoch = 0u;
 volatile uint32_t gQuiescing = 0u;
 volatile uint32_t gHwTeardownOwner = 0u; /* 0=none, 1=in-progress, 2=done-clean, 3=done-emergency */
 volatile uint32_t gWorkerExited = 0u;
+volatile uint32_t gSleepPauseSeq = 0u;
+volatile uint32_t gSleepPauseReqGen = 0u;
+volatile uint32_t gSleepPauseAckGen = 0u;
+volatile uint32_t gSleepPauseResult = 0u;  /* 0=pending, 1=paused OK, 2=failed/cancelled */
+volatile uint32_t gSleepPaused = 0u;
 volatile uint32_t gHwTouched = 0u;
 thread_t gWorkerThread = nullptr;
 IONotifier *gPmNotifier = nullptr;
@@ -1593,6 +1598,7 @@ void wifiWorker(void *, wait_result_t)
     uint32_t autoScan = 0u;
     (void)PE_parse_boot_argn("baldur-wifi-autoscan", &autoScan, sizeof(autoScan));
     bool initialScanKicked = (autoScan == 0u);
+    uint32_t lastHandledPauseGen = 0u;
 
     for (;;) {
         if (stopRequested(startEpoch)) {
@@ -1602,9 +1608,78 @@ void wifiWorker(void *, wait_result_t)
             nw_wifi_stop();
             wifiStopHardwareOnce(true, false, "worker-quiesce");
             publishSnapshot(0u, 0u);
+            __atomic_store_n(&gSleepPaused, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gWorkerExited, 1u, __ATOMIC_RELEASE);
             thread_terminate(current_thread());
             return;
+        }
+
+        // Opt-in deeper-sleep Wi-Fi worker pause (baldur-deep-sleep=1): submit STA PS ON
+        // while preserving 802.11 association, publish generation-confirmed result (NEVER
+        // report paused on PS failure!), and restore original PS cleanly on resume/rollback.
+        const uint32_t pauseGen = __atomic_load_n(&gSleepPauseReqGen, __ATOMIC_SEQ_CST);
+        if (pauseGen != 0u && pauseGen != lastHandledPauseGen) {
+            lastHandledPauseGen = pauseGen;
+            bool pauseOk = true;
+            bool sleepForcedPs = false;
+            const bool origPsApplied = psTracker.applied;
+            if (gNetRadioReady && !nw_wifi_teardown_pending()) {
+                nw_wifi_status pst = {};
+                nw_wifi_status_get(&pst);
+                if (pst.state == NW_STA_UP && !psTracker.applied) {
+                    const int nsta = nw_ath12k_power_save((1u << 16) | 2u);
+                    __atomic_store_n(&gPsLastRc, nsta, __ATOMIC_RELEASE);
+                    if (nsta > 0) {
+                        wifiPsRecordResult(psTracker, true, nsta, pNowMs());
+                        __atomic_store_n(&gPsActive, 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gPsStations, nsta, __ATOMIC_RELEASE);
+                        sleepForcedPs = true;
+                    } else {
+                        __atomic_fetch_add(&gPsFailures, 1u, __ATOMIC_RELAXED);
+                        __atomic_store_n(&gPsStations, 0, __ATOMIC_RELEASE);
+                        pauseOk = false;
+                    }
+                }
+            }
+            const bool stillRequested =
+                (__atomic_load_n(&gSleepPauseReqGen, __ATOMIC_SEQ_CST) == pauseGen) &&
+                !stopRequested(startEpoch);
+            if (pauseOk && stillRequested) {
+                __atomic_store_n(&gSleepPaused, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSleepPauseResult, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSleepPauseAckGen, pauseGen, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&gSleepPauseReqGen, __ATOMIC_SEQ_CST) == pauseGen &&
+                       !stopRequested(startEpoch)) {
+                    msiWait(100u);
+                }
+                __atomic_store_n(&gSleepPaused, 0u, __ATOMIC_RELEASE);
+            } else {
+                // WMI PS failed, or caller timed out / cancelled before park: NEVER report paused!
+                __atomic_store_n(&gSleepPaused, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSleepPauseResult, 2u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSleepPauseAckGen, pauseGen, __ATOMIC_RELEASE);
+            }
+            // Restore original PS cleanly if we forced PS ON for this sleep cycle
+            // (covers normal wake, WillNotSleep abort, and timeout rollback).
+            if (sleepForcedPs && !origPsApplied && gNetRadioReady &&
+                !nw_wifi_teardown_pending() && !stopRequested(startEpoch)) {
+                nw_wifi_status pst = {};
+                nw_wifi_status_get(&pst);
+                if (pst.state == NW_STA_UP) {
+                    const int nsta = nw_ath12k_power_save(0u);
+                    __atomic_store_n(&gPsLastRc, nsta, __ATOMIC_RELEASE);
+                    wifiPsRecordResult(psTracker, false, nsta, pNowMs());
+                    if (nsta > 0) {
+                        __atomic_store_n(&gPsActive, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gPsStations, nsta, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_fetch_add(&gPsFailures, 1u, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+            lastTrafficMs = pNowMs();
+            sliceStarted = pNowNs();
+            continue;
         }
 
         const int busy = nw_wifi_step();
@@ -1808,6 +1883,75 @@ void baldur_wifi_runtime_ps_hint(uint32_t mode)
     __atomic_store_n(&gPsNetHint, mode, __ATOMIC_RELEASE);
     __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMsiWake)));
+}
+
+bool baldur_wifi_sleep_suspend(bool enter)
+{
+    if (!enter) {
+        __atomic_store_n(&gSleepPauseReqGen, 0u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gWorkerExited, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMsiWake)));
+            if (canBlockNow() && current_thread() != gWorkerThread) {
+                for (unsigned waited = 0u;
+                     waited < 200u &&
+                     __atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0u &&
+                     __atomic_load_n(&gWorkerExited, __ATOMIC_ACQUIRE) == 0u;
+                     waited += 5u) {
+                    IOSleep(5);
+                }
+            }
+        }
+        return (__atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gWorkerExited, __ATOMIC_ACQUIRE) != 0u);
+    }
+    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gQuiescing, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gWorkerExited, __ATOMIC_ACQUIRE) != 0u ||
+        !canBlockNow() || current_thread() == gWorkerThread) {
+        return false;
+    }
+    uint32_t gen = __atomic_add_fetch(&gSleepPauseSeq, 1u, __ATOMIC_SEQ_CST);
+    if (gen == 0u) {
+        gen = __atomic_add_fetch(&gSleepPauseSeq, 1u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&gSleepPauseResult, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepPauseReqGen, gen, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMsiWake)));
+
+    bool confirmed = false;
+    for (unsigned waited = 0u; waited < 300u; waited += 10u) {
+        if (__atomic_load_n(&gSleepPauseReqGen, __ATOMIC_SEQ_CST) != gen) {
+            // Cancelled concurrently by WillNotSleep / resume.
+            return false;
+        }
+        if (__atomic_load_n(&gWorkerExited, __ATOMIC_ACQUIRE) != 0u) {
+            break;
+        }
+        if (__atomic_load_n(&gSleepPauseAckGen, __ATOMIC_ACQUIRE) == gen) {
+            const uint32_t res = __atomic_load_n(&gSleepPauseResult, __ATOMIC_ACQUIRE);
+            if (res == 1u) {
+                confirmed = true;
+            }
+            break;
+        }
+        IOSleep(10);
+    }
+    if (!confirmed) {
+        uint32_t expected = gen;
+        (void)__atomic_compare_exchange_n(&gSleepPauseReqGen, &expected, 0u, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMsiWake)));
+        printf("[BALDUR-WIFI] sleep suspend gen=%u cancelled/failed (ack=%u res=%u)\n",
+               gen,
+               __atomic_load_n(&gSleepPauseAckGen, __ATOMIC_ACQUIRE),
+               __atomic_load_n(&gSleepPauseResult, __ATOMIC_ACQUIRE));
+        return false;
+    }
+    return true;
 }
 
 void baldur_wifi_quiesce(void)

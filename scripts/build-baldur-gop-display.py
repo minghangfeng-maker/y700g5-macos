@@ -119,11 +119,14 @@ def object_vtable(data, sections, symbols, vtable_symbol, count):
 
 
 def demangled_label(symbol, class_name='NativeLegacyDisplay'):
-    """Method label of `_ZN18NativeLegacyDisplay...` or None for another symbol."""
+    """Method label of `_ZN[K]<len><class_name>...` or None for another symbol."""
     marker = f'{len(class_name)}{class_name}'
-    if not symbol.startswith(f'__ZN{marker}'):
+    for prefix in (f'__ZN{marker}', f'__ZNK{marker}'):
+        if symbol.startswith(prefix):
+            rest = symbol[len(prefix):]
+            break
+    else:
         return None
-    rest = symbol[len('__ZN') + len(marker):]
     digits = ''
     for character in rest:
         if not character.isdigit():
@@ -188,7 +191,7 @@ EXT_EXTRA_METHODS = {
     'protectionBits': (367, 'uint64_t protectionBits()', 'opaque367_159458'),
     'finfoSupportIOSharedQueue': (461, 'bool finfoSupportIOSharedQueue()', 'opaque461_202156'),
 }
-EXT_UNOWNED_METHODS = {'completeCurrentSwap', 'create_default_fb_surface'}
+EXT_UNOWNED_METHODS = {'completeCurrentSwap', 'create_default_fb_surface', 'clear_up_swap_queue_gated'}
 EXT_IOSERVICE_SLOTS = ('probe', 'start', 'stop', 'free', 'setPowerState', 'newUserClient', 'registerService')
 
 
@@ -238,6 +241,7 @@ extern "C" bool native_legacy_parent_refresh_attributes(void *,uint64_t *,bool);
 extern "C" void native_legacy_parent_complete_current_swap(void *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
+extern "C" void native_legacy_parent_clear_swap_queue(void *);
 '''
     for _, base, pac in renames:
         header += f'#define {base} {pac}\n'
@@ -333,7 +337,8 @@ static constexpr unsigned kNotifyAsyncReference={notify.get('async_reference', 0
 static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 #define NATIVE_LEGACY_MACOS 1
 #define NATIVE_LEGACY_DYNAMIC_BINDING 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_CANCEL_SWAPS 0
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
 #define NATIVE_LEGACY_DEFAULT_SURFACE 0
 #define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
 extern "C" void native_baldur_gop_adopt(void *);
@@ -347,6 +352,7 @@ extern "C" void native_legacy_parent_complete_current_swap(void *);
 extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32_t *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
+extern "C" void native_legacy_parent_clear_swap_queue(void *);
 extern "C" void native_legacy_power_transition(bool);
 '''
     for slot, base in renames:
@@ -436,6 +442,29 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         'IOService *native_legacy_display_allocate(void) {NativeLegacyDisplay *display=new NativeLegacyDisplay;'
         'if(display)native_baldur_gop_adopt(display);return display;}', 1)
 
+    # Remove NativeLegacyDisplay::setProperties override added in 9c23b508: it calls
+    # IOMobileFramebufferLegacy::setProperties (unresolvable prelinked symbol on BALDUR)
+    # and BALDUR handles backlight separately in BaldurBacklight. Leaving setProperties
+    # un-overridden adopts the live original IOMobileFramebufferLegacy slot directly.
+    set_props = (
+        '    IOReturn setProperties(OSObject *properties) override {\n'
+        '        if(OSDictionary *dict=OSDynamicCast(OSDictionary,properties)) {\n'
+        '            if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {\n'
+        '                const int32_t raw=static_cast<int32_t>(lvl->unsigned32BitValue());\n'
+        '                setProperty("IOMFBBrightnessLevel",lvl);\n'
+        '                if(&qcom_dsi_backlight_set_level)(void)qcom_dsi_backlight_set_level(raw);\n'
+        '                else if(&sheng_backlight_set_level)(void)sheng_backlight_set_level(raw);\n'
+        '                else if(&qcom_dsi_backlight_set_nits)(void)qcom_dsi_backlight_set_nits(raw);\n'
+        '                if(dict->getCount()==1)return kIOReturnSuccess;\n'
+        '            }\n'
+        '        }\n'
+        '        return IOMobileFramebufferLegacy::setProperties(properties);\n'
+        '    }\n'
+    )
+    if text.count(set_props) != 1:
+        raise SystemExit('NativeLegacyDisplay.cpp setProperties override anchor changed')
+    text = text.replace(set_props, '', 1)
+
     # Qualified base calls are the only place the source names the original class;
     # route each to the live adopted slot instead of an unresolvable symbol.
     for pattern, replacement in (
@@ -448,6 +477,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
              'native_legacy_parent_refresh_attributes(this,words,fixed)'),
             ('IOMobileFramebufferLegacy::completeCurrentSwap();',
              'native_legacy_parent_complete_current_swap(this);'),
+            ('IOMobileFramebufferLegacy::clear_up_swap_queue_gated();',
+             'native_legacy_parent_clear_swap_queue(this);'),
             ('IOMobileFramebufferLegacy::newUserClient(task,security,type,client)',
              'native_legacy_parent_new_user_client(this,task,security,type,client)')):
         if pattern not in text:
@@ -527,11 +558,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                    width,height,(unsigned)video.v_rowBytes,(unsigned long long)mapping->getPhysicalAddress(),video.v_display==1?1u:0u);\n'
          '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'),
         ('        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {\n'
-         '            native_legacy_pm_observed(1,kIOReturnNotReady,0);native_legacy_parent_stop(this,provider);return false;\n',
+         '            native_legacy_pm_observed(1,kIOReturnNotReady,0);return failStart();\n',
          '        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {\n'
          '            IOLog("BALDUR GopDisplay: pm gate enabled=%u phase=%u provider=%p boot=%p primary=%u\\n",\n'
          '                enabled,phase,(void*)provider,(void*)bootMapping,primary?1u:0u);\n'
-         '            native_legacy_pm_observed(1,kIOReturnNotReady,0);native_legacy_parent_stop(this,provider);return false;\n'),
+         '            native_legacy_pm_observed(1,kIOReturnNotReady,0);return failStart();\n'),
         ('        PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));\n'
          '        if(enabled!=1)return false;\n',
          '        PE_parse_boot_argn("offline-legacy-gop",&enabled,sizeof(enabled));\n'
@@ -586,17 +617,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            (int)abstractBase,(int)inited,(int)attached,(int)(edid!=nullptr));\n'),
         ('        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
          '        if(status==kIOReturnSuccess) {\n'
-         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}\n'
-         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}\n'
-         '        }\n'
-         '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
+         '            IOWorkLoop *loop=getWorkLoop();\n',
          '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
          '        if(status==kIOReturnSuccess) {\n'
-         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
-         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}\n'
          '            publishVblankPower(1u,ordinal==0);native_legacy_power_transition(ordinal!=0);\n'
-         '        }\n'
-         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
+         '            IOWorkLoop *loop=getWorkLoop();\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
          '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -635,7 +660,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" bool native_legacy_gpu_offer_meta(void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint64_t);\n'
          'extern "C" void baldur_dpu_note_skip_notfull(const uint32_t *,const uint32_t *,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,bool);\n'
          'extern "C" bool baldur_dpu_vblank_healthy(void) __attribute__((weak_import));\n'
-         'extern "C" bool baldur_dpu_vblank_stormed(void) __attribute__((weak_import));\n'),
+         'extern "C" bool baldur_dpu_vblank_stormed(void) __attribute__((weak_import));\n'
+         'extern "C" bool baldur_dpu_hw_cursor_enabled(void) __attribute__((weak_import));\n'
+         'extern "C" uint32_t baldur_dpu_ml_max_layers(void) __attribute__((weak_import));\n'
+         'extern "C" uint32_t baldur_dpu_quarantined_slot_mask(void) __attribute__((weak_import));\n'
+         'extern "C" void baldur_dpu_direct_disable(void) __attribute__((weak_import));\n'),
         ('    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n',
          '    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit\n'
          '''    struct baldur_dpu_vb_fallback_state hwVblankFb;
@@ -644,10 +673,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     uint32_t vbPower, vbSeen;
     uint64_t vbFloor;
     bool vbWatching, vbBlocked;
-    void armPresentVblank() {
-        if(gopHwVblank && &sheng_dpu_vblank_arm &&
+    bool armPresentVblank() {
+        if(gopHwVblank &&
            !__atomic_load_n(&vbBlocked,__ATOMIC_ACQUIRE) &&
-           !(__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE)&3u))sheng_dpu_vblank_arm(true);
+           !(__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE)&3u) &&
+           (!&baldur_dpu_vblank_healthy || baldur_dpu_vblank_healthy()))
+            return armVblankFor(vblankOwnerId,true);
+        return false;
     }
     void publishVblankPower(uint32_t bit,bool off) {
         uint32_t old=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);
@@ -678,28 +710,71 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         return act;
     }
 '''),
-        ('if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n                        return;',
-         'armPresentVblank();\n                        return;'),
-        ('        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n    }',
-         '        armPresentVblank();\n    }'),
-        ('if(reason==5){gPanelBlanked=true;', 'if(reason==5){publishVblankPower(2u,true);gPanelBlanked=true;'),
-        ('else if(reason==0){const bool wasBlanked=gPanelBlanked;', 'else if(reason==0){publishVblankPower(2u,false);const bool wasBlanked=gPanelBlanked;'),
+        ('        if(gopHwVblank && displayMmioReady())(void)armVblankFor(vblankOwnerId,true);\n        return true;\n#else',
+         '        if(displayMmioReady())(void)armPresentVblank();\n        return true;\n#else'),
+        ('                        if(gopHwVblank && displayMmioReady())(void)armVblankFor(vblankOwnerId,true);\n                        return;',
+         '                        if(displayMmioReady())(void)armPresentVblank();\n                        return true;'),
+        ('        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n    }\n    // Multi-layer DPU backend flip:',
+         '        (void)armPresentVblank();\n        return true;\n    }\n    // Multi-layer DPU backend flip:'),
+        ('        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);\n        return true;\n    }\n    static bool validUbwcCoverage(',
+         '        (void)armPresentVblank();\n        return true;\n    }\n    static bool validUbwcCoverage('),
+        ('                if(backendActive && gopHwVblank && displayMmioReady()) {\n'
+         '                    if(armVblankFor(vblankOwnerId,true))armedVblankForCounter=true;\n'
+         '                }\n'
+         '                const uint32_t fc=ops->frameCounter(ops->context);\n'
+         '                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}\n'
+         '            }\n'
+         '            native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};',
+         '                if(backendActive && displayMmioReady()) {\n'
+         '                    if(armPresentVblank())armedVblankForCounter=true;\n'
+         '                }\n'
+         '                const uint32_t fc=ops->frameCounter(ops->context);\n'
+         '                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}\n'
+         '            }\n'
+         '            native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};'),
+        ('                if(backendActive && gopHwVblank && displayMmioReady()) {\n'
+         '                    if(armVblankFor(vblankOwnerId,true))armedVblankForCounter=true;\n'
+         '                }\n'
+         '                const uint32_t fc=ops->frameCounter(ops->context);\n'
+         '                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}\n'
+         '            }\n'
+         '            if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {',
+         '                if(backendActive && displayMmioReady()) {\n'
+         '                    if(armPresentVblank())armedVblankForCounter=true;\n'
+         '                }\n'
+         '                const uint32_t fc=ops->frameCounter(ops->context);\n'
+         '                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}\n'
+         '            }\n'
+         '            if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {'),
+        ('                        if(a->blank) {\n'
+         '                            __atomic_store_n(&gPanelBlanked,true,__ATOMIC_RELEASE);\n',
+         '                        if(a->blank) {\n'
+         '                            d->publishVblankPower(2u,true);\n'
+         '                            __atomic_store_n(&gPanelBlanked,true,__ATOMIC_RELEASE);\n'),
+        ('                        } else {\n'
+         '                            const bool wasBlanked=__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE);\n',
+         '                        } else {\n'
+         '                            d->publishVblankPower(2u,false);\n'
+         '                            const bool wasBlanked=__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE);\n'),
         ('    void hwVblankTick() {\n'
+         '        hwVblankWatchdogMisses=0;\n'
          '        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;\n',
          '    void hwVblankTick() {\n'
-         '''        const uint32_t power=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);
-        if(!gopHwVblank || hwVblankFb.fell_back || power!=vbSeen || (power&3u) ||
-           (&baldur_dpu_vblank_healthy && !baldur_dpu_vblank_healthy()))return;
-        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
-        if(hwTs<=vbFloor)return;
-        vbFloor=hwTs;
-        baldur_dpu_vb_on_irq(&hwVblankFb);
-'''),
+         '        const uint32_t power=__atomic_load_n(&vbPower,__ATOMIC_ACQUIRE);\n'
+         '        if(!gopHwVblank || hwVblankFb.fell_back || power!=vbSeen || (power&3u) ||\n'
+         '           (&baldur_dpu_vblank_healthy && !baldur_dpu_vblank_healthy()))return;\n'
+         '        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;\n'
+         '        if(hwTs<=vbFloor)return;\n'
+         '        vbFloor=hwTs;\n'
+         '        hwVblankWatchdogMisses=0;\n'
+         '        baldur_dpu_vb_on_irq(&hwVblankFb);\n'),
         ('    void armVsync() {\n'
          '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n'
-         '        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
-         '        if(gopHwVblank && &sheng_dpu_vblank_arm) {\n'
-         '            sheng_dpu_vblank_arm(true);\n'
+         '        vsyncArmed=true;hwVblankWatchdogMisses=0;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
+         '        bool physOff=false;\n'
+         '        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }\n'
+         '        const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();\n'
+         '        if(gopHwVblank && hwReady && armVblankFor(vblankOwnerId,true)) {\n'
          '            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);\n'
          '            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);\n'
          '        } else {\n'
@@ -709,47 +784,60 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    }\n',
          '    void armVsync() {\n'
          '        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;\n'
-         '        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
-         '        const auto act=vblankTimerMode(false);\n'
-         '        if(act==BALDUR_VB_USE_HW_WATCHDOG) {\n'
-         '            sheng_dpu_vblank_arm(true);\n'
+         '        vsyncArmed=true;hwVblankWatchdogMisses=0;vsyncNext=mach_absolute_time()+vsyncInterval;\n'
+         '        bool physOff=false;\n'
+         '        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }\n'
+         '        const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();\n'
+         '        const auto act=hwReady?vblankTimerMode(false):BALDUR_VB_USE_SW_TIMER;\n'
+         '        if(act==BALDUR_VB_USE_HW_WATCHDOG && armVblankFor(vblankOwnerId,true)) {\n'
          '            uint64_t wd=0;nanoseconds_to_absolutetime(uint64_t(BALDUR_DPU_VB_WATCHDOG_MS)*1000000ull,&wd);\n'
          '            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);\n'
          '        } else {\n'
-         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank)(void)armVblankFor(vblankOwnerId,false);\n'
          '            vsyncTimer->wakeAtTime(vsyncNext);\n'
          '        }\n'
          '        native_legacy_vsync_observed(0,vsyncHz);\n'
          '    }\n'),
-        ('        vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);\n'
+        ('        vsyncArmed=true;\n'
+         '        bool physOff=false;\n'
+         '        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }\n'
+         '        const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();\n'
+         '        if(gopHwVblank && hwReady && armVblankFor(vblankOwnerId,true)) {\n'
+         '            ++hwVblankWatchdogMisses;\n'
+         '            if(hwVblankWatchdogMisses>=2u) {\n'
+         '                // HW VBlank stopped firing (e.g. faulted/stalled): preserve full refresh cadence instead of 40 Hz watchdog.\n'
+         '                vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '            } else {\n'
+         '                uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);\n'
+         '                vsyncTimer->wakeAtTime(now+wd);\n'
+         '            }\n'
+         '        } else {\n'
+         '            vsyncTimer->wakeAtTime(vsyncNext);\n'
+         '        }\n'
          '        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
          '    }\n',
          '        vsyncArmed=true;\n'
-         '        const auto act=vblankTimerMode(true);\n'
-         '        if(act==BALDUR_VB_USE_HW_WATCHDOG) {\n'
-         '            sheng_dpu_vblank_arm(true);\n'
+         '        bool physOff=false;\n'
+         '        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }\n'
+         '        const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();\n'
+         '        const auto act=hwReady?vblankTimerMode(true):BALDUR_VB_USE_SW_TIMER;\n'
+         '        if(act==BALDUR_VB_USE_HW_WATCHDOG && armVblankFor(vblankOwnerId,true)) {\n'
          '            uint64_t wd=0;nanoseconds_to_absolutetime(uint64_t(BALDUR_DPU_VB_WATCHDOG_MS)*1000000ull,&wd);\n'
          '            vsyncTimer->wakeAtTime(now+wd);\n'
          '        } else {\n'
-         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
+         '            if(act==BALDUR_VB_FALLBACK_DISARM && gopHwVblank)(void)armVblankFor(vblankOwnerId,false);\n'
          '            vsyncTimer->wakeAtTime(vsyncNext);\n'
          '        }\n'
          '        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}\n'
          '    }\n'),
         ('    void stopVsync() {\n'
-         '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n',
+         '        removeVblank(__atomic_exchange_n(&vblankOwnerId,0ull,__ATOMIC_ACQ_REL));\n',
          '    void stopVsync() {\n'
          '        hwVblankFb={0u,0u};vbWatching=false;__atomic_store_n(&vbBlocked,false,__ATOMIC_RELEASE);\n'
-         '        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);\n'
-         '        if(gopHwVblank && &sheng_dpu_vblank_register)sheng_dpu_vblank_register(nullptr,nullptr);\n'
-         '        gopHwVblank=false;\n'
-         '        if(vblankWakeSource) {\n'
-         '            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vblankWakeSource);\n'
-         '            OSSafeReleaseNULL(vblankWakeSource);\n'
-         '        }\n'),
-        ('        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n',
-         '        if(!nativeFull || gpuBypass) { baldur_dpu_note_skip_notfull(srcRect,dstRect,surfW,surfH,width,height,format,planes,gpuBypass); }\n'
-         '        if(nativeFull && !gpuBypass && native_legacy_gpu_offer_meta(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888,format,planes,sourceBaseOffset,memory->getLength())) {\n'),
+         '        removeVblank(__atomic_exchange_n(&vblankOwnerId,0ull,__ATOMIC_ACQ_REL));\n'),
+        ('        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n',
+         '        if(!nativeFull || bypassThisFrame) { baldur_dpu_note_skip_notfull(srcRect,dstRect,surfW,surfH,width,height,format,planes,bypassThisFrame); }\n'
+         '        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer_meta(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888,format,planes,sourceBaseOffset,memory->getLength())) {\n'),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
@@ -790,16 +878,41 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
          '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
         ('            if(slot>=0) {\n'
-         '                if(phase1) {\n',
+         '                const WakeStatus ws=waitDisplayAwake();\n',
          '            uint32_t planeIova=0;\n'
          '            if(slot>=0 && baldur_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
-         '                if(phase1) {\n'),
-        ('                native_legacy_swap_stage(1);\n'
-         '                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();\n'
-         '                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n',
-         '                native_legacy_swap_stage(1);\n'
-         '                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();\n'
-         '                flip(planeIova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n'),
+         '                const WakeStatus ws=waitDisplayAwake();\n'),
+        ('                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;\n'
+         '                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
+         '                if(phase1) {\n'
+         '                    Phase1Write update;\n'
+         '                    obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;\n'
+         '                    for(unsigned i=0;i<8;++i)\n'
+         '                        if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}\n'
+         '                }\n'
+         '                stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+         '                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
+         '                latchStart=mach_absolute_time();armLatchTimer(true);\n'
+         '                if(gopDirectPipeline)tryStageNext();\n'
+         '                return;\n',
+         '                if(flip(planeIova,uint32_t(sourceStride),&directSlots[slot])) {\n'
+         '                    directBoot=false;\n'
+         '                    native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
+         '                    if(phase1) {\n'
+         '                        Phase1Write update;\n'
+         '                        obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;\n'
+         '                        for(unsigned i=0;i<8;++i)\n'
+         '                            if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}\n'
+         '                    }\n'
+         '                    stat(9);note(4,slot,request);noteFlipDelay(request);\n'
+         '                    shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;\n'
+         '                    latchStart=mach_absolute_time();armLatchTimer(true);\n'
+         '                    if(gopDirectPipeline)tryStageNext();\n'
+         '                    return;\n'
+         '                }\n'
+         '                untake(request);\n'
+         '                directOn=false;backendActive=false;\n'
+         '                if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
@@ -1078,8 +1191,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         '    return 1;\n'
         '}\n')
     color_patches = (
-        ('#include <kern/thread.h>\n#endif\n',
-         '#include <kern/thread.h>\n#endif\n' + srgb_helper),
+        ('#include <libkern/OSKextLib.h>\n#endif\n',
+         '#include <libkern/OSKextLib.h>\n#endif\n' + srgb_helper),
         ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
          '!attributes->setObject("DefaultColorSpaceIsSRGB",native_legacy_gamma_mode()>=2?kOSBooleanTrue:kOSBooleanFalse) ||'),
         ('edid[24]=0x02;', 'edid[24]=0x06;'),
@@ -1096,9 +1209,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'unsigned scaleLimit=4;PE_parse_boot_argn("baldur-fb-scale",&scaleLimit,sizeof(scaleLimit));\n'
          '            if(scaleLimit<1 || scaleLimit>4)scaleLimit=4;\n'
          '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",scaleLimit) || !putNumber(scaling,"RGBLayer_MaxScale",scaleLimit))break;'),
-        ('setProperty("TimingElements",timings) && ',
-         'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) && '
-         'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess && '),
         ('if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),',
          'if(!native_legacy_copy_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),'),
         # The differential copy stores only the bytes that differ, straight from the source:
@@ -1111,118 +1221,822 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
             raise SystemExit('NativeLegacyDisplay.cpp color patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
 
-    # startDirect() returns silently when any of its five preconditions fails, and every DPU
-    # counter stays at zero in that case, so a boot log cannot tell "the DPU never armed"
-    # apart from "the DPU armed and then stalled". Report which condition refused, and probe
-    # the active SM8650 SSPP/CTL registers dynamically instead of hardcoding Sheng's
-    # kVig={0x4000,0x6000} / kCtlFlush=0x15018 / mask=0x3 (v36 flipped only the left half of
-    # the 3200x2000 dual-LM panel while the right half stayed on the UEFI splash).
+    # M17: Wire BALDUR DPU13 multi-layer + hardware cursor cleanly into 9c23b508:
+    # 1. Rename native_ufs_dpu_{state,map} -> display-owned baldur_dpu_ml_{state,map} (zero UFS collision).
+    # 2. Never map SM8650 0x0ae01000 MMIO; on start() failure disable direct cleanly and fall back.
+    # 3. Respect baldur-rotate, baldur-fullframe, baldur-dpu-layers (clamped to hw_max), baldur-hw-cursor,
+    #    and 8192-page (32 MiB) slot cap matching SC_SLOT_BYTES.
+    # 4. Propagate bool flip() failures (never silently ignore null mdp) and carry baseOffset in both
+    #    normal multi-layer and pipelined staged submit paths.
     direct_patches = (
-        ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
-         '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
-         '    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };\n'
-         '    TbDirectPipe tbDirectPipes[8]={};\n'
-         '    unsigned tbDirectPipeCount=0;\n'
-         '    uint32_t tbDirectFlushMask=0x3u;\n'
-         '    uint32_t tbDirectCtlFlush[4]={0x15018u,0,0,0};\n'
-         '    unsigned tbDirectCtlCount=1;\n'
-         '    uint32_t tbDirectBootIova=kBootIova;\n'
-         '    uint32_t tbDirectBootStride=kBootStride;\n'
-         '    void tbProbeDirectPipes() {\n'
-         '        PE_Video video={};\n'
-         '        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;\n'
-         '        if(PE_current_console(&video)==0 && video.v_baseAddr && video.v_baseAddr<0x100000000ull) {\n'
-         '            bootBase=uint32_t(video.v_baseAddr);\n'
-         '            bootStride=uint32_t(video.v_rowBytes);\n'
-         '            uint64_t span=uint64_t(video.v_height)*uint64_t(video.v_rowBytes);\n'
-         '            if(span<0x2b00000ull) span=0x2b00000ull;\n'
-         '            bootEnd=bootBase+uint32_t(span);\n'
-         '        }\n'
-         '        tbDirectBootIova=bootBase; tbDirectBootStride=bootStride;\n'
-         '        struct SsppInfo { uint32_t off; uint32_t bit; const char *name; };\n'
-         '        static constexpr SsppInfo kSspps[]={\n'
-         '            {0x4000u,1u<<0,"VIG0"},{0x6000u,1u<<1,"VIG1"},\n'
-         '            {0x8000u,1u<<2,"VIG2"},{0xa000u,1u<<18,"VIG3"},\n'
-         '            {0x24000u,1u<<11,"DMA0"},{0x26000u,1u<<12,"DMA1"},\n'
-         '            {0x28000u,1u<<24,"DMA2"},{0x2a000u,1u<<25,"DMA3"},\n'
-         '            {0x2c000u,1u<<13,"DMA4"},{0x2e000u,1u<<14,"DMA5"},\n'
-         '        };\n'
-         '        tbDirectPipeCount=0; tbDirectFlushMask=0;\n'
-         '        for(const auto &s : kSspps) {\n'
-         '            const uint32_t a0=mdp[(s.off+0x14u)/4u], st0=mdp[(s.off+0x24u)/4u]&0xffffu;\n'
-         '            if(a0>=bootBase && a0<bootEnd && tbDirectPipeCount<8) {\n'
-         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x14u,s.off+0x24u,a0-bootBase,s.bit};\n'
-         '                tbDirectFlushMask|=s.bit;\n'
-         '                printf("BALDUR GopDisplay: direct pipe %s rec0 off=%x addr=%08x delta=%x stride=%u bit=%08x\\n",\n'
-         '                       s.name,s.off,a0,a0-bootBase,st0,s.bit);\n'
+        ('// (NativeUfs native_ufs_dpu_map). [0] flips, [1] surfaces mapped, [2] map failures, [3] latches that took over 50 ms, [4] longest latch (us),\n',
+         '// (BaldurDpu baldur_dpu_ml_map). [0] flips, [1] surfaces mapped, [2] map failures, [3] latches that took over 50 ms, [4] longest latch (us),\n'),
+        ('extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));\n',
+         'extern "C" uint32_t baldur_dpu_ml_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t baldur_dpu_ml_state __attribute__((weak_import));\n'),
+        ('    bool isSlotPinned(int k) const {\n'
+         '        if(k>=0 && k<32 && (unconfirmedSlotMask & (1u<<unsigned(k))))return true;\n',
+         '    uint32_t currentQuarantinedMask() const {\n'
+         '        uint32_t m=directQuarantinedMask;\n'
+         '        if(&baldur_dpu_quarantined_slot_mask)m|=baldur_dpu_quarantined_slot_mask();\n'
+         '        return m;\n'
+         '    }\n'
+         '    void quarantineActiveSlots() {\n'
+         '        uint32_t m=unconfirmedSlotMask|currentQuarantinedMask();\n'
+         '        if(shownSlot>=0 && shownSlot<32)m|=(1u<<unsigned(shownSlot));\n'
+         '        if(pendingSlot>=0 && pendingSlot<32)m|=(1u<<unsigned(pendingSlot));\n'
+         '        if(stagedSlot>=0 && stagedSlot<32)m|=(1u<<unsigned(stagedSlot));\n'
+         '        if(ml) {\n'
+         '            const IOInterruptState st=mlLock();\n'
+         '            m|=ml->allocatingSlotMask|ml->reservedSlotMask;\n'
+         '            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                if(ml->shownSlots[l]>=0 && ml->shownSlots[l]<32)m|=(1u<<unsigned(ml->shownSlots[l]));\n'
+         '                if(ml->pendingSlots[l]>=0 && ml->pendingSlots[l]<32)m|=(1u<<unsigned(ml->pendingSlots[l]));\n'
+         '                if(ml->stagedSlots[l]>=0 && ml->stagedSlots[l]<32)m|=(1u<<unsigned(ml->stagedSlots[l]));\n'
          '            }\n'
-         '            const uint32_t a1=mdp[(s.off+0x1cu)/4u], st1=mdp[(s.off+0x28u)/4u]&0xffffu;\n'
-         '            const uint32_t mr=mdp[(s.off+0x170u)/4u];\n'
-         '            if(a1>=bootBase && a1<bootEnd && ((mr&1u) || (bootStride && st1==bootStride)) && tbDirectPipeCount<8) {\n'
-         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x1cu,s.off+0x28u,a1-bootBase,s.bit};\n'
-         '                tbDirectFlushMask|=s.bit;\n'
-         '                printf("BALDUR GopDisplay: direct pipe %s rec1 off=%x addr=%08x delta=%x stride=%u mr=%x bit=%08x\\n",\n'
-         '                       s.name,s.off,a1,a1-bootBase,st1,mr,s.bit);\n'
+         '            mlUnlock(st);\n'
+         '        }\n'
+         '        directQuarantinedMask|=m;\n'
+         '        unconfirmedSlotMask|=m;\n'
+         '    }\n'
+         '    bool isSlotPinned(int k) const {\n'
+         '        if(k>=0 && k<32 && ((unconfirmedSlotMask | currentQuarantinedMask()) & (1u<<unsigned(k))))return true;\n'),
+        ('    uint32_t unconfirmedSlotMask;           // no initializer: zero-allocated by IOKit\n',
+         '    uint32_t unconfirmedSlotMask;           // no initializer: zero-allocated by IOKit\n'
+         '    uint32_t directQuarantinedMask;         // sticky DMA-quarantined slot bitmask; never cleared\n'),
+        ('        uint32_t stride;\n'
+         '        native_dpu::Geometry geom;\n'
+         '        native_dpu::VideoInfo video;\n'
+         '        native_dpu::UbwcInfo ubwc;\n'
+         '    };\n'
+         '    struct ValidatedPlan {',
+         '        uint32_t stride;\n'
+         '        uint64_t baseOffset;\n'
+         '        native_dpu::Geometry geom;\n'
+         '        native_dpu::VideoInfo video;\n'
+         '        native_dpu::UbwcInfo ubwc;\n'
+         '    };\n'
+         '    struct ValidatedPlan {'),
+        ('    struct LayerCurState {\n'
+         '        bool active;\n'
+         '        uint32_t format;\n'
+         '        uint8_t transfer;\n'
+         '        uint32_t stride;\n'
+         '        native_dpu::Geometry geom;\n'
+         '        native_dpu::VideoInfo video;\n'
+         '        native_dpu::UbwcInfo ubwc;\n'
+         '    };\n',
+         '    struct LayerCurState {\n'
+         '        bool active;\n'
+         '        uint32_t format;\n'
+         '        uint8_t transfer;\n'
+         '        uint32_t stride;\n'
+         '        native_dpu::Geometry geom;\n'
+         '        native_dpu::VideoInfo video;\n'
+         '        native_dpu::UbwcInfo ubwc;\n'
+         '        uint64_t baseOffset;\n'
+         '    };\n'),
+        ('                ml->valLayerState[l]={true,lp.format,lp.transfer,\n'
+         '                    lp.ubwc.active?lp.ubwc.pixelPitch:lp.stride,lp.geom,lp.video,lp.ubwc};\n',
+         '                ml->valLayerState[l]={true,lp.format,lp.transfer,\n'
+         '                    lp.ubwc.active?lp.ubwc.pixelPitch:lp.stride,lp.geom,lp.video,lp.ubwc,lp.baseOffset};\n'),
+        ('    uint32_t shownStride=0,stagedStride=0;\n',
+         '    uint32_t shownStride=0,stagedStride=0;\n'
+         '    uint64_t stagedBaseOffset=0;\n'),
+        ('        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;\n',
+         '        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedBaseOffset=0;stagedReady=false;\n'),
+        ('    uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {\n'
+         '        if(outOps)*outOps=nullptr;\n'
+         '        unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+         '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return 1u;\n'
+         '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+         '        if(!ops || !(ops->capabilities & native_dpu::kCapMultiLayer))return 1u;\n'
+         '        unsigned dpuLayers=0;\n'
+         '        const bool hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)dpuLayers=nativeDpuBackendDefaultLayers(ops);\n'
+         '        if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;\n',
+         '    uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {\n'
+         '        if(outOps)*outOps=nullptr;\n'
+         '        if(native_legacy_rotate_mode()!=0u)return 1u;\n'
+         '        unsigned explicitFull=0;\n'
+         '        if(PE_parse_boot_argn("baldur-fullframe",&explicitFull,sizeof(explicitFull)) && explicitFull!=0u)return 1u;\n'
+         '        unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
+         '        if(mode<2 || !&baldur_dpu_ml_map || !&baldur_dpu_ml_state || !(baldur_dpu_ml_state>>31) || !primary)return 1u;\n'
+         '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+         '        if(!ops || !(ops->capabilities & native_dpu::kCapMultiLayer))return 1u;\n'
+         '        const uint32_t hwMax=(&baldur_dpu_ml_max_layers)?baldur_dpu_ml_max_layers():nativeDpuBackendDefaultLayers(ops);\n'
+         '        unsigned dpuLayers=0;\n'
+         '        bool hasDpuLayersArg=PE_parse_boot_argn("baldur-dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)dpuLayers=nativeDpuBackendDefaultLayers(ops);\n'
+         '        if(dpuLayers>hwMax)dpuLayers=hwMax;\n'
+         '        if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;\n'),
+        ('            // QuartzCore reads "CursorPlane" when CADeviceIsVirtualized == 1 (vmm-present);\n'
+         '            // without it cursor_plane stays 0 and WindowServer submits the cursor on layer 0,\n'
+         '            // overwriting the desktop surface.\n'
+         '            setProperty("CursorPlane",1ULL,32);\n',
+         '            // QuartzCore reads "CursorPlane" when CADeviceIsVirtualized == 1 (vmm-present);\n'
+         '            // respect baldur-hw-cursor=0 opt-out cleanly.\n'
+         '            if(!&baldur_dpu_hw_cursor_enabled || baldur_dpu_hw_cursor_enabled())setProperty("CursorPlane",1ULL,32);\n'
+         '            else removeProperty("CursorPlane");\n'),
+        ('        setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        setProperty("CursorPlane",1ULL,32);\n',
+         '        setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
+         '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
+         '        if(!&baldur_dpu_hw_cursor_enabled || baldur_dpu_hw_cursor_enabled())setProperty("CursorPlane",1ULL,32);\n'
+         '        else removeProperty("CursorPlane");\n'),
+        ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+         '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+         '        if(memory)memory->release();\n'
+         '        IOWorkLoop *loop=getWorkLoop();\n'
+         '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+         '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+         '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
+         '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
+         '        if(!mdpMap || !addedLatch) {\n'
+         '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
+         '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+         '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n',
+         '        if(mode<2 || !&baldur_dpu_ml_map || !&baldur_dpu_ml_state || !(baldur_dpu_ml_state>>31) || !primary) {\n'
+         '            if(mode<2 && &baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        // SM8850P (TB323FU) MDSS lives at 0x09800000 (owned by BaldurDpu); NEVER touch SM8650 0x0ae01000.\n'
+         '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+         '        if(!ops) {\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        IOWorkLoop *loop=getWorkLoop();\n'
+         '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
+         '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+         '        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;\n'
+         '        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;\n'
+         '        if(!addedLatch) {\n'
+         '            if(addedLatch)loop->removeEventSource(latchTimer);\n'
+         '            if(addedFence)loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        mdp=nullptr;\n'),
+        ('        unsigned dpuLayers=0;\n'
+         '        const bool hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)dpuLayers=(backendActive && ops)?nativeDpuBackendDefaultLayers(ops):1u;\n'
+         '        if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;\n'
+         '        const bool wantMulti=backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;\n'
+         '        const uint32_t pagesCap=wantMulti?native_dpu::kMaxSlotPages:8192u;\n'
+         '        directPages=static_cast<uint64_t *>(IOMallocData(size_t(pagesCap)*sizeof(uint64_t)));\n'
+         '        if(!directPages) {\n'
+         '            if(backendActive && ops && ops->stop)ops->stop(ops->context);\n'
+         '            backendActive=false;\n'
+         '            loop->removeEventSource(latchTimer);\n'
+         '            loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            mdp=nullptr;\n'
+         '            publishOneLayer();return;\n'
+         '        }\n'
+         '        directPagesCap=pagesCap;\n'
+         '        if(wantMulti) {\n'
+         '            MultiLayerState *state=static_cast<MultiLayerState *>(IOMallocZero(sizeof(MultiLayerState)));\n'
+         '            IOSimpleLock *lock=state?IOSimpleLockAlloc():nullptr;\n'
+         '            if(state && lock) {\n'
+         '                state->maxLayers=dpuLayers;\n'
+         '                state->slotMask=nativeDpuBackendSlotMask(ops,true);\n'
+         '                state->ubwcEnabled=(&native_dpu_ubwc_ready && native_dpu_ubwc_ready());\n'
+         '                state->yuvEnabled=((ops->capabilities & native_dpu::kCapYuvNv12P010)!=0) && nativeYuvPlaneBindingsPresent();\n'
+         '                state->fp16Enabled=((ops->capabilities & native_dpu::kCapFp16Rgha)!=0);\n'
+         '                state->tenBitEnabled=((ops->capabilities & native_dpu::kCap10BitL10r)!=0);\n'
+         '                state->planLock=lock;\n'
+         '                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                    state->shownSlots[l]=-1;\n'
+         '                    state->pendingSlots[l]=-1;\n'
+         '                    state->stagedSlots[l]=-1;\n'
+         '                }\n'
+         '                ml=state;\n'
+         '                publishMultiLayerProperties();\n'
+         '            } else {\n'
+         '                if(lock)IOSimpleLockFree(lock);\n'
+         '                if(state)IOFree(state,sizeof(MultiLayerState));\n'
+         '                publishOneLayer();\n'
          '            }\n'
+         '        } else {\n'
+         '            publishOneLayer();\n'
+         '        }\n',
+         '        const uint32_t hwMax=(&baldur_dpu_ml_max_layers)?baldur_dpu_ml_max_layers():((backendActive && ops)?nativeDpuBackendDefaultLayers(ops):1u);\n'
+         '        unsigned dpuLayers=0;\n'
+         '        bool hasDpuLayersArg=PE_parse_boot_argn("baldur-dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)hasDpuLayersArg=PE_parse_boot_argn("dpu-layers",&dpuLayers,sizeof(dpuLayers));\n'
+         '        if(!hasDpuLayersArg)dpuLayers=(backendActive && ops)?nativeDpuBackendDefaultLayers(ops):1u;\n'
+         '        unsigned explicitFull=0;\n'
+         '        if(native_legacy_rotate_mode()!=0u || (PE_parse_boot_argn("baldur-fullframe",&explicitFull,sizeof(explicitFull)) && explicitFull!=0u))dpuLayers=1u;\n'
+         '        if(dpuLayers>hwMax)dpuLayers=hwMax;\n'
+         '        if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;\n'
+         '        const bool wantMulti=backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;\n'
+         '        if(!wantMulti) {\n'
+         '            if(backendActive && ops && ops->stop)ops->stop(ops->context);\n'
+         '            backendActive=false;\n'
+         '            loop->removeEventSource(latchTimer);\n'
+         '            loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
          '        }\n'
-         '        tbDirectCtlCount=0;\n'
-         '        for(unsigned c=0;c<4;++c) {\n'
-         '            const uint32_t base=0x15000u+c*0x1000u;\n'
-         '            const uint32_t intf=mdp[(base+0xf4u)/4u];\n'
-         '            if(intf && tbDirectCtlCount<4) {\n'
-         '                tbDirectCtlFlush[tbDirectCtlCount++]=base+0x18u;\n'
-         '                printf("BALDUR GopDisplay: direct ctl%u active intf=%08x flush_off=%x\\n",c,intf,base+0x18u);\n'
-         '            }\n'
+         '        const uint32_t pagesCap=8192u;\n'
+         '        directPages=static_cast<uint64_t *>(IOMallocData(size_t(pagesCap)*sizeof(uint64_t)));\n'
+         '        if(!directPages) {\n'
+         '            if(backendActive && ops && ops->stop)ops->stop(ops->context);\n'
+         '            backendActive=false;\n'
+         '            loop->removeEventSource(latchTimer);\n'
+         '            loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            mdp=nullptr;\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
          '        }\n'
-         '        if(tbDirectCtlCount==0) { tbDirectCtlFlush[0]=kCtlFlush; tbDirectCtlCount=1; }\n'
-         '        if(tbDirectPipeCount==0) {\n'
-         '            tbDirectPipes[0]={0x4014u,0x4024u,0,1u<<0};\n'
-         '            tbDirectPipes[1]={0x6014u,0x6024u,0,1u<<1};\n'
-         '            tbDirectPipeCount=2; tbDirectFlushMask=0x3u;\n'
-         '            printf("BALDUR GopDisplay: direct pipe fallback VIG0+VIG1 boot=%08x..%08x\\n",bootBase,bootEnd);\n'
+         '        directPagesCap=pagesCap;\n'
+         '        MultiLayerState *state=static_cast<MultiLayerState *>(IOMallocZero(sizeof(MultiLayerState)));\n'
+         '        IOSimpleLock *lock=state?IOSimpleLockAlloc():nullptr;\n'
+         '        if(!state || !lock) {\n'
+         '            if(lock)IOSimpleLockFree(lock);\n'
+         '            if(state)IOFree(state,sizeof(MultiLayerState));\n'
+         '            IOFreeData(directPages,size_t(pagesCap)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;\n'
+         '            if(backendActive && ops && ops->stop)ops->stop(ops->context);\n'
+         '            backendActive=false;\n'
+         '            loop->removeEventSource(latchTimer);\n'
+         '            loop->removeEventSource(fenceTimer);\n'
+         '            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            publishOneLayer();return;\n'
          '        }\n'
-         '    }\n'),
-        ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n',
-         '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {\n'
-         '            printf("BALDUR GopDisplay: direct refused mode=%u map=%d state=%d armed=%d primary=%d dpu_state=%08x\\n",\n'
-         '                   mode,(&native_ufs_dpu_map)?1:0,(&native_ufs_dpu_state)?1:0,\n'
-         '                   (&native_ufs_dpu_state)?((native_ufs_dpu_state>>31)?1:0):0,primary?1:0,\n'
-         '                   (&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U);\n'
+         '        state->maxLayers=dpuLayers;\n'
+         '        state->slotMask=nativeDpuBackendSlotMask(ops,true);\n'
+         '        state->ubwcEnabled=(&native_dpu_ubwc_ready && native_dpu_ubwc_ready());\n'
+         '        state->yuvEnabled=((ops->capabilities & native_dpu::kCapYuvNv12P010)!=0) && nativeYuvPlaneBindingsPresent();\n'
+         '        state->fp16Enabled=((ops->capabilities & native_dpu::kCapFp16Rgha)!=0);\n'
+         '        state->tenBitEnabled=((ops->capabilities & native_dpu::kCap10BitL10r)!=0);\n'
+         '        state->planLock=lock;\n'
+         '        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '            state->shownSlots[l]=-1;\n'
+         '            state->pendingSlots[l]=-1;\n'
+         '            state->stagedSlots[l]=-1;\n'
+         '        }\n'
+         '        ml=state;\n'
+         '        publishMultiLayerProperties();\n'),
+        ('    void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {\n',
+         '    bool flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {\n'),
+        ('        if(ubwc.active) {\n'
+         '            // Never scan out compressed UBWC pixels on the linear fallback register path.\n'
          '            return;\n'
          '        }\n'
-         '        printf("BALDUR GopDisplay: direct armed mode=%u dpu_state=%08x primary=%d\\n",\n'
-         '               mode,(&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U,primary?1:0);\n'),
-        ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n',
-         '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
-         '        tbProbeDirectPipes();\n'),
-        ('        directOn=true;\n'
-         '        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);\n',
-         '        directOn=true;\n'
-         '        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);\n'
-         '        printf("BALDUR GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u\\n",\n'
-         '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount);\n'),
-        ('        if(!mdpMap || !directPages || !addedLatch) {\n',
-         '        if(!mdpMap || !directPages || !addedLatch) {\n'
-         '            printf("BALDUR GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
-         '                   mdpMap?1:0,directPages?1:0,latchTimer?1:0,fenceTimer?1:0);\n'),
-        ('        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'
-         '        mdp[kCtlFlush/4]=0x3;\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n',
-         '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
-         '            const TbDirectPipe &p=tbDirectPipes[i];\n'
-         '            mdp[p.addrOff/4u]=iova+p.delta;\n'
-         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(effStride&0xffffu);\n'
+         '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n',
+         '        if(ubwc.active || !mdp) {\n'
+         '            // Never scan out compressed UBWC or silently succeed when mdp is null.\n'
+         '            hasBackendLayout=false;\n'
+         '            return false;\n'
          '        }\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'
-         '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'),
-        ('        const uint32_t flush=mdp[kCtlFlush/4];\n'
-         '        bool pending=(flush&0x3)!=0;\n',
-         '        const uint32_t flush=mdp[tbDirectCtlFlush[0]/4u];\n'
-         '        bool pending=(flush&tbDirectFlushMask)!=0;\n'),
-        ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
-         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
+         '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n'),
+        ('        for(unsigned k=0;k<maxSlots;++k) {\n'
+         '            if(!(allowedMask & (1u<<k)))continue;\n'
+         '            if(pool[k].surface==surface && pool[k].memory==memory) {\n',
+         '        const uint32_t qMask0=currentQuarantinedMask();\n'
+         '        for(unsigned k=0;k<maxSlots;++k) {\n'
+         '            if(!(allowedMask & (1u<<k)))continue;\n'
+         '            if(qMask0 & (1u<<k))continue;\n'
+         '            if(pool[k].surface==surface && pool[k].memory==memory && pool[k].iova!=0u) {\n'),
+        ('        if(pick<0)return -1;\n'
+         '        DirectSlot &slot=pool[pick];\n'
+         '        if(slot.surface) {\n'
+         '            if(ml)mlClearSlotAnchor(unsigned(pick));\n'
+         '            if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),0u);\n'
+         '            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n'
+         '            else if(slot.memory){slot.memory->complete();}\n'
+         '            OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);\n'
+         '            slot={};\n'
+         '            native_legacy_direct[6]=native_legacy_direct[6]+1;\n'
+         '        }\n',
+         '        if(pick<0 || isSlotPinned(pick))return -1;\n'
+         '        DirectSlot &slot=pool[pick];\n'
+         '        DirectSlot oldSlot=slot;\n'),
+        ('        const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;\n'
+         '        if(!iova) {\n'
+         '            if(compMem){compMem->complete();compMem->release();}\n'
+         '            else memory->complete();\n'
+         '            native_legacy_direct[2]=native_legacy_direct[2]+1;\n'
+         '            return ubwc.active?-2:-1;\n'
+         '        }\n'
+         '        surface->retain();memory->retain();\n',
+         '        const uint32_t iova=ok?baldur_dpu_ml_map(unsigned(pick),directPages,count):0;\n'
+         '        if(!iova) {\n'
+         '            if(&baldur_dpu_quarantined_slot_mask)directQuarantinedMask|=baldur_dpu_quarantined_slot_mask();\n'
+         '            const bool pickQuarantined=(currentQuarantinedMask() & (1u<<unsigned(pick)))!=0u;\n'
+         '            slot.iova=0u;\n'
+         '            if(!pickQuarantined && oldSlot.surface) {\n'
+         '                if(ml)mlClearSlotAnchor(unsigned(pick));\n'
+         '                if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),0u);\n'
+         '                if(oldSlot.compMemory){oldSlot.compMemory->complete();OSSafeReleaseNULL(oldSlot.compMemory);}\n'
+         '                else if(oldSlot.memory){oldSlot.memory->complete();}\n'
+         '                OSSafeReleaseNULL(oldSlot.memory);OSSafeReleaseNULL(oldSlot.surface);\n'
+         '                slot={};\n'
+         '            }\n'
+         '            if(compMem){compMem->complete();compMem->release();}\n'
+         '            else memory->complete();\n'
+         '            native_legacy_direct[2]=native_legacy_direct[2]+1;\n'
+         '            return ubwc.active?-2:-1;\n'
+         '        }\n'
+         '        surface->retain();memory->retain();\n'
+         '        if(oldSlot.surface) {\n'
+         '            if(ml)mlClearSlotAnchor(unsigned(pick));\n'
+         '            if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),0u);\n'
+         '            if(oldSlot.compMemory){oldSlot.compMemory->complete();OSSafeReleaseNULL(oldSlot.compMemory);}\n'
+         '            else if(oldSlot.memory){oldSlot.memory->complete();}\n'
+         '            OSSafeReleaseNULL(oldSlot.memory);OSSafeReleaseNULL(oldSlot.surface);\n'
+         '            native_legacy_direct[6]=native_legacy_direct[6]+1;\n'
+         '        }\n'),
+        ('        const int slot=stagedSlot;\n'
+         '        const uint32_t stride=stagedStride;\n'
+         '        if(phase1) {\n'
+         '            pendingContentHash=stagedContentHash;\n'
+         '            pendingObs5FrameId=stagedObs5FrameId;\n'
+         '            pendingDigestFlags=stagedDigestFlags;\n'
+         '            pendingFlipSubmitUs=nowUs();\n'
+         '            pendingFenceWaitUs=stagedFenceWaitUs;\n'
+         '        }\n'
+         '        pendingE1=stagedE1;\n'
+         '        clearStaged();\n'
+         '        native_legacy_swap_stage(1);\n'
+         '        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;\n',
+         '        const int slot=stagedSlot;\n'
+         '        const uint32_t stride=stagedStride;\n'
+         '        const uint64_t baseOffset=stagedBaseOffset;\n'
+         '        if(phase1) {\n'
+         '            pendingContentHash=stagedContentHash;\n'
+         '            pendingObs5FrameId=stagedObs5FrameId;\n'
+         '            pendingDigestFlags=stagedDigestFlags;\n'
+         '            pendingFlipSubmitUs=nowUs();\n'
+         '            pendingFenceWaitUs=stagedFenceWaitUs;\n'
+         '        }\n'
+         '        pendingE1=stagedE1;\n'
+         '        clearStaged();\n'
+         '        uint32_t planeIova=0;\n'
+         '        const bool iovaOk=directSlots[slot].memory &&\n'
+         '            baldur_gop_plane_iova(directSlots[slot].iova,baseOffset,directSlots[slot].memory->getLength(),&planeIova);\n'
+         '        native_legacy_swap_stage(1);\n'
+         '        if(!iovaOk || !flip(planeIova,stride,&directSlots[slot])) {\n'
+         '            untake(request);\n'
+         '            directOn=false;backendActive=false;\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            transferred=false;kickSwapQueue();return;\n'
+         '        }\n'
+         '        directBoot=false;\n'),
+        ('        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+         '        const uint64_t allocation=native_legacy_surface_allocation(surface);\n'
+         '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
+         '           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||\n'
+         '           !nativeBgra(format,planes))return;\n'
+         '        const int slot=directSlot(surface,memory);\n'
+         '        if(slot<0 || slot==shownSlot || slot==pendingSlot)return;\n'
+         '        noteSurface(surface,memory);\n'
+         '        stagedRequest=next;\n'
+         '        stagedSlot=slot;\n'
+         '        stagedStride=uint32_t(sourceStride);\n',
+         '        const uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+         '        const uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
+         '        const uint64_t allocation=native_legacy_surface_allocation(surface);\n'
+         '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '           sourceBaseOffset==UINT64_MAX || (sourceBaseOffset&3ull) ||\n'
+         '           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
+         '           !baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr) ||\n'
+         '           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||\n'
+         '           !nativeBgra(format,planes))return;\n'
+         '        const int slot=directSlot(surface,memory);\n'
+         '        if(slot<0 || slot==shownSlot || slot==pendingSlot)return;\n'
+         '        noteSurface(surface,memory);\n'
+         '        stagedRequest=next;\n'
+         '        stagedSlot=slot;\n'
+         '        stagedStride=uint32_t(sourceStride);\n'
+         '        stagedBaseOffset=sourceBaseOffset;\n'),
+        ('        flip(bootIova,bootStride);\n'
+         '        hasBackendLayout=false;\n'
+         '        shownSlot=-1;\n',
+         '        const NativeDpuBackendOps *toBootOps=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+         '        const bool toBootOk=(backendActive && toBootOps && toBootOps->blank)\n'
+         '            ? toBootOps->blank(toBootOps->context,true)\n'
+         '            : flip(bootIova,bootStride);\n'
+         '        if(!toBootOk) {\n'
+         '            quarantineActiveSlots();\n'
+         '            hasBackendLayout=false;directOn=false;backendActive=false;\n'
+         '            if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '            return;\n'
+         '        }\n'
+         '        if(&baldur_dpu_quarantined_slot_mask) {\n'
+         '            const uint32_t q=baldur_dpu_quarantined_slot_mask();\n'
+         '            directQuarantinedMask|=q;\n'
+         '            unconfirmedSlotMask|=q;\n'
+         '        }\n'
+         '        hasBackendLayout=false;\n'
+         '        shownSlot=-1;\n'),
+        ('            if(stopDetachPending) {\n'
+         '                for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k)if(ml->slots[k].surface){hasPinned=true;break;}\n'
+         '            }\n',
+         '            if(stopDetachPending || currentQuarantinedMask()) {\n'
+         '                for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k)if(ml->slots[k].surface){hasPinned=true;break;}\n'
+         '            }\n'),
+        ('            if(d->backendActive && hwReady) {\n'
+         '                if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n'
+         '                    if(ops->stop)ops->stop(ops->context);\n'
+         '                }\n'
+         '                d->backendActive=false;\n'
+         '                d->hasBackendLayout=false;\n'
+         '            }\n'
+         '            const bool detached=(!d->backendActive && d->directBoot && !hadActiveLatch);\n'
+         '            if(d->ml) {\n'
+         '                d->resetMultiLayerOnCancel();\n'
+         '                if(detached) {\n'
+         '                    d->mlClearAllSlotAnchors();\n'
+         '                    for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {\n'
+         '                        if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);\n'
+         '                        DirectSlot &s=d->ml->slots[k];\n'
+         '                        if(s.surface) {\n'
+         '                            if(s.compMemory){s.compMemory->complete();OSSafeReleaseNULL(s.compMemory);}\n'
+         '                            else if(s.memory){s.memory->complete();}\n'
+         '                            OSSafeReleaseNULL(s.memory);\n'
+         '                            OSSafeReleaseNULL(s.surface);\n'
+         '                            s={};\n'
+         '                        }\n'
+         '                    }\n'
+         '                } else {\n'
+         '                    d->stopDetachPending=true;\n'
+         '                    IOLog("NativeLegacyDisplay: deferring slot release and backend stop while display is unready\\n");\n'
+         '                }\n'
+         '                const IOInterruptState st=d->mlLock();\n'
+         '                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                    if(detached)d->ml->shownSlots[l]=-1;\n'
+         '                    d->ml->curLayerState[l]={};\n'
+         '                    d->ml->nextLayerState[l]={};\n'
+         '                    d->ml->valLayerState[l]={};\n'
+         '                }\n'
+         '                d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;\n'
+         '                d->mlUnlock(st);\n'
+         '            } else if(detached) {\n'
+         '                for(unsigned k=0;k<kDirectSlots;++k) {\n'
+         '                    if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);\n'
+         '                }\n'
+         '            } else {\n'
+         '                d->stopDetachPending=true;\n'
+         '            }\n'
+         '            if(detached)d->unconfirmedSlotMask=0u;\n',
+         '            if(d->backendActive && hwReady) {\n'
+         '                if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {\n'
+         '                    if(ops->blank && !ops->blank(ops->context,true)) {\n'
+         '                        d->quarantineActiveSlots();\n'
+         '                        d->directBoot=false;\n'
+         '                    }\n'
+         '                    if(ops->stop)ops->stop(ops->context);\n'
+         '                }\n'
+         '                d->backendActive=false;\n'
+         '                d->hasBackendLayout=false;\n'
+         '            }\n'
+         '            const uint32_t qMask=d->currentQuarantinedMask();\n'
+         '            d->directQuarantinedMask|=qMask;\n'
+         '            const bool detached=(!d->backendActive && d->directBoot && !hadActiveLatch);\n'
+         '            if(d->ml) {\n'
+         '                d->resetMultiLayerOnCancel();\n'
+         '                if(detached) {\n'
+         '                    bool keptQuarantined=false;\n'
+         '                    for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {\n'
+         '                        if(qMask & (1u<<k)) {\n'
+         '                            if(d->ml->slots[k].surface)keptQuarantined=true;\n'
+         '                            continue;\n'
+         '                        }\n'
+         '                        d->mlClearSlotAnchor(k);\n'
+         '                        if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);\n'
+         '                        DirectSlot &s=d->ml->slots[k];\n'
+         '                        if(s.surface) {\n'
+         '                            if(s.compMemory){s.compMemory->complete();OSSafeReleaseNULL(s.compMemory);}\n'
+         '                            else if(s.memory){s.memory->complete();}\n'
+         '                            OSSafeReleaseNULL(s.memory);\n'
+         '                            OSSafeReleaseNULL(s.surface);\n'
+         '                            s={};\n'
+         '                        }\n'
+         '                    }\n'
+         '                    if(keptQuarantined) {\n'
+         '                        d->stopDetachPending=true;\n'
+         '                        IOLog("NativeLegacyDisplay: retaining quarantined multi-layer slots on stop (mask=0x%08x)\\n",qMask);\n'
+         '                    }\n'
+         '                } else {\n'
+         '                    d->quarantineActiveSlots();\n'
+         '                    d->stopDetachPending=true;\n'
+         '                    IOLog("NativeLegacyDisplay: deferring slot release and backend stop while display is unready\\n");\n'
+         '                }\n'
+         '                const IOInterruptState st=d->mlLock();\n'
+         '                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                    if(detached && (d->ml->shownSlots[l]<0 || !(qMask & (1u<<unsigned(d->ml->shownSlots[l])))))d->ml->shownSlots[l]=-1;\n'
+         '                    d->ml->curLayerState[l]={};\n'
+         '                    d->ml->nextLayerState[l]={};\n'
+         '                    d->ml->valLayerState[l]={};\n'
+         '                }\n'
+         '                d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;\n'
+         '                d->mlUnlock(st);\n'
+         '            } else if(detached) {\n'
+         '                for(unsigned k=0;k<kDirectSlots;++k) {\n'
+         '                    if(qMask & (1u<<k))continue;\n'
+         '                    if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);\n'
+         '                }\n'
+         '                if(qMask)d->stopDetachPending=true;\n'
+         '            } else {\n'
+         '                d->quarantineActiveSlots();\n'
+         '                d->stopDetachPending=true;\n'
+         '            }\n'
+         '            if(detached)d->unconfirmedSlotMask=d->directQuarantinedMask;\n'),
+        ('                    (void)ops->blank(ops->context,true);\n'
+         '                    shownSlot=-1;\n'
+         '                    {\n'
+         '                        const IOInterruptState st=mlLock();\n'
+         '                        directBoot=true;\n'
+         '                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                            ml->shownSlots[l]=-1;\n'
+         '                            ml->pendingSlots[l]=-1;\n'
+         '                            ml->stagedSlots[l]=-1;\n'
+         '                            ml->curLayerState[l]={};\n'
+         '                            ml->nextLayerState[l]={};\n'
+         '                        }\n'
+         '                        ml->curBackground=0u;\n'
+         '                        ml->nextBackground=0u;\n'
+         '                        ml->reservedSlotMask=0u;\n'
+         '                        ml->pendingHasCounter=false;\n'
+         '                        ml->pendingActiveCount=0u;\n'
+         '                        ml->activeRequest=nullptr;\n'
+         '                        mlSyncValidatedStateLocked();\n'
+         '                        mlUnlock(st);\n'
+         '                    }\n'
+         '                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;\n',
+         '                    if(!ops->blank(ops->context,true)) {\n'
+         '                        quarantineActiveSlots();\n'
+         '                        hasBackendLayout=false;directOn=false;backendActive=false;\n'
+         '                        if(&baldur_dpu_direct_disable)baldur_dpu_direct_disable();\n'
+         '                        native_legacy_transfer_observed(kIOReturnNotReady,request,0);\n'
+         '                        transferred=true;finishTransfer(request,true,mach_absolute_time());\n'
+         '                        mlSyncValidatedState();\n'
+         '                        return true;\n'
+         '                    }\n'
+         '                    if(&baldur_dpu_quarantined_slot_mask) {\n'
+         '                        const uint32_t q=baldur_dpu_quarantined_slot_mask();\n'
+         '                        directQuarantinedMask|=q;\n'
+         '                        unconfirmedSlotMask|=q;\n'
+         '                    }\n'
+         '                    shownSlot=-1;\n'
+         '                    {\n'
+         '                        const IOInterruptState st=mlLock();\n'
+         '                        directBoot=true;\n'
+         '                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                            ml->shownSlots[l]=-1;\n'
+         '                            ml->pendingSlots[l]=-1;\n'
+         '                            ml->stagedSlots[l]=-1;\n'
+         '                            ml->curLayerState[l]={};\n'
+         '                            ml->nextLayerState[l]={};\n'
+         '                        }\n'
+         '                        ml->curBackground=0u;\n'
+         '                        ml->nextBackground=0u;\n'
+         '                        ml->reservedSlotMask=0u;\n'
+         '                        ml->pendingHasCounter=false;\n'
+         '                        ml->pendingActiveCount=0u;\n'
+         '                        ml->activeRequest=nullptr;\n'
+         '                        mlSyncValidatedStateLocked();\n'
+         '                        mlUnlock(st);\n'
+         '                    }\n'
+         '                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;\n'),
+        ('    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {\n'
+         '        if(!ml || !request)return false;\n'
+         '        if(latchRequest){stat(5);return true;}\n'
+         '        ValidatedPlan plan={};\n'
+         '        if(!mlCopyValidatedPlan(request,&plan)) {\n'
+         '            if(!mlAdoptUnvalidatedSwap(request) || !mlCopyValidatedPlan(request,&plan)) {\n'
+         '                native_legacy_transfer_observed(kIOReturnSuccess,request,0);\n'
+         '                transferred=true;\n'
+         '                finishTransfer(request,true,mach_absolute_time());\n'
+         '                return true;\n'
+         '            }\n'
+         '        }\n',
+         '    bool handleUnadoptedMlSwap(const OriginalLegacySwapRequest *request) {\n'
+         '        if(!request)return false;\n'
+         '        auto bytes=reinterpret_cast<const unsigned char *>(request);\n'
+         '        OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));\n'
+         '        const bool noSurfaces=!surfaces[0] && !surfaces[1] && !surfaces[2] && !surfaces[3];\n'
+         '        uint32_t updated=0u,background=0u;\n'
+         '        memcpy(&updated,bytes+kRequestMasks,4);\n'
+         '        memcpy(&background,bytes+kRequestMasks+8,4);\n'
+         '        uint32_t resolvedBg=(updated & 0x80000000u)?background:(ml?ml->curBackground:0u);\n'
+         '        bool anyActiveLayer=false;\n'
+         '        if(ml && noSurfaces) {\n'
+         '            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {\n'
+         '                const bool disableLayer=(((updated>>l)&1u)!=0u);\n'
+         '                if(!disableLayer && ml->curLayerState[l].active)anyActiveLayer=true;\n'
+         '            }\n'
+         '        }\n'
+         '        if(noSurfaces && !anyActiveLayer && (resolvedBg & 0x00ffffffu)!=0u) {\n'
+         '            PE_Video solid={};\n'
+         '            uint32_t sw=0,sh=0;getDisplayDimensions(&sw,&sh);\n'
+         '            const uint32_t bgPx=0xff000000u | (resolvedBg & 0x00ffffffu);\n'
+         '            const bool solidReady=bootMapping && !PE_current_console(&solid) &&\n'
+         '                solid.v_baseAddr==bootMapping->getPhysicalAddress() &&\n'
+         '                native_legacy_logical_width((uint32_t)solid.v_width,(uint32_t)solid.v_height)==sw &&\n'
+         '                native_legacy_logical_height((uint32_t)solid.v_width,(uint32_t)solid.v_height)==sh &&\n'
+         '                solid.v_depth==32 && !solid.v_rotate &&\n'
+         '                native_legacy_surface_bounds((uint32_t)solid.v_width,(uint32_t)solid.v_height,solid.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()) &&\n'
+         '                native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                    bootMapping->getLength(),solid.v_rowBytes,(uint32_t)solid.v_width,(uint32_t)solid.v_height,bgPx);\n'
+         '            if(solidReady) {\n'
+         '                __asm__ volatile("dsb sy" ::: "memory");\n'
+         '                directToBoot();\n'
+         '                if(directBoot) {\n'
+         '                    hasBackendLayout=false;shadowValid=false;\n'
+         '                    if(ml)ml->curBackground=resolvedBg;\n'
+         '                    noteScanTaken(request,&scanBlank);\n'
+         '                    transferred=true;\n'
+         '                    native_legacy_transfer_observed(kIOReturnSuccess,request,uint64_t(sw)*sh*4);\n'
+         '                    finishTransfer(request,false,mach_absolute_time());\n'
+         '                    return true;\n'
+         '                }\n'
+         '            }\n'
+         '            native_legacy_direct[7]=native_legacy_direct[7]+1;\n'
+         '            native_legacy_transfer_observed(kIOReturnUnsupported,request,0);\n'
+         '            transferred=true;\n'
+         '            finishTransfer(request,true,mach_absolute_time());\n'
+         '            return true;\n'
+         '        }\n'
+         '        native_legacy_transfer_observed(kIOReturnSuccess,request,0);\n'
+         '        transferred=true;\n'
+         '        finishTransfer(request,true,mach_absolute_time());\n'
+         '        return true;\n'
+         '    }\n'
+         '    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {\n'
+         '        if(!ml || !request)return false;\n'
+         '        if(latchRequest){stat(5);return true;}\n'
+         '        ValidatedPlan plan={};\n'
+         '        if(!mlCopyValidatedPlan(request,&plan)) {\n'
+         '            if(!mlAdoptUnvalidatedSwap(request) || !mlCopyValidatedPlan(request,&plan)) {\n'
+         '                return handleUnadoptedMlSwap(request);\n'
+         '            }\n'
+         '        }\n'),
+        ('        if(!isValidated(request)) {\n'
+         '            if(!ml){stat(4);return;}\n'
+         '            if(!mlAdoptUnvalidatedSwap(request)) {\n'
+         '                stat(4);\n'
+         '                native_legacy_transfer_observed(kIOReturnSuccess,request,0);\n'
+         '                transferred=true;\n'
+         '                finishTransfer(request,true,mach_absolute_time());\n'
+         '                return;\n'
+         '            }\n'
+         '        }\n',
+         '        if(!isValidated(request)) {\n'
+         '            if(!ml){stat(4);return;}\n'
+         '            if(!mlAdoptUnvalidatedSwap(request)) {\n'
+         '                stat(4);\n'
+         '                (void)handleUnadoptedMlSwap(request);\n'
+         '                return;\n'
+         '            }\n'
+         '        }\n'),
+        ('            ml->pendingHasCounter=false;\n'
+         '            ml->pendingStartCounter=0u;\n'
+         '            if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {\n'
+         '                (void)armVblankFor(vblankOwnerId,false);\n'
+         '            }\n'
+         '            transferred=true;finishTransfer(request,true,mach_absolute_time());\n'
+         '            mlSyncValidatedState();\n'
+         '            return true;\n',
+         '            ml->pendingHasCounter=false;\n'
+         '            ml->pendingStartCounter=0u;\n'
+         '            if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {\n'
+         '                (void)armVblankFor(vblankOwnerId,false);\n'
+         '            }\n'
+         '            // Fallback for 0-layer non-black solid color when backend present() rejected count=0:\n'
+         '            // draw the solid color onto the boot framebuffer and withdraw to boot panel instead of\n'
+         '            // silently claiming finishTransfer success while dropping the frame.\n'
+         '            PE_Video solid={};\n'
+         '            uint32_t sw=0,sh=0;getDisplayDimensions(&sw,&sh);\n'
+         '            const uint32_t bgPx=0xff000000u | (plan.background & 0x00ffffffu);\n'
+         '            const bool solidReady=bootMapping && !PE_current_console(&solid) &&\n'
+         '                solid.v_baseAddr==bootMapping->getPhysicalAddress() &&\n'
+         '                native_legacy_logical_width((uint32_t)solid.v_width,(uint32_t)solid.v_height)==sw &&\n'
+         '                native_legacy_logical_height((uint32_t)solid.v_width,(uint32_t)solid.v_height)==sh &&\n'
+         '                solid.v_depth==32 && !solid.v_rotate &&\n'
+         '                native_legacy_surface_bounds((uint32_t)solid.v_width,(uint32_t)solid.v_height,solid.v_rowBytes,bootMapping->getLength(),bootMapping->getLength()) &&\n'
+         '                native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                    bootMapping->getLength(),solid.v_rowBytes,(uint32_t)solid.v_width,(uint32_t)solid.v_height,bgPx);\n'
+         '            if(solidReady) {\n'
+         '                __asm__ volatile("dsb sy" ::: "memory");\n'
+         '                directToBoot();\n'
+         '                if(directBoot) {\n'
+         '                    hasBackendLayout=false;shadowValid=false;\n'
+         '                    noteScanTaken(request,&scanBlank);\n'
+         '                    transferred=true;\n'
+         '                    native_legacy_transfer_observed(kIOReturnSuccess,request,uint64_t(sw)*sh*4);\n'
+         '                    finishTransfer(request,false,mach_absolute_time());\n'
+         '                    return true;\n'
+         '                }\n'
+         '            }\n'
+         '            native_legacy_direct[7]=native_legacy_direct[7]+1;\n'
+         '            native_legacy_transfer_observed(kIOReturnUnsupported,request,0);\n'
+         '            transferred=true;finishTransfer(request,true,mach_absolute_time());\n'
+         '            mlSyncValidatedState();\n'
+         '            return true;\n'),
+        ('                        if(plan.blank) {\n'
+         '                            if(updated & 0x8000000fu) {\n'
+         '                                // Only a black 0-layer blank signals panel-off (reason 5); non-black solid\n'
+         '                                // background wakes must keep backlight on and clear native_legacy_panel_off.\n'
+         '                                reason=((plan.background & 0x00ffffffu)==0u)?5u:0u;\n'
+         '                                accepted=true;\n'
+         '                            } else {\n'
+         '                                reason=2;\n'
+         '                            }\n'
+         '                        } else {\n',
+         '                        if(plan.blank) {\n'
+         '                            if(updated & 0x8000000fu) {\n'
+         '                                if((plan.background & 0x00ffffffu)==0u) {\n'
+         '                                    // Only a black 0-layer blank signals panel-off (reason 5).\n'
+         '                                    reason=5u;\n'
+         '                                    accepted=true;\n'
+         '                                } else {\n'
+         '                                    // Reject 0-layer non-black solid color frames from direct ML scanout\n'
+         '                                    // so WindowServer composes a real surface / CPU fallback instead of\n'
+         '                                    // submitting count=0 to Present and dropping the frame.\n'
+         '                                    reason=3u;\n'
+         '                                    accepted=false;\n'
+         '                                }\n'
+         '                            } else {\n'
+         '                                reason=2;\n'
+         '                            }\n'
+         '                        } else {\n'),
+        ('            plan.blank=(plan.activeMask==0u);\n'
+         '            if(!plan.blank) {\n',
+         '            plan.blank=(plan.activeMask==0u);\n'
+         '            if(plan.blank && (plan.background & 0x00ffffffu)!=0u)return false;\n'
+         '            if(!plan.blank) {\n'),
+        ('                plan.layers[l].stride=cur.stride;\n'
+         '                plan.layers[l].geom=cur.geom;\n',
+         '                plan.layers[l].stride=cur.stride;\n'
+         '                plan.layers[l].baseOffset=cur.baseOffset;\n'
+         '                plan.layers[l].geom=cur.geom;\n'),
+        ('                ld.stride=cur.stride;\n'
+         '                ld.iova=ds.iova;\n',
+         '                ld.stride=cur.stride;\n'
+         '                uint32_t curIova=ds.iova;\n'
+         '                if(cur.baseOffset && (!ds.memory || !baldur_gop_plane_iova(ds.iova,cur.baseOffset,ds.memory->getLength(),&curIova))){ok=false;break;}\n'
+         '                ld.iova=curIova;\n'),
+        ('            ld.iova=ds.iova;\n'
+         '            const bool pitchOk=ds.compMemory?(plan.layers[l].stride<=ds.ubwc.pixelPitch):(plan.layers[l].stride==ds.ubwc.pixelPitch);\n',
+         '            uint32_t layerIova=ds.iova;\n'
+         '            if(!isVid && plan.layers[l].baseOffset && !baldur_gop_plane_iova(ds.iova,plan.layers[l].baseOffset,mem->getLength(),&layerIova)){ok=false;break;}\n'
+         '            ld.iova=layerIova;\n'
+         '            const bool pitchOk=ds.compMemory?(plan.layers[l].stride<=ds.ubwc.pixelPitch):(plan.layers[l].stride==ds.ubwc.pixelPitch);\n'),
+        ('                        ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,\n'
+         '                                               descs[l].geom,descs[l].video,descs[l].ubwc};\n',
+         '                        ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,\n'
+         '                                               descs[l].geom,descs[l].video,descs[l].ubwc,plan.layers[l].baseOffset};\n'),
+        ('                            plan.layers[l].stride=prevState[l].stride;\n'
+         '                            plan.layers[l].geom=prevState[l].geom;\n',
+         '                            plan.layers[l].stride=prevState[l].stride;\n'
+         '                            plan.layers[l].baseOffset=prevState[l].baseOffset;\n'
+         '                            plan.layers[l].geom=prevState[l].geom;\n'),
+        ('                            const bool fmtOk=nativeDirectRgbFormat(format,planes,ml->tenBitEnabled,ml->fp16Enabled);\n'
+         '                            const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+         '                            if(!fmtOk || stride>0xffffu || (stride&3u) ||\n'
+         '                               stride*(uint64_t(srect[1])+srect[3])>UINT32_MAX ||\n'
+         '                               memory->getLength()>uint64_t(native_dpu::kMaxSlotPages)*4096ull ||\n'
+         '                               !native_legacy_surface_bounds_bpp(srect[0]+srect[2],srect[1]+srect[3],bpp,stride,alloc,memory->getLength())) {\n',
+         '                            const bool fmtOk=nativeDirectRgbFormat(format,planes,ml->tenBitEnabled,ml->fp16Enabled);\n'
+         '                            const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+         '                            const uint64_t layerBaseOff=native_legacy_surface_base_offset(surf);\n'
+         '                            if(!fmtOk || stride>0xffffu || (stride&3u) || layerBaseOff==UINT64_MAX || (layerBaseOff&3ull) ||\n'
+         '                               stride*(uint64_t(srect[1])+srect[3])>UINT32_MAX ||\n'
+         '                               memory->getLength()>8192ull*4096ull ||\n'
+         '                               !native_legacy_surface_bounds_bpp(srect[0]+srect[2],srect[1]+srect[3],bpp,stride,alloc,memory->getLength()) ||\n'
+         '                               !baldur_gop_plane_span(layerBaseOff,stride,srect[1]+srect[3],memory->getLength(),nullptr,nullptr)) {\n'),
+        ('                                        const uint32_t maxPages=directPagesCap?directPagesCap:native_dpu::kMaxSlotPages;\n',
+         '                                        const uint32_t maxPages=directPagesCap?directPagesCap:8192u;\n'),
+        ('                            plan.layers[l].stride=uint32_t(stride);\n'
+         '                            plan.layers[l].geom=geom;\n',
+         '                            plan.layers[l].stride=uint32_t(stride);\n'
+         '                            plan.layers[l].baseOffset=layerBaseOff;\n'
+         '                            plan.layers[l].geom=geom;\n'),
+        ('                    plan.layers[l].stride=cur.stride;\n'
+         '                    plan.layers[l].geom=cur.geom;\n',
+         '                    plan.layers[l].stride=cur.stride;\n'
+         '                    plan.layers[l].baseOffset=cur.baseOffset;\n'
+         '                    plan.layers[l].geom=cur.geom;\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:
@@ -1290,25 +2104,32 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        return view;\n'
          '    }\n'),
         ('            known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
-         '                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n',
+         '                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
+         '        }\n'
+         '        if(known && !fenceCaptured) {\n'
+         '            if(bothRings) {\n',
          '            known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
          '                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
-         '            if(!known && detail[2]==0 && !fenceCaptured){fenceFor=nullptr;return true;}\n'),
-        ('    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n',
-         '    void free() override {stopVsync();tbClearSources();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n'),
-        ('    void stop(IOService *provider) override {\n'
-         '        stopVsync();\n',
-         '    void stop(IOService *provider) override {\n'
-         '        stopVsync();tbClearSources();\n'),
-        ('        startVsync();startDirect();return true;\n',
+         '            if(!known && detail[2]==0 && !fenceCaptured){fenceFor=nullptr;return true;}\n'
+         '        }\n'
+         '        if(known && !fenceCaptured) {\n'
+         '            if(bothRings) {\n'),
+        ('        stopVsync();\n'
+         '        if(wakeTimer){wakeTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(wakeTimer);OSSafeReleaseNULL(wakeTimer);}\n',
+         '        stopVsync();tbClearSources();\n'
+         '        if(wakeTimer){wakeTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(wakeTimer);OSSafeReleaseNULL(wakeTimer);}\n'),
+        ('        stopVsync();\n'
+         '        // If the display is not sleeping/powered-off and may still need MMIO to detach scanout,\n',
+         '        stopVsync();tbClearSources();\n'
+         '        // If the display is not sleeping/powered-off and may still need MMIO to detach scanout,\n'),
+        ('        startVsync();startDirect();\n',
          '        startVsync();startDirect();\n'
          '        if(!fenceTimer) {\n'
          '            IOWorkLoop *loop=getWorkLoop();\n'
          '            IOTimerEventSource *timer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
          '            if(timer && loop->addEventSource(timer)==kIOReturnSuccess)fenceTimer=timer;\n'
          '            else OSSafeReleaseNULL(timer);\n'
-         '        }\n'
-         '        return true;\n'),
+         '        }\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
@@ -1519,7 +2340,7 @@ def main():
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
     gop_dir = framework / 'drivers/GopFramebuffer'
-    expected_gop = (lock.get('gopframebuffer') or {}).get('commit') or '53f49cd506aa8e07adcfda22a620a2c70671e5b6'
+    expected_gop = (lock.get('gopframebuffer') or {}).get('commit') or '9c23b508716d5aef18e2cbc319fcb7c8c1e00444'
 
     records = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     cpp_record_path = records / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
@@ -1708,10 +2529,13 @@ def main():
         if original in undefined:
             raise SystemExit(f'Archive references an original family symbol: {original}')
     defined = subprocess.check_output(['xcrun', 'nm', '-g', '-U', '-n', *map(str, objects)], text=True)
+    all_syms = subprocess.check_output(['xcrun', 'nm', *map(str, objects)], text=True)
+    if 'native_ufs_dpu_' in all_syms:
+        raise SystemExit('Archive defines or references forbidden UFS-colliding symbol prefix: native_ufs_dpu_')
     for symbol in ('__ZTV19NativeLegacyDisplay', '__ZN19NativeLegacyDisplay10gMetaClassE',
                    '__ZTV14WujiExtDisplay', '__ZN14WujiExtDisplay10gMetaClassE',
                    'native_baldur_legacy_parent', 'native_baldur_gop_display_start',
-                   'wuji_extdisp_start'):
+                   'wuji_extdisp_start', 'baldur_dpu_ml_state', 'baldur_dpu_ml_map'):
         if defined.count(symbol) != 1:
             raise SystemExit(f'{symbol} is not defined exactly once in the archive')
 

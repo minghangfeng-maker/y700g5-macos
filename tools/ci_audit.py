@@ -1873,13 +1873,13 @@ def check_m14_unixnu_runtime(root: Path, errors: list[str]) -> None:
     else:
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         want_ux = "ae0b6c4f0b57503eeafd2d796ca98abb81c5342a"
-        want_tm = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
+        want_tm = "0ed185c6b13607e8f5697b3bb485465b33c7b031"
         got_ux = (lock.get("unixnu") or {}).get("commit")
         got_tm = (lock.get("turnipmetal") or {}).get("commit")
         if got_ux != want_ux:
             errors.append(f"upstream.lock.json unixnu.commit={got_ux!r} != M14 pin {want_ux!r}")
         if got_tm != want_tm:
-            errors.append(f"upstream.lock.json turnipmetal.commit={got_tm!r} != M15 v1.2.0 pin {want_tm!r}")
+            errors.append(f"upstream.lock.json turnipmetal.commit={got_tm!r} != M17 v1.3.0 pin {want_tm!r}")
 
     ci_k = root / "tools/ci_kernel.py"
     if not ci_k.is_file():
