@@ -1820,12 +1820,26 @@ extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
 
 extern "C" __attribute__((weak)) bool sheng_display_standby_mmio_ready(void)
 {
-    return baldur_internal_display_is_on() && (wuji_sleep_holds() == 0);
+    // This board never gates the internal DPU MMIO window or its clocks for a
+    // logical panel-off / s2idle transition: baldur_dpu_power() only suspends
+    // VBlank and the panel/backlight work is serialized by the PM coordinator.
+    // GopFramebuffer's standby contract (see NativeLegacyDisplay::
+    // displayHardwareReady) expects the board hook to stay true through such
+    // transitions so an already latched display-sleep/wake swap can retire
+    // immediately, instead of stalling WindowServer on the 5 s
+    // IOMobileFramebufferSwapWait timeout (observed on M17.1 first boot:
+    // "IOMobileFramebufferSwapWait took 5.00 seconds" at both sleep and wake).
+    // Tying this to baldur_internal_display_is_on()/wuji_sleep_holds() made the
+    // final sleep swap and the first wake swap time out for 5 s each.
+    return true;
 }
 
 extern "C" __attribute__((weak)) bool sheng_display_standby_wait_awake(void)
 {
-    return baldur_internal_display_is_on() && (wuji_sleep_holds() == 0);
+    // No hardware-gating standby waits exist on this board; MMIO stays
+    // accessible.  Actual panel/backlight power-up remains asynchronous and
+    // ordered by the GopDisplay PM coordinator.
+    return true;
 }
 
 extern "C" __attribute__((weak)) bool native_gop_gpu_withdraw(IOService *presenter, void *display)
