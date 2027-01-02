@@ -18,9 +18,55 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <CoreFoundation/CoreFoundation.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <vector>
 #include "BaldurKbdProto.h"
+
+namespace {
+struct SkyLightSpaceAPI {
+    bool loaded = false;
+    bool available = false;
+    uint32_t (*mainConnectionID)(void) = nullptr;
+    uint64_t (*spaceCreate)(uint32_t cid, int32_t flags, CFDictionaryRef options) = nullptr;
+    int32_t  (*spaceSetAbsoluteLevel)(uint32_t cid, uint64_t sid, int32_t level) = nullptr;
+    void     (*showSpaces)(uint32_t cid, CFArrayRef spaces) = nullptr;
+    void     (*hideSpaces)(uint32_t cid, CFArrayRef spaces) = nullptr;
+    int32_t  (*spaceDestroy)(uint32_t cid, uint64_t sid) = nullptr;
+    int32_t  (*spaceAddWindowsAndRemoveFromSpaces)(uint32_t cid, uint64_t sid, CFArrayRef windows, int32_t flags) = nullptr;
+    int32_t  (*removeWindowsFromSpaces)(uint32_t cid, CFArrayRef windows, CFArrayRef spaces) = nullptr;
+    int32_t  (*addWindowsToSpaces)(uint32_t cid, CFArrayRef windows, CFArrayRef spaces) = nullptr;
+    uint64_t (*getActiveSpace)(uint32_t cid) = nullptr;
+};
+
+static SkyLightSpaceAPI &skyLightSpaceAPI() {
+    static SkyLightSpaceAPI api;
+    if (!api.loaded) {
+        api.loaded = true;
+        void *handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (!handle) {
+            handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        }
+        if (handle) {
+            api.mainConnectionID = reinterpret_cast<uint32_t (*)(void)>(dlsym(handle, "SLSMainConnectionID"));
+            api.spaceCreate = reinterpret_cast<uint64_t (*)(uint32_t, int32_t, CFDictionaryRef)>(dlsym(handle, "SLSSpaceCreate"));
+            api.spaceSetAbsoluteLevel = reinterpret_cast<int32_t (*)(uint32_t, uint64_t, int32_t)>(dlsym(handle, "SLSSpaceSetAbsoluteLevel"));
+            api.showSpaces = reinterpret_cast<void (*)(uint32_t, CFArrayRef)>(dlsym(handle, "SLSShowSpaces"));
+            api.hideSpaces = reinterpret_cast<void (*)(uint32_t, CFArrayRef)>(dlsym(handle, "SLSHideSpaces"));
+            api.spaceDestroy = reinterpret_cast<int32_t (*)(uint32_t, uint64_t)>(dlsym(handle, "SLSSpaceDestroy"));
+            api.spaceAddWindowsAndRemoveFromSpaces = reinterpret_cast<int32_t (*)(uint32_t, uint64_t, CFArrayRef, int32_t)>(dlsym(handle, "SLSSpaceAddWindowsAndRemoveFromSpaces"));
+            api.removeWindowsFromSpaces = reinterpret_cast<int32_t (*)(uint32_t, CFArrayRef, CFArrayRef)>(dlsym(handle, "SLSRemoveWindowsFromSpaces"));
+            api.addWindowsToSpaces = reinterpret_cast<int32_t (*)(uint32_t, CFArrayRef, CFArrayRef)>(dlsym(handle, "SLSAddWindowsToSpaces"));
+            api.getActiveSpace = reinterpret_cast<uint64_t (*)(uint32_t)>(dlsym(handle, "SLSGetActiveSpace"));
+            api.available = (api.mainConnectionID && api.spaceCreate && api.spaceSetAbsoluteLevel &&
+                             api.showSpaces && api.hideSpaces && api.spaceDestroy &&
+                             api.spaceAddWindowsAndRemoveFromSpaces &&
+                             api.removeWindowsFromSpaces && api.addWindowsToSpaces);
+        }
+    }
+    return api;
+}
+} // namespace
 
 static NSString *const kNotifToggleKeyboard = @"org.baldur.keyboard.Toggle";
 
@@ -198,6 +244,9 @@ static BOOL isSelfOrBuiltinPointerDevice(IOHIDDeviceRef dev) {
     BOOL                     _hasExternalHardwareMouse;
     int32_t                  _displayRotDeg;
     BOOL                     _started;
+
+    uint64_t                 _lockSpaceID;
+    NSMutableSet<NSNumber *> *_lockSpaceWindows;
 }
 
 static void onCtrlDeviceMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
@@ -264,6 +313,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         _hidIoQueue = dispatch_queue_create("org.baldur.keyboard.hidio", hiAttr);
         _extKbdSet = [NSMutableSet set];
         _extMouseSet = [NSMutableSet set];
+        _lockSpaceWindows = [NSMutableSet set];
         _displayRotDeg = readCurrentDisplayRotationDeg();
     }
     return self;
@@ -337,6 +387,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (void)stop {
+    if (_lockSpaceID != 0u) {
+        [self detachWindowsFromLockScreenSpace:@[]];
+    }
     if (!_started && !_hidMgr && !_touchMgr && !_extKbdMgr && !_extMouseMgr && !_ctrlDev) return;
     _started = NO;
 
@@ -873,6 +926,99 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 - (BOOL)clearDirectTouchRect {
     (void)[self setDirectTouchRectX0:0 y0:0 x1:0 y1:0 flags:baldur_kbd::kKbdRectFlagSecondary];
     return [self setDirectTouchRectX0:0 y0:0 x1:0 y1:0 flags:0];
+}
+
+// -----------------------------------------------------------------------------
+// SkyLight Lock-Screen / LoginWindow Space Bridge (absLevel=500 > ScreenLock=300)
+// -----------------------------------------------------------------------------
+- (BOOL)attachWindowsToLockScreenSpace:(NSArray<NSNumber *> *)windowNumbers {
+    SkyLightSpaceAPI &api = skyLightSpaceAPI();
+    if (!api.available) return NO;
+
+    uint32_t cid = api.mainConnectionID();
+    if (cid == 0u) return NO;
+
+    NSMutableArray<NSNumber *> *validWids = [NSMutableArray arrayWithCapacity:windowNumbers.count];
+    for (NSNumber *num in windowNumbers) {
+        int32_t wid = num.intValue;
+        if (wid > 0) {
+            NSNumber *boxed = @(wid);
+            [validWids addObject:boxed];
+            [_lockSpaceWindows addObject:boxed];
+        }
+    }
+
+    if (_lockSpaceID == 0u) {
+        uint64_t sid = api.spaceCreate(cid, 1, NULL);
+        if (sid == 0u) return NO;
+        // kCGSSpaceAbsoluteLevelScreenLock = 300, VoiceOver = 400 -> use 500 (fallback 400)
+        int32_t lvlRc = api.spaceSetAbsoluteLevel(cid, sid, 500);
+        if (lvlRc != 0) {
+            (void)api.spaceSetAbsoluteLevel(cid, sid, 400);
+        }
+        _lockSpaceID = sid;
+    }
+
+    NSArray<NSNumber *> *spaces = @[@(_lockSpaceID)];
+    api.showSpaces(cid, (__bridge CFArrayRef)spaces);
+
+    if (validWids.count > 0) {
+        // flags=7 removes windows from User Space 1 while pinning them into _lockSpaceID.
+        (void)api.spaceAddWindowsAndRemoveFromSpaces(cid, _lockSpaceID, (__bridge CFArrayRef)validWids, 7);
+    }
+    return YES;
+}
+
+- (void)detachWindowsFromLockScreenSpace:(NSArray<NSNumber *> *)windowNumbers {
+    if (_lockSpaceID == 0u) {
+        [_lockSpaceWindows removeAllObjects];
+        return;
+    }
+    SkyLightSpaceAPI &api = skyLightSpaceAPI();
+    uint64_t sid = _lockSpaceID;
+    _lockSpaceID = 0u;
+
+    NSMutableSet<NSNumber *> *allWids = [NSMutableSet setWithSet:_lockSpaceWindows];
+    for (NSNumber *num in windowNumbers) {
+        if (num.intValue > 0) {
+            [allWids addObject:@(num.intValue)];
+        }
+    }
+    [_lockSpaceWindows removeAllObjects];
+
+    if (!api.available) return;
+    uint32_t cid = api.mainConnectionID();
+    if (cid == 0u) return;
+
+    NSArray<NSNumber *> *spaces = @[@(sid)];
+    NSArray<NSNumber *> *widList = allWids.allObjects;
+    if (widList.count > 0) {
+        (void)api.removeWindowsFromSpaces(cid, (__bridge CFArrayRef)widList, (__bridge CFArrayRef)spaces);
+        uint64_t activeSpace = api.getActiveSpace ? api.getActiveSpace(cid) : 0u;
+        if (activeSpace != 0u && activeSpace != sid) {
+            (void)api.addWindowsToSpaces(cid, (__bridge CFArrayRef)widList, (__bridge CFArrayRef)@[@(activeSpace)]);
+        }
+    }
+    api.hideSpaces(cid, (__bridge CFArrayRef)spaces);
+    (void)api.spaceDestroy(cid, sid);
+}
+
++ (BOOL)catchObjCException:(NS_NOESCAPE void (^)(void))block
+                     error:(NSError * _Nullable * _Nullable)outError {
+    @try {
+        if (block) block();
+        return YES;
+    } @catch (NSException *ex) {
+        if (outError) {
+            NSString *msg = [NSString stringWithFormat:@"%@: %@",
+                             ex.name ?: @"NSException",
+                             ex.reason ?: @"unknown"];
+            *outError = [NSError errorWithDomain:@"org.baldur.keyboard.objcException"
+                                            code:1
+                                        userInfo:@{ NSLocalizedDescriptionKey: msg }];
+        }
+        return NO;
+    }
 }
 
 @end

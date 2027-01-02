@@ -1085,6 +1085,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     private var isLockedWindowLevelActive: Bool = false
     private var shownForLockScreen: Bool = false
     private var observers: [NSObjectProtocol] = []
+    private var wsObservers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
@@ -1118,13 +1119,76 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         return min(max(assistive, shielding) + 50, safeCap - 2)
     }
 
+    private static func sessionCollectionBehavior(locked: Bool) -> NSWindow.CollectionBehavior {
+        if locked {
+            // Omit .canJoinAllSpaces while pinned to the SkyLight absLevel=500 Lock Screen space
+            // so AppKit does not pull the window back into User Space 1 on orderFrontRegardless().
+            return [.fullScreenAuxiliary, .ignoresCycle, .stationary]
+        }
+        return [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    }
+
+    private func lockScreenManagedWindowNumbers() -> [NSNumber] {
+        var wids: [NSNumber] = []
+        let candidates: [NSWindow?] = [panel, calloutPanel, variantsPanel, edgeCapsulePanel]
+        for win in candidates {
+            if let wn = win?.windowNumber, wn > 0 {
+                wids.append(NSNumber(value: wn))
+            }
+        }
+        return wids
+    }
+
+    private func syncLockScreenSpace(locked: Bool) {
+        let wids = lockScreenManagedWindowNumbers()
+        if locked {
+            let ok = bridge?.attachWindows(toLockScreenSpace: wids) ?? false
+            baldurKbdPerfLog("[kbd-lockspace] attach ok=\(ok ? 1 : 0) wids=\(wids.map { $0.intValue })")
+        } else {
+            bridge?.detachWindows(fromLockScreenSpace: wids)
+        }
+    }
+
     private func applySessionWindowLevel(locked: Bool) {
+        let wasLocked = isLockedWindowLevelActive
         isLockedWindowLevelActive = locked
         let base = Self.baseWindowLevel(locked: locked)
+        let behavior = Self.sessionCollectionBehavior(locked: locked)
+        panel.collectionBehavior = behavior
+        calloutPanel.collectionBehavior = behavior
+        variantsPanel?.collectionBehavior = behavior
+        edgeCapsulePanel?.collectionBehavior = behavior
         panel.level = NSWindow.Level(rawValue: base)
         calloutPanel.level = NSWindow.Level(rawValue: base + 2)
         variantsPanel?.level = NSWindow.Level(rawValue: base + 2)
         edgeCapsulePanel?.level = NSWindow.Level(rawValue: base + 1)
+        if locked {
+            syncLockScreenSpace(locked: true)
+        } else if wasLocked {
+            syncLockScreenSpace(locked: false)
+        }
+    }
+
+    /// Re-assert Lock Screen window space, ordering, and kernel direct-touch rect
+    /// after display wake (when WindowServer may rebuild the Lock Screen Security Space).
+    func reassertLockScreenPresentation() {
+        guard currentConsoleSessionState() == .lockedOnConsole else { return }
+        applySessionWindowLevel(locked: true)
+        if !(bridge?.hasExternalHardwareKeyboard ?? false) {
+            if !isVisible {
+                shownForLockScreen = true
+                show(animated: false)
+            } else {
+                panel.alphaValue = 1.0
+                panel.orderFrontRegardless()
+                syncCalloutPanelFrame(for: panel.frame)
+                calloutPanel.orderFrontRegardless()
+                syncLockScreenSpace(locked: true)
+                syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
+            }
+        } else {
+            updateEdgeCapsuleVisibility()
+        }
     }
 
     init(bridge: BaldurHidBridge) {
@@ -1146,8 +1210,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.canBecomeVisibleWithoutLogin = true
+        panel.animationBehavior = .none
         panel.level = baseLevel
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        panel.collectionBehavior = Self.sessionCollectionBehavior(locked: lockedInit)
 
         backdropView = BaldurKeyboardBackdropView(frame: initRect)
 
@@ -1180,8 +1245,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         calloutPanel.hasShadow = false
         calloutPanel.ignoresMouseEvents = true
         calloutPanel.canBecomeVisibleWithoutLogin = true
+        calloutPanel.animationBehavior = .none
         calloutPanel.level = NSWindow.Level(rawValue: baseLevel.rawValue + 2)
-        calloutPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        calloutPanel.collectionBehavior = Self.sessionCollectionBehavior(locked: lockedInit)
         calloutOverlay = BaldurKeyCalloutOverlayView(frame: calloutRect)
         calloutOverlay.autoresizingMask = [.width, .height]
         calloutPanel.contentView = calloutOverlay
@@ -1360,6 +1426,17 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             }
         })
 
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsObservers.append(wsnc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.keyView.suspendAudio()
+            }
+        })
+
         let dnc = DistributedNotificationCenter.default()
         dncObservers.append(dnc.addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -1429,6 +1506,8 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         inputSources.stop()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
+        for o in wsObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        wsObservers.removeAll()
         for o in dncObservers { DistributedNotificationCenter.default().removeObserver(o) }
         dncObservers.removeAll()
         edgeCapsulePanel?.orderOut(nil)
@@ -1558,6 +1637,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         switch state {
         case .offConsole:
             shownForLockScreen = false
+            keyView.suspendAudio()
             applySessionWindowLevel(locked: false)
             undoHighlightWork?.cancel()
             undoHighlightWork = nil
@@ -1571,6 +1651,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             _ = bridge?.clearDirectTouchRect()
 
         case .lockedOnConsole:
+            keyView.suspendAudio()
             undoHighlightWork?.cancel()
             undoHighlightWork = nil
             inputSources.cancelPendingSwitch()
@@ -1588,7 +1669,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
 
             if !(bridge?.hasExternalHardwareKeyboard ?? false) {
                 shownForLockScreen = true
-                show(animated: true)
+                show(animated: false)
             } else {
                 shownForLockScreen = false
                 hide(animated: false, manual: false)
@@ -1697,7 +1778,8 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             onVisibilityChanged?(true)
             syncDirectTouchRectToKernel(panelFrame: target, force: true)
 
-            if animated {
+            let useAnimation = animated && !lockedOnConsole
+            if useAnimation {
                 containerView.layer?.removeAllAnimations()
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -1736,12 +1818,15 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
                 calloutPanel.alphaValue = 1.0
                 calloutPanel.orderFrontRegardless()
             }
+            if isLockedWindowLevelActive {
+                syncLockScreenSpace(locked: true)
+            }
 
             let tOrderMs = (CACurrentMediaTime() - tShowStart) * 1000.0
             let gen = visibilityGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.visibilityGeneration == gen else { return }
-                if self.isVisible {
+                if self.isVisible && !isSessionLockedOrOffConsole() {
                     self.keyView.resumeAudio()
                 }
                 let tCommitMs = (CACurrentMediaTime() - tShowStart) * 1000.0
@@ -1764,9 +1849,15 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
                 }
             }
         } else {
+            containerView.layer?.removeAllAnimations()
+            containerView.layer?.transform = CATransform3DIdentity
+            panel.alphaValue = 1.0
             panel.orderFrontRegardless()
             syncCalloutPanelFrame(for: target)
             calloutPanel.orderFrontRegardless()
+            if isLockedWindowLevelActive {
+                syncLockScreenSpace(locked: true)
+            }
             if frameChanged {
                 relayoutPanel(animated: animated)
             } else {
@@ -2310,7 +2401,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             p.ignoresMouseEvents = true
             p.canBecomeVisibleWithoutLogin = true
             p.level = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: isLockedWindowLevelActive) + 2)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            p.collectionBehavior = Self.sessionCollectionBehavior(locked: isLockedWindowLevelActive)
             p.contentView = BaldurVariantsBarView(frame: NSRect(x: 0, y: 0, width: w, height: h))
             variantsPanel = p
         }
@@ -2328,6 +2419,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         }
         if !vp.isVisible {
             vp.orderFrontRegardless()
+            if isLockedWindowLevelActive {
+                syncLockScreenSpace(locked: true)
+            }
         }
     }
 
@@ -2461,7 +2555,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             p.hidesOnDeactivate = false
             p.canBecomeVisibleWithoutLogin = true
             p.level = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: isLockedWindowLevelActive) + 1)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            p.collectionBehavior = Self.sessionCollectionBehavior(locked: isLockedWindowLevelActive)
 
             let host = NSHostingView(rootView: BaldurEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark))
             host.sizingOptions = []
@@ -2493,6 +2587,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         }
         updateEdgeCapsuleAppearance()
         edgeCapsulePanel?.orderFrontRegardless()
+        if isLockedWindowLevelActive {
+            syncLockScreenSpace(locked: true)
+        }
         syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
     }
 

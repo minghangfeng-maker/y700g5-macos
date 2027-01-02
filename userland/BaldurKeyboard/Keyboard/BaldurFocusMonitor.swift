@@ -115,6 +115,7 @@ final class BaldurFocusMonitor {
     private var secureCheckWorks: [DispatchWorkItem] = []
     private var secureWatchTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var dncObservers: [NSObjectProtocol] = []
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
     private var localMouseDownMonitor: Any?
@@ -266,6 +267,45 @@ final class BaldurFocusMonitor {
             }
         })
 
+        workspaceObservers.append(wsnc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenOrSystemWake(trigger: "screens_did_wake")
+            }
+        })
+        workspaceObservers.append(wsnc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenOrSystemWake(trigger: "system_did_wake")
+            }
+        })
+
+        let dnc = DistributedNotificationCenter.default()
+        dncObservers.append(dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockNotification(locked: true)
+            }
+        })
+        dncObservers.append(dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockNotification(locked: false)
+            }
+        })
+
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] ev in
             let loc = NSEvent.mouseLocation
             let tDown = CACurrentMediaTime()
@@ -323,10 +363,13 @@ final class BaldurFocusMonitor {
                     let state = currentConsoleSessionState()
                     if state == .lockedOnConsole {
                         if let kbd = self.keyboard,
-                           !kbd.isVisible,
                            !(self.bridge?.hasExternalHardwareKeyboard ?? false),
                            !kbd.containsScreenPoint(loc) {
-                            kbd.show(animated: true)
+                            if !kbd.isVisible {
+                                kbd.show(animated: true)
+                            } else {
+                                kbd.reassertLockScreenPresentation()
+                            }
                         }
                         return
                     }
@@ -409,6 +452,9 @@ final class BaldurFocusMonitor {
         let wsnc = NSWorkspace.shared.notificationCenter
         for o in workspaceObservers { wsnc.removeObserver(o) }
         workspaceObservers.removeAll()
+        let dnc = DistributedNotificationCenter.default()
+        for o in dncObservers { dnc.removeObserver(o) }
+        dncObservers.removeAll()
         if let m = mouseDownMonitor {
             NSEvent.removeMonitor(m)
             mouseDownMonitor = nil
@@ -436,6 +482,36 @@ final class BaldurFocusMonitor {
         suppressedElementHash = currentFocusedHash
         openedBySecureInput = false
         cancelPendingDebounces()
+    }
+
+    private func handleScreenLockNotification(locked: Bool) {
+        baldurKbdPerfLog("[kbd-focus] dnc screenLock=\(locked ? 1 : 0)")
+        checkSecureInputTransition(trigger: locked ? "dnc_lock" : "dnc_unlock")
+        if locked {
+            for delay in [0.15, 0.45] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.isStarted, currentConsoleSessionState() == .lockedOnConsole else { return }
+                    self.keyboard?.reassertLockScreenPresentation()
+                }
+            }
+        }
+    }
+
+    private func handleScreenOrSystemWake(trigger: String) {
+        baldurKbdPerfLog("[kbd-focus] wake trigger=\(trigger) session=\(currentConsoleSessionState())")
+        checkSecureInputTransition(trigger: trigger)
+        if currentConsoleSessionState() == .lockedOnConsole {
+            keyboard?.reassertLockScreenPresentation()
+        }
+        for delay in [0.20, 0.55] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isStarted else { return }
+                self.checkSecureInputTransition(trigger: "\(trigger)_delay")
+                if currentConsoleSessionState() == .lockedOnConsole {
+                    self.keyboard?.reassertLockScreenPresentation()
+                }
+            }
+        }
     }
 
     private func scheduleSecureInputBurst(trigger: String) {

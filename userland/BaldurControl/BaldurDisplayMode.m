@@ -122,6 +122,17 @@ static void queryWujiDpStatus(BOOL *outAvailable, BOOL *outHpdHigh, BOOL *outExp
     }
 }
 
+static BOOL queryInternalBacklightOffSysctl(int *outVal) {
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("kern.baldur_internal_backlight_off", &val, &len, NULL, 0) != 0 ||
+        len != sizeof(val)) {
+        return NO;
+    }
+    if (outVal) *outVal = val;
+    return YES;
+}
+
 static BOOL queryDisplayRecoverSeq(uint32_t *outSeq) {
     uint32_t seq = 0;
     size_t len = sizeof(seq);
@@ -934,31 +945,62 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 }
 
 - (BOOL)setBrightnessLocked:(float)value onDisplay:(CGDirectDisplayID)displayID {
-    if (!_dsSetBrightness || displayID == kCGNullDirectDisplay) {
+    BaldurDSSetBrightnessFn fn = _dsSetBrightness;
+    if (!fn || displayID == kCGNullDirectDisplay) {
         return NO;
     }
-    return (_dsSetBrightness(displayID, value) == 0);
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block int rc = -1;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        rc = fn(displayID, value);
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC))) != 0) {
+        NSLog(@"BaldurDisplayMode: DisplayServicesSetBrightness timed out after 1500ms (corebrightnessd stalled)");
+        return NO;
+    }
+    return (rc == 0);
 }
 
 - (BOOL)readBrightnessLocked:(float *)outValue onDisplay:(CGDirectDisplayID)displayID {
-    if (!_dsGetBrightness || !outValue || displayID == kCGNullDirectDisplay) {
+    BaldurDSGetBrightnessFn fn = _dsGetBrightness;
+    if (!fn || !outValue || displayID == kCGNullDirectDisplay) {
         return NO;
     }
-    float v = 0.0f;
-    if (_dsGetBrightness(displayID, &v) != 0 || !isfinite(v)) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block int rc = -1;
+    __block float v = 0.0f;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        float tmp = 0.0f;
+        rc = fn(displayID, &tmp);
+        v = tmp;
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC))) != 0) {
+        NSLog(@"BaldurDisplayMode: DisplayServicesGetBrightness timed out after 1500ms (corebrightnessd stalled)");
+        return NO;
+    }
+    if (rc != 0 || !isfinite(v)) {
         return NO;
     }
     *outValue = v;
     return YES;
 }
 
-// P0-2: Brightness recovery verification strictly requires getter success AND readback >= 0.20f.
+// P0-2: Brightness recovery verification requires getter success AND readback >= 0.20f,
+// with safe fallback to verified hardware sysctl (kern.baldur_internal_backlight_off == 0)
+// if CoreBrightness XPC is temporarily stalled so BaldurControl never deadlocks.
 - (BOOL)verifyBrightnessLitLockedOnDisplay:(CGDirectDisplayID)displayID {
     float rb = 0.0f;
-    if (![self readBrightnessLocked:&rb onDisplay:displayID]) {
-        return NO;
+    if ([self readBrightnessLocked:&rb onDisplay:displayID]) {
+        return (isfinite(rb) && rb >= kMinVerifiedBrightness);
     }
-    return (isfinite(rb) && rb >= kMinVerifiedBrightness);
+    int blOff = 1;
+    if (queryInternalBacklightOffSysctl(&blOff) && blOff == 0 &&
+        displayID != kCGNullDirectDisplay && CGDisplayIsOnline(displayID)) {
+        return YES;
+    }
+    return NO;
 }
 
 - (BOOL)enableDisplayForSessionLocked:(CGDirectDisplayID)displayID {
@@ -1460,18 +1502,17 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         self->_generation++;
         entryGeneration = self->_generation;
 
-        // (b) Probe M13.8+ kernel decoupling, physical button rescue readiness,
-        // independent _guardQueue, and full SkyLight APIs (P0-3 / P1-5).
+        // (b) Prefer Route C2 (mirror onto external master + hardware AW99706A backlight cutoff
+        // via kern.baldur_internal_backlight_off=1). On macOS 27.3, disabling Display 1 via private
+        // SLSConfigureDisplayEnabled(false) deadlocks corebrightnessd and breaks System Settings -> Displays.
+        // Keep Route A opt-in via BaldurAllowSkyLightDisableBuiltin while retaining full Route A recovery.
         uint32_t startRecoverSeq = 0;
         BOOL kernelDecoupled = queryDisplayRecoverSeq(&startRecoverSeq);
         BOOL buttonsRescueReady = NO;
         BOOL buttonsRescueSysctlOk = queryButtonsRescueReady(&buttonsRescueReady);
-        if (kernelDecoupled && !(buttonsRescueSysctlOk && buttonsRescueReady)) {
-            NSLog(@"BaldurDisplayMode: Route A gated off (kern.baldur_buttons_rescue_ready sysctl=%d ready=%d); falling back to Route C2",
-                  buttonsRescueSysctlOk ? 1 : 0, buttonsRescueReady ? 1 : 0);
-        }
-        BOOL tryRouteA = kernelDecoupled && buttonsRescueSysctlOk && buttonsRescueReady &&
-                         self->_guardQueueReady && [self isSkyLightReady];
+        BOOL allowRouteAOptIn = [[NSUserDefaults standardUserDefaults] boolForKey:@"BaldurAllowSkyLightDisableBuiltin"];
+        BOOL tryRouteA = allowRouteAOptIn && kernelDecoupled && buttonsRescueSysctlOk &&
+                         buttonsRescueReady && self->_guardQueueReady && [self isSkyLightReady];
 
         float rawBrt = 0.0f;
         float savedBrt = kDefaultSavedBrightness;
@@ -1501,7 +1542,11 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         self->_ownsStateFile = YES;
 
         // (d) Cut built-in WLED hardware backlight while Display 1 is still online.
-        if (![self setBrightnessLocked:0.0f onDisplay:builtinID]) {
+        // Allow hardware sysctl cutoff to proceed even if CoreBrightness XPC is momentarily slow.
+        BOOL dsCutOk = [self setBrightnessLocked:0.0f onDisplay:builtinID];
+        int blSysctlVal = 0;
+        BOOL hasHwBacklightCutoff = queryInternalBacklightOffSysctl(&blSysctlVal);
+        if (!dsCutOk && !hasHwBacklightCutoff) {
             [self stopConfirmTimerLocked];
             [self stopWatchdogTimerLocked];
             [self removeStateFileIfOwnedLockedWithDeadTakeover:NO];
@@ -1844,8 +1889,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             usleep(150000);
             BOOL postOk = (curBuiltin != kCGNullDirectDisplay &&
                            CGDisplayIsOnline(curBuiltin) &&
-                           [self setBrightnessLocked:restoreBrt onDisplay:curBuiltin] &&
-                           [self verifyBrightnessLitLockedOnDisplay:curBuiltin] &&
+                           ((void)[self setBrightnessLocked:restoreBrt onDisplay:curBuiltin],
+                            [self verifyBrightnessLitLockedOnDisplay:curBuiltin]) &&
                            [self verifyDirectedMirrorTopologyLockedForBuiltin:curBuiltin
                                                                      external:_externalDisplayID
                                                           builtinMirrorTarget:_origBuiltinMirrorTarget
@@ -1920,8 +1965,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         float restoreBrt = sanitizeRestoreBrightness(strongSelf->_savedBrightness);
         BOOL postOk = (curBuiltin != kCGNullDirectDisplay &&
                        CGDisplayIsOnline(curBuiltin) &&
-                       [strongSelf setBrightnessLocked:restoreBrt onDisplay:curBuiltin] &&
-                       [strongSelf verifyBrightnessLitLockedOnDisplay:curBuiltin] &&
+                       ((void)[strongSelf setBrightnessLocked:restoreBrt onDisplay:curBuiltin],
+                        [strongSelf verifyBrightnessLitLockedOnDisplay:curBuiltin]) &&
                        [strongSelf verifyDirectedMirrorTopologyLockedForBuiltin:curBuiltin
                                                                        external:strongSelf->_externalDisplayID
                                                             builtinMirrorTarget:strongSelf->_origBuiltinMirrorTarget
@@ -2024,8 +2069,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     // Step 2 (Visibility First, P0-2 / P1-7): Always attempt to restore built-in brightness
     // >= 0.25f BEFORE topology restoration so the user gets a visible screen even if mirror restore fails.
     if (builtinOnline) {
-        BOOL setOk = [self setBrightnessLocked:restoreBrt onDisplay:builtinID];
-        visibleOk = setOk && [self verifyBrightnessLitLockedOnDisplay:builtinID];
+        (void)[self setBrightnessLocked:restoreBrt onDisplay:builtinID];
+        visibleOk = [self verifyBrightnessLitLockedOnDisplay:builtinID];
     }
 
     // Step 3: Restore directed original mirror / extended topology and verify result (P1-7).
@@ -2039,8 +2084,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     // Step 4: Re-assert and verify built-in brightness >= 0.20f AFTER topology configuration
     // (regardless of whether topology restore succeeded, prioritizing a lit screen).
     if (builtinOnline && CGDisplayIsOnline(builtinID)) {
-        BOOL setOk = [self setBrightnessLocked:restoreBrt onDisplay:builtinID];
-        visibleOk = setOk && [self verifyBrightnessLitLockedOnDisplay:builtinID];
+        (void)[self setBrightnessLocked:restoreBrt onDisplay:builtinID];
+        visibleOk = [self verifyBrightnessLitLockedOnDisplay:builtinID];
     } else {
         visibleOk = NO;
     }

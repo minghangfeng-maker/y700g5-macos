@@ -48,6 +48,17 @@ NS_ASSUME_NONNULL_BEGIN
     NS_SWIFT_NAME(syncSecondaryLogicalPanelFrame(_:inScreenFrame:rotationDeg:));
 - (BOOL)clearDirectTouchRect;
 
+// SkyLight Lock-Screen / LoginWindow Space bridge (macOS 14-27 hides User Space 1
+// behind kCGSSpaceAbsoluteLevelScreenLock=300; placing keyboard panels into a dedicated
+// absLevel=500 space makes them visible above the Lock Screen and restores them on unlock).
+- (BOOL)attachWindowsToLockScreenSpace:(NSArray<NSNumber *> *)windowNumbers;
+- (void)detachWindowsFromLockScreenSpace:(NSArray<NSNumber *> *)windowNumbers;
+
+// Safe Objective-C NSException trap for Swift callers (e.g. AVAudioPlayerNode.play()
+// throwing 'player did not see an IO cycle.' during macOS sleep/wake or audio HAL suspend).
++ (BOOL)catchObjCException:(NS_NOESCAPE void (^)(void))block
+                     error:(NSError * _Nullable * _Nullable)outError;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -235,9 +235,18 @@ final class BaldurKeySoundAudioCore: @unchecked Sendable {
             case .space:    buf = bufSpace
             }
             guard let buf else { return }
-            player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
-            if !player.isPlaying {
-                player.play()
+            do {
+                try BaldurHidBridge.catchObjCException {
+                    player.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+                    if !player.isPlaying {
+                        player.play()
+                    }
+                }
+            } catch {
+                teardownOnQueue()
+                consecutiveFailures = min(consecutiveFailures + 1, 5)
+                let delay = min(16.0, pow(2.0, Double(consecutiveFailures - 1)))
+                nextRetryMonotonic = CFAbsoluteTimeGetCurrent() + delay
             }
         }
     }
@@ -265,29 +274,47 @@ final class BaldurKeySoundAudioCore: @unchecked Sendable {
         ensureBuffersPreparedOnQueue()
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
-        eng.attach(node)
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
-        eng.connect(node, to: eng.mainMixerNode, format: fmt)
-        eng.mainMixerNode.outputVolume = 0.28
+        var startError: Error?
+        var cancelledAfterStart = false
 
         do {
-            try eng.start()
-            guard isDesiredActive() else {
-                node.stop()
-                eng.stop()
-                eng.reset()
+            try BaldurHidBridge.catchObjCException {
+                eng.attach(node)
+                let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+                eng.connect(node, to: eng.mainMixerNode, format: fmt)
+                eng.mainMixerNode.outputVolume = 0.28
+                do {
+                    try eng.start()
+                } catch {
+                    startError = error
+                    return
+                }
+                guard isDesiredActive() else {
+                    cancelledAfterStart = true
+                    node.stop()
+                    eng.stop()
+                    eng.reset()
+                    return
+                }
+                node.play()
+            }
+            if cancelledAfterStart {
                 return
             }
-            node.play()
+            if let err = startError {
+                throw err
+            }
             engine = eng
             player = node
             isStarted = true
             consecutiveFailures = 0
             nextRetryMonotonic = 0
         } catch {
-            node.stop()
-            eng.stop()
-            eng.reset()
+            try? BaldurHidBridge.catchObjCException {
+                node.stop()
+                eng.stop()
+                eng.reset()
+            }
             engine = nil
             player = nil
             isStarted = false
@@ -299,12 +326,16 @@ final class BaldurKeySoundAudioCore: @unchecked Sendable {
 
     private func teardownOnQueue() {
         guard isStarted || engine != nil else { return }
-        player?.stop()
-        engine?.stop()
-        engine?.reset()
+        let p = player
+        let e = engine
         player = nil
         engine = nil
         isStarted = false
+        try? BaldurHidBridge.catchObjCException {
+            p?.stop()
+            e?.stop()
+            e?.reset()
+        }
     }
 
     private func synthClick(format: AVAudioFormat, freqHz: Double, durMs: Double, gain: Float) -> AVAudioPCMBuffer? {
