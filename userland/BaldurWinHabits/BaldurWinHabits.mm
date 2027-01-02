@@ -28,18 +28,54 @@ static constexpr uint32_t kBaldurTouchVID      = 0x1af4u;
 static constexpr uint32_t kBaldurButtonsVID    = 0x17efu;
 static constexpr uint32_t kBaldurButtonsPID    = 0xb002u;
 
+static constexpr CGKeyCode kKeyCodeLeftCmd     = 55;
+static constexpr CGKeyCode kKeyCodeRightCmd    = 54;
 static constexpr CGKeyCode kKeyCodeLeftShift   = 56;
+static constexpr CGKeyCode kKeyCodeLeftCtrl    = 59;
 static constexpr CGKeyCode kKeyCodeRightShift  = 60;
+static constexpr CGKeyCode kKeyCodeRightCtrl   = 62;
 static constexpr double    kShiftTapMaxSec     = 0.40;
 static constexpr double    kShiftSwitchMinGap  = 0.12;
 
-static NSString *const kCtrlCmdSwapJSON =
-    @"{\"UserKeyMapping\":["
-     "{\"HIDKeyboardModifierMappingSrc\":30064771296,\"HIDKeyboardModifierMappingDst\":30064771299},"
-     "{\"HIDKeyboardModifierMappingSrc\":30064771299,\"HIDKeyboardModifierMappingDst\":30064771296},"
-     "{\"HIDKeyboardModifierMappingSrc\":30064771300,\"HIDKeyboardModifierMappingDst\":30064771303},"
-     "{\"HIDKeyboardModifierMappingSrc\":30064771303,\"HIDKeyboardModifierMappingDst\":30064771300}"
-     "]}";
+// Device-dependent modifier flag bits in IOLLEvent.h / NX_DEVICEL*KEYMASK
+static constexpr uint64_t kDevLeftCtrlMask     = 0x00000001ULL;
+static constexpr uint64_t kDevLeftCmdMask      = 0x00000008ULL;
+static constexpr uint64_t kDevRightCmdMask     = 0x00000010ULL;
+static constexpr uint64_t kDevRightCtrlMask    = 0x00002000ULL;
+
+static NSString *const kEmptyKeyMapJSON = @"{\"UserKeyMapping\":[]}";
+
+static CGEventFlags swapCtrlAndCmdFlags(CGEventFlags inFlags) {
+    uint64_t f = (uint64_t)inFlags;
+    const BOOL hasCtrl = (f & kCGEventFlagMaskControl) != 0;
+    const BOOL hasCmd  = (f & kCGEventFlagMaskCommand) != 0;
+    const BOOL hasLCtrl = (f & kDevLeftCtrlMask) != 0;
+    const BOOL hasRCtrl = (f & kDevRightCtrlMask) != 0;
+    const BOOL hasLCmd  = (f & kDevLeftCmdMask) != 0;
+    const BOOL hasRCmd  = (f & kDevRightCmdMask) != 0;
+
+    f &= ~(kCGEventFlagMaskControl | kCGEventFlagMaskCommand |
+           kDevLeftCtrlMask | kDevRightCtrlMask |
+           kDevLeftCmdMask  | kDevRightCmdMask);
+
+    if (hasCtrl)  f |= kCGEventFlagMaskCommand;
+    if (hasCmd)   f |= kCGEventFlagMaskControl;
+    if (hasLCtrl) f |= kDevLeftCmdMask;
+    if (hasRCtrl) f |= kDevRightCmdMask;
+    if (hasLCmd)  f |= kDevLeftCtrlMask;
+    if (hasRCmd)  f |= kDevRightCtrlMask;
+    return (CGEventFlags)f;
+}
+
+static CGKeyCode swapCtrlAndCmdKeyCode(CGKeyCode kc) {
+    switch (kc) {
+        case kKeyCodeLeftCtrl:  return kKeyCodeLeftCmd;
+        case kKeyCodeRightCtrl: return kKeyCodeRightCmd;
+        case kKeyCodeLeftCmd:   return kKeyCodeLeftCtrl;
+        case kKeyCodeRightCmd:  return kKeyCodeRightCtrl;
+        default:                return kc;
+    }
+}
 
 static double monotonicNowSec(void) {
     struct timespec ts;
@@ -375,6 +411,9 @@ static void onAXWindowNotification(AXObserverRef observer,
         [self attachAllRunningApps];
         [self setupCloseButtonMonitors];
         [self setupShiftSwitchEventTap];
+    } else {
+        NSDictionary *opts = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+        (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
     }
 
     __weak __typeof__(self) weakSelf = self;
@@ -553,36 +592,30 @@ static void onAXWindowNotification(AXObserverRef observer,
     }
     if (matchJSON.length == 0) return;
 
-    // Run at +0.35s and +1.5s so both fast USB and slower Bluetooth HID services get mapped.
-    const double delays[2] = { 0.35, 1.50 };
-    for (int i = 0; i < 2; i++) {
-        double delaySec = delays[i];
-        int attempt = i + 1;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
-                       _hidUtilQueue, ^{
-            @autoreleasepool {
-                NSTask *task = [[NSTask alloc] init];
-                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hidutil"];
-                task.arguments = @[
-                    @"property",
-                    @"--matching", matchJSON,
-                    @"--set", kCtrlCmdSwapJSON,
-                ];
-                task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-                task.standardError = [NSFileHandle fileHandleWithNullDevice];
-                NSError *err = nil;
-                int rc = -1;
-                if ([task launchAndReturnError:&err]) {
-                    [task waitUntilExit];
-                    rc = task.terminationStatus;
-                }
-                if (attempt == 1 || rc != 0) {
-                    winHabitsLog(@"[baldur-winhabits] applied Ctrl<->Cmd map to ext kbd 0x%04x:0x%04x (regID=0x%llx attempt=%d) rc=%d",
-                                 vid, pid, regID, attempt, rc);
-                }
+    // Clear any stale hidutil UserKeyMapping on external keyboards so CGEventTap is
+    // the single source of truth for Ctrl <-> Cmd (macOS 14.2+ ignores non-root UserKeyMapping,
+    // and having both would risk double-swapping).
+    dispatch_async(_hidUtilQueue, ^{
+        @autoreleasepool {
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hidutil"];
+            task.arguments = @[
+                @"property",
+                @"--matching", matchJSON,
+                @"--set", kEmptyKeyMapJSON,
+            ];
+            task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            task.standardError = [NSFileHandle fileHandleWithNullDevice];
+            NSError *err = nil;
+            int rc = -1;
+            if ([task launchAndReturnError:&err]) {
+                [task waitUntilExit];
+                rc = task.terminationStatus;
             }
-        });
-    }
+            winHabitsLog(@"[baldur-winhabits] cleared hidutil UserKeyMapping on ext kbd 0x%04x:0x%04x (regID=0x%llx) rc=%d (Ctrl<->Cmd handled by CGEventTap)",
+                         vid, pid, regID, rc);
+        }
+    });
 }
 
 #pragma mark - Bare Shift Tap -> Chinese / English Input Source Toggle
@@ -591,10 +624,11 @@ static void onAXWindowNotification(AXObserverRef observer,
     if (_eventTap) return;
     CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) |
                        CGEventMaskBit(kCGEventKeyDown) |
+                       CGEventMaskBit(kCGEventKeyUp) |
                        CGEventMaskBit(kCGEventLeftMouseDown) |
                        CGEventMaskBit(kCGEventRightMouseDown);
-    // Use kCGEventTapOptionDefault first (governed by Accessibility TCC, which BaldurWinHabits already has);
-    // fall back to ListenOnly if Default is unavailable.
+    // Use kCGEventTapOptionDefault (governed by Accessibility TCC) so we can both
+    // rewrite Ctrl <-> Cmd on external keyboards and detect bare Shift taps for EN/CN switch.
     CFMachPortRef tap = CGEventTapCreate(
         kCGSessionEventTap,
         kCGHeadInsertEventTap,
@@ -602,15 +636,6 @@ static void onAXWindowNotification(AXObserverRef observer,
         mask,
         onEventTapCallback,
         (__bridge void *)self);
-    if (!tap) {
-        tap = CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
-            kCGEventTapOptionListenOnly,
-            mask,
-            onEventTapCallback,
-            (__bridge void *)self);
-    }
     if (!tap) {
         winHabitsLog(@"[baldur-winhabits] CGEventTapCreate failed (trusted=%d)", AXIsProcessTrusted() ? 1 : 0);
         return;
@@ -620,7 +645,7 @@ static void onAXWindowNotification(AXObserverRef observer,
     CGEventTapEnable(tap, true);
     _eventTap = tap;
     _eventTapSource = src;
-    winHabitsLog(@"[baldur-winhabits] Shift EN/CN CGEventTap active");
+    winHabitsLog(@"[baldur-winhabits] CGEventTap active (Ctrl<->Cmd + Shift EN/CN)");
 }
 
 - (void)teardownShiftSwitchEventTap {
@@ -646,28 +671,53 @@ static void onAXWindowNotification(AXObserverRef observer,
         return;
     }
 
-    if (type == kCGEventKeyDown ||
-        type == kCGEventLeftMouseDown ||
+    if (type == kCGEventLeftMouseDown ||
         type == kCGEventRightMouseDown) {
         _shiftArmed = NO;
         return;
     }
 
-    if (type != kCGEventFlagsChanged || !event) return;
+    if (!event) return;
 
-    // Only react to physical external keyboard Shift taps.
+    // Only apply external-keyboard remaps (Ctrl <-> Cmd, bare Shift EN/CN) while an
+    // external physical keyboard is attached.
     if (_extKbdsByRegID.count == 0) {
         _shiftArmed = NO;
         return;
     }
 
+    if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
+        if (type == kCGEventKeyDown) {
+            _shiftArmed = NO;
+        }
+        CGEventFlags flags = CGEventGetFlags(event);
+        CGEventFlags swapped = swapCtrlAndCmdFlags(flags);
+        if (swapped != flags) {
+            CGEventSetFlags(event, swapped);
+        }
+        return;
+    }
+
+    if (type != kCGEventFlagsChanged) return;
+
     CGKeyCode keyCode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     CGEventFlags flags = CGEventGetFlags(event);
-    BOOL isShiftKey = (keyCode == kKeyCodeLeftShift || keyCode == kKeyCodeRightShift);
-    BOOL shiftHeld = (flags & kCGEventFlagMaskShift) != 0;
-    BOOL otherMods = (flags & (kCGEventFlagMaskCommand |
-                               kCGEventFlagMaskControl |
-                               kCGEventFlagMaskAlternate)) != 0;
+
+    // Swap physical Ctrl <-> Cmd keycodes & flags on external keyboard so Ctrl+C/V/X/A/Z/S/F work natively.
+    CGKeyCode mappedKeyCode = swapCtrlAndCmdKeyCode(keyCode);
+    CGEventFlags mappedFlags = swapCtrlAndCmdFlags(flags);
+    if (mappedKeyCode != keyCode) {
+        CGEventSetIntegerValueField(event, kCGKeyboardEventKeycode, (int64_t)mappedKeyCode);
+    }
+    if (mappedFlags != flags) {
+        CGEventSetFlags(event, mappedFlags);
+    }
+
+    BOOL isShiftKey = (mappedKeyCode == kKeyCodeLeftShift || mappedKeyCode == kKeyCodeRightShift);
+    BOOL shiftHeld = (mappedFlags & kCGEventFlagMaskShift) != 0;
+    BOOL otherMods = (mappedFlags & (kCGEventFlagMaskCommand |
+                                     kCGEventFlagMaskControl |
+                                     kCGEventFlagMaskAlternate)) != 0;
 
     if (!isShiftKey || otherMods) {
         _shiftArmed = NO;
@@ -678,7 +728,7 @@ static void onAXWindowNotification(AXObserverRef observer,
     if (shiftHeld) {
         if (!_shiftArmed) {
             _shiftArmed = YES;
-            _shiftKeyCode = keyCode;
+            _shiftKeyCode = mappedKeyCode;
             _shiftDownMono = now;
         } else {
             // Pressing both Shifts together cancels bare-tap switch.
@@ -686,7 +736,7 @@ static void onAXWindowNotification(AXObserverRef observer,
         }
     } else {
         BOOL shouldToggle = (_shiftArmed &&
-                             keyCode == _shiftKeyCode &&
+                             mappedKeyCode == _shiftKeyCode &&
                              (now - _shiftDownMono) <= kShiftTapMaxSec &&
                              (now - _lastInputSwitchMono) >= kShiftSwitchMinGap);
         _shiftArmed = NO;
