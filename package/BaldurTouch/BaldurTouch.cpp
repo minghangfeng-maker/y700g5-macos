@@ -2482,6 +2482,15 @@ extern "C" bool baldur_touch_dt2w_enter_sleep(void)
     return false;
 }
 
+// True only while the touch worker is actually parked in 0x13 wakeup-gesture
+// mode and the DT2W state machine is still armed. Called from BaldurSleep's
+// WillSleep (serialized PM work loop) so a DarkWake -> Maintenance Sleep
+// re-entry re-arms PDC pin 104 / INTID 647 without parking NT36536 again.
+extern "C" bool baldur_touch_dt2w_is_parked(void)
+{
+    return baldurtouch::dt2wParkedArmed(gDt2wPark, gDt2wState);
+}
+
 // Called on CPU0 alone with interrupts masked during ArmCpu sleepBootWait().
 // Zero IOLog, zero locks, zero allocs.
 // Returns +1 (DoubleTap -> wake), 0 (ignore), or -1 (storm/timeout -> caller masks PDC pin 104 + INTID 647).

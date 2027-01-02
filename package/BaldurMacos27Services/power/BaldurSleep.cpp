@@ -24,7 +24,11 @@
 //         (wuji_dpout_quiesce), and if internal display is ON transitions it OFF
 //         through M13.8 native_legacy_power_transition(false) while waiting for
 //         backlight hardware off (bounded <= 80 ms).
-//       * kIOMessageSystemWillPowerOn: claims power-key system wake event.
+//       * DT2W (baldur-dt2w=1): arms TLMM GPIO 158 wakeup -> PDC pin 104 ->
+//         GIC INTID 647; also re-arms on a DarkWake -> Maintenance Sleep
+//         re-entry even though the sleep hold is still owned.
+//       * kIOMessageSystemWillPowerOn: claims power-key / touch-DT2W wake with
+//         Source|FullWake and requests user activity to promote dark->full.
 //       * kIOMessageSystemHasPoweredOn / aborted WillNotSleep: releases
 //         wuji_sleep_hold (refusing duplicate restores), restores internal
 //         display ONLY if it was ON before sleep (preserving external-only mode),
@@ -84,6 +88,7 @@ void wuji_dpout_resume(void) __attribute__((weak_import));
 bool wuji_dpout_busy(void) __attribute__((weak_import));
 bool baldur_touch_dt2w_enabled(void) __attribute__((weak_import));
 bool baldur_touch_dt2w_enter_sleep(void) __attribute__((weak_import));
+bool baldur_touch_dt2w_is_parked(void) __attribute__((weak_import));
 int baldur_touch_dt2w_sleep_check(uint8_t *outKind, uint8_t *outGid) __attribute__((weak_import));
 void baldur_touch_dt2w_exit_sleep(bool wokeByTouch) __attribute__((weak_import));
 uint32_t baldur_touch_dt2w_irq_active_level(void) __attribute__((weak_import));
@@ -96,7 +101,6 @@ bool baldur_wifi_sleep_suspend(bool enter) __attribute__((weak_import));
 namespace {
 using namespace baldur_sleep;
 
-constexpr IOOptionBits kWakeSourceOption = 0x1u;  // kIOPMWakeEventSource
 constexpr uint32_t kDpQuiesceTimeoutMs   = 500u;
 constexpr uint32_t kButtonsArmTimeoutMs  = 20000u;
 constexpr uint32_t kBacklightOffWaitMs   = 80u;
@@ -104,9 +108,6 @@ constexpr uint32_t kBacklightOffWaitMs   = 80u;
 constexpr uint32_t kPdcVersionOff = 0x1000u;
 constexpr uint32_t kPdcCfgOff     = 0x110u;
 constexpr uint32_t kPdcBankOff    = 0x10u;
-constexpr uint32_t kPdcEnable32   = 1u << 3;
-constexpr uint32_t kPdcEdgeRising = 6u;
-constexpr uint32_t kPdcEdgeFall   = 2u;
 
 volatile uint32_t gStarted = 0u;
 volatile uint32_t gEnabled = 0u;
@@ -115,6 +116,15 @@ volatile uint32_t gDt2wEnabled = 0u;        // opt-in baldur-dt2w=1 (default 0)
 volatile uint32_t gDt2wSpiAttached = 0u;
 volatile uint32_t gDt2wArmedForSleep = 0u;
 volatile uint32_t gDt2wPreSleepIrqs = 0u;
+// Latched diagnostics for kern.baldur_sleep (survive disarm for post-wake reads):
+//   gDt2wPdcCfgLast  : PDC pin 104 IRQ_CFG readback right after the last arm
+//   gDt2wGpioCfgLast : TLMM GPIO 158 INTR_CFG readback right after the last arm
+//   gDt2wPdcSpiLast  : PDC SPI_CFG bit for GIC SPI 615 (0=edge, 1=level, ~0 unreadable)
+//   gDt2wLastArmRc   : last Dt2wArmResult / decision-skip code
+volatile uint32_t gDt2wPdcCfgLast = 0u;
+volatile uint32_t gDt2wGpioCfgLast = 0u;
+volatile uint32_t gDt2wPdcSpiLast = UINT32_MAX;
+volatile uint32_t gDt2wLastArmRc = Dt2wArmNotAttempted;
 volatile uint32_t gDeepSleepEnabled = 0u;   // opt-in baldur-deep-sleep=1 (default 0)
 uint32_t gWakeAfterS = 0u;
 IOLock *gWifiSleepLock = nullptr;
@@ -126,6 +136,8 @@ bool gTlmmMaskEnabled = true;
 IOMemoryMap *gDt2wPdcMap = nullptr;
 volatile uint32_t *gDt2wPdcVa = nullptr;
 uint32_t gDt2wPdcVer = 0u;
+IOMemoryMap *gDt2wPdcSpiMap = nullptr;
+volatile uint32_t *gDt2wPdcSpiVa = nullptr;
 
 // Trivially zero-initialized POD state (emits zero __mod_init_func constructors).
 SleepLifecycleGate gLifecycle = {};
@@ -149,6 +161,11 @@ inline volatile uint32_t *pinIntrCfg(uint32_t pin) {
         gTlmmVa + static_cast<uintptr_t>(pin) * kTlmmStride + kIntrCfgOff);
 }
 
+inline volatile uint32_t *pinIntrStatus(uint32_t pin) {
+    return reinterpret_cast<volatile uint32_t *>(
+        gTlmmVa + static_cast<uintptr_t>(pin) * kTlmmStride + kIntrStatusOff);
+}
+
 uint64_t readCounterHz() {
     uint64_t hz = 0ULL;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -161,10 +178,60 @@ uint64_t nowMs() {
     return ns / 1000000ULL;
 }
 
+// Route GPIO 158 wake edges to the PDC and clear any stale latch. On this TLMM
+// generation there is no separate dir_conn register: INTR_CFG bit 7
+// (wakeup_enable, gated on read-only bit 6 wakeup_present) is the PDC route.
+// Returns false only if the register write did not take; a pin that reports
+// wakeup_present=0 is left with bit 7 clear and diagnosed via gpio158_cfg_rb.
+bool armTouchWakeGpio(bool activeHigh) {
+    if (gTlmmVa == 0u) {
+        // platform-sleep-tlmm=0: TLMM mapping disabled by boot arg.
+        __atomic_store_n(&gDt2wGpioCfgLast, 0u, __ATOMIC_RELEASE);
+        return true;
+    }
+    volatile uint32_t *cfg = pinIntrCfg(kTouchIrqGpio);
+    const uint32_t cur = *cfg;
+    *cfg = intr_cfg_wakeup_arm(cur, activeHigh);
+    *pinIntrStatus(kTouchIrqGpio) = 0u;  // clear stale edge latch
+    memoryBarrier();
+    const uint32_t rb = *cfg;
+    __atomic_store_n(&gDt2wGpioCfgLast, rb, __ATOMIC_RELEASE);
+    return intr_cfg_wakeup_armed(rb, activeHigh);
+}
+
+void disarmTouchWakeGpio() {
+    if (gTlmmVa == 0u) {
+        return;
+    }
+    volatile uint32_t *cfg = pinIntrCfg(kTouchIrqGpio);
+    *cfg = intr_cfg_wakeup_disarm(*cfg);
+    *pinIntrStatus(kTouchIrqGpio) = 0u;
+    memoryBarrier();
+}
+
+// PDC "SPI interface" bit for GIC SPI 615 must be 0 (edge) before PDC pin 104
+// forwards a falling/rising edge to the GIC. The readback is latched for
+// kern.baldur_sleep (0 = edge, 1 = level, UINT32_MAX = map/pos unavailable).
+bool programPdcSpiCfgEdge() {
+    if (!gDt2wPdcSpiVa || !pdc_spi_cfg_pos_valid(kTouchWakeIntid)) {
+        __atomic_store_n(&gDt2wPdcSpiLast, UINT32_MAX, __ATOMIC_RELEASE);
+        return false;
+    }
+    const uint32_t idx = pdc_spi_cfg_word_index(kTouchWakeIntid);
+    const uint32_t bit = pdc_spi_cfg_bit(kTouchWakeIntid);
+    const uint32_t v = gDt2wPdcSpiVa[idx] & ~bit;
+    gDt2wPdcSpiVa[idx] = v;
+    memoryBarrier();
+    const uint32_t rb = gDt2wPdcSpiVa[idx];
+    __atomic_store_n(&gDt2wPdcSpiLast, (rb & bit) ? 1u : 0u, __ATOMIC_RELEASE);
+    return (rb & bit) == 0u;
+}
+
 void maskPdcPinTouch() {
     if (!gDt2wPdcVa || !gDt2wPdcVer) return;
+    const uint32_t cfgIdx = (kPdcCfgOff + 4u * kPdcPinTouch) / 4u;
     if (gDt2wPdcVer >= 0x30200u) {
-        gDt2wPdcVa[(kPdcCfgOff + 4u * kPdcPinTouch) / 4u] &= ~kPdcEnable32;
+        gDt2wPdcVa[cfgIdx] = pdc_cfg_disarm_v32(gDt2wPdcVa[cfgIdx]);
     } else {
         gDt2wPdcVa[(kPdcBankOff + 4u * (kPdcPinTouch / 32u)) / 4u] &= ~(1u << (kPdcPinTouch % 32u));
     }
@@ -177,19 +244,24 @@ bool enablePdcPinTouch(bool activeHigh) {
     const uint32_t cfgIdx = (kPdcCfgOff + 4u * kPdcPinTouch) / 4u;
     const uint32_t bankIdx = (kPdcBankOff + 4u * (kPdcPinTouch / 32u)) / 4u;
     if (gDt2wPdcVer >= 0x30200u) {
-        gDt2wPdcVa[cfgIdx] = (gDt2wPdcVa[cfgIdx] & ~0xfu) | kPdcEnable32 | trig;
+        gDt2wPdcVa[cfgIdx] = pdc_cfg_arm_v32(gDt2wPdcVa[cfgIdx], activeHigh);
         memoryBarrier();
-        return (gDt2wPdcVa[cfgIdx] & 0xfu) == (kPdcEnable32 | trig);
+        const uint32_t rb = gDt2wPdcVa[cfgIdx];
+        __atomic_store_n(&gDt2wPdcCfgLast, rb, __ATOMIC_RELEASE);
+        return pdc_cfg_armed_v32(rb, activeHigh);
     }
     gDt2wPdcVa[cfgIdx] = (gDt2wPdcVa[cfgIdx] & ~7u) | trig;
     gDt2wPdcVa[bankIdx] |= (1u << (kPdcPinTouch % 32u));
     memoryBarrier();
-    return ((gDt2wPdcVa[cfgIdx] & 7u) == trig) &&
+    const uint32_t rb = gDt2wPdcVa[cfgIdx];
+    __atomic_store_n(&gDt2wPdcCfgLast, rb, __ATOMIC_RELEASE);
+    return ((rb & 7u) == trig) &&
            ((gDt2wPdcVa[bankIdx] & (1u << (kPdcPinTouch % 32u))) != 0u);
 }
 
 void disarmDt2wHardwareOnly() {
     __atomic_store_n(&gDt2wArmedForSleep, 0u, __ATOMIC_RELEASE);
+    disarmTouchWakeGpio();
     maskPdcPinTouch();
     if (__atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u) {
         if (armcpu_sleep_mask_wake_spi) {
@@ -235,6 +307,10 @@ int sleepShouldWake(uint32_t intid) {
         if (intid == kTouchWakeIntid &&
             __atomic_load_n(&gDt2wArmedForSleep, __ATOMIC_ACQUIRE) != 0u &&
             baldur_touch_dt2w_sleep_check != nullptr) {
+            // Count every INTID 647 delivery in the current armed window (the
+            // boot-core s2idle poll and the primary handler both land here) so
+            // dt2w_pre_irqs > 0 proves the PDC/GIC path actually fired.
+            (void)__atomic_add_fetch(&gDt2wPreSleepIrqs, 1u, __ATOMIC_RELAXED);
             const int dtRc = baldur_touch_dt2w_sleep_check(nullptr, nullptr);
             if (dtRc > 0) {
                 __atomic_store_n(&gCycle.wake_source, WakeTouchDt2w, __ATOMIC_RELEASE);
@@ -443,59 +519,102 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                            kBacklightOffWaitMs);
                 }
             });
-        if (!entered || gLifecycle.is_shutting_down()) {
+        if (gLifecycle.is_shutting_down()) {
             break;
         }
 
         // Opt-in NT36536 DT2W over s2idle PDC pin 104 / INTID 647 (baldur-dt2w=1, default 0).
-        // Order per Linux drivers/irqchip/qcom-pdc.c with shutdown re-check before EVERY
-        // hardware mutation and strict error check on armcpu_spi_clear_pending(647):
-        //   1. baldur_touch_dt2w_enter_sleep()
-        //   2. Program PDC edge trigger (PDC_EDGE_FALLING/RISING -> GIC rising-edge).
-        //   3. Clear any phantom/stale pending latch on INTID 647 (GICD_ICPENDR); abort on error!
-        //   4. Publish gDt2wArmedForSleep=1 BEFORE unmasking INTID 647 (prevents early-IRQ disarm).
-        //   5. Unmask INTID 647; roll back cleanly on failure or shutdown without touching power-key 778.
-        if (!gLifecycle.is_shutting_down() &&
-            __atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u &&
-            __atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u &&
-            baldur_touch_dt2w_enabled != nullptr && baldur_touch_dt2w_enabled() &&
-            baldur_touch_dt2w_enter_sleep != nullptr) {
-            __atomic_store_n(&gDt2wPreSleepIrqs, 0u, __ATOMIC_RELEASE);
-            const bool activeHigh = baldur_touch_dt2w_irq_active_level
-                ? (baldur_touch_dt2w_irq_active_level() != 0u) : false;
-            IOReturn clearPendRc = kIOReturnSuccess;
-            const Dt2wArmResult dtRes = arm_dt2w_for_sleep(
-                &gDt2wArmedForSleep,
-                []() -> bool { return gLifecycle.is_shutting_down(); },
-                []() -> bool { return baldur_touch_dt2w_enter_sleep(); },
-                [&]() -> bool { return enablePdcPinTouch(activeHigh); },
-                [&]() -> bool {
+        // Runs on BOTH the first sleep entry (entered == true) and a re-entry while the
+        // sleep hold is still owned (entered == false, e.g. DarkWake timeout -> Maintenance
+        // Sleep): sleepRestore() already disarmed PDC 104 / INTID 647 on the intermediate
+        // wake and a Maintenance Sleep has no HasPoweredOn to re-arm later, so the DT2W
+        // hardware MUST be re-armed here. Decision is pure/unit-tested in
+        // plan_dt2w_sleep_arm():
+        //   - already armed                     -> skip (no duplicate arm)
+        //   - touch already parked in 0x13      -> GPIO/PDC/clear_pending/unmask only
+        //                                          (never park NT36536 a second time)
+        //   - touch not parked                  -> full path: 0x13 park, settle >= 30 ms,
+        //                                          TLMM GPIO 158 wakeup, PDC pin 104 + SPI_CFG
+        //                                          edge bit, clear_pending(647), armed=1, unmask
+        // Every hardware mutation is preceded by a shutdown check; failures roll back
+        // cleanly without touching power-key wake (INTID 778 / PDC pin 1).
+        {
+            const bool dt2wEnabled = __atomic_load_n(&gDt2wEnabled, __ATOMIC_ACQUIRE) != 0u;
+            const bool dt2wAttached = __atomic_load_n(&gDt2wSpiAttached, __ATOMIC_ACQUIRE) != 0u;
+            const bool alreadyArmed = __atomic_load_n(&gDt2wArmedForSleep, __ATOMIC_ACQUIRE) != 0u;
+            const bool touchParked =
+                (baldur_touch_dt2w_is_parked != nullptr) && baldur_touch_dt2w_is_parked();
+            const bool touchReady =
+                (baldur_touch_dt2w_enabled != nullptr) && baldur_touch_dt2w_enabled() &&
+                (touchParked || baldur_touch_dt2w_enter_sleep != nullptr);
+            const Dt2wSleepArmPlan plan = plan_dt2w_sleep_arm(
+                gLifecycle.is_shutting_down(), dt2wEnabled, dt2wAttached,
+                alreadyArmed, touchReady, touchParked);
+            if (plan.mode == Dt2wSleepArmNone) {
+                __atomic_store_n(&gDt2wLastArmRc, plan.rc, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&gDt2wPreSleepIrqs, 0u, __ATOMIC_RELEASE);
+                const bool activeHigh = baldur_touch_dt2w_irq_active_level
+                    ? (baldur_touch_dt2w_irq_active_level() != 0u) : false;
+                IOReturn clearPendRc = kIOReturnSuccess;
+                auto enablePdcRoute = [&]() -> bool {
+                    return programPdcSpiCfgEdge() && enablePdcPinTouch(activeHigh);
+                };
+                auto clearPending = [&]() -> bool {
                     if (!armcpu_spi_clear_pending) {
                         clearPendRc = kIOReturnUnsupported;
                         return false;
                     }
                     clearPendRc = armcpu_spi_clear_pending(kTouchWakeIntid);
                     return clearPendRc == kIOReturnSuccess;
-                },
-                []() -> bool {
+                };
+                auto unmaskTouch = []() -> bool {
                     return armcpu_spi_mask != nullptr &&
                            armcpu_spi_mask(kTouchWakeIntid, false) == kIOReturnSuccess;
-                },
-                []() { disarmDt2wHardwareOnly(); },
-                []() {
-                    if (baldur_touch_dt2w_exit_sleep) {
-                        baldur_touch_dt2w_exit_sleep(false);
-                    }
-                });
-            if (dtRes == Dt2wArmOk) {
-                printf("BALDUR Sleep: NT36536 DT2W armed (gpio=%u pdc=%u intid=%u activeHigh=%u)\n",
-                       kTouchIrqGpio, kPdcPinTouch, kTouchWakeIntid, activeHigh ? 1u : 0u);
-            } else if (dtRes == Dt2wArmClearPendFail) {
-                printf("BALDUR Sleep: NT36536 DT2W clear_pending(%u) failed rc=0x%x -> aborted DT2W arm\n",
-                       kTouchWakeIntid, (unsigned)clearPendRc);
-            } else if (dtRes != Dt2wArmTouchEnterFail) {
-                printf("BALDUR Sleep: NT36536 DT2W arm aborted/failed (rc=%u) -> power-key wake only\n",
-                       (unsigned)dtRes);
+                };
+                Dt2wArmResult dtRes = Dt2wArmOk;
+                if (plan.mode == Dt2wSleepArmResumeParked) {
+                    dtRes = arm_dt2w_parked_for_sleep(
+                        &gDt2wArmedForSleep,
+                        []() -> bool { return gLifecycle.is_shutting_down(); },
+                        [&]() -> bool { return armTouchWakeGpio(activeHigh); },
+                        enablePdcRoute,
+                        clearPending,
+                        unmaskTouch,
+                        []() { disarmDt2wHardwareOnly(); });
+                } else {
+                    dtRes = arm_dt2w_for_sleep_full(
+                        &gDt2wArmedForSleep,
+                        []() -> bool { return gLifecycle.is_shutting_down(); },
+                        []() -> bool { return baldur_touch_dt2w_enter_sleep(); },
+                        []() { IOSleep(kDt2wStabilizeMs); },
+                        [&]() -> bool { return armTouchWakeGpio(activeHigh); },
+                        enablePdcRoute,
+                        clearPending,
+                        unmaskTouch,
+                        []() { disarmDt2wHardwareOnly(); },
+                        []() {
+                            if (baldur_touch_dt2w_exit_sleep) {
+                                baldur_touch_dt2w_exit_sleep(false);
+                            }
+                        });
+                }
+                __atomic_store_n(&gDt2wLastArmRc, dtRes, __ATOMIC_RELEASE);
+                if (dtRes == Dt2wArmOk) {
+                    printf("BALDUR Sleep: NT36536 DT2W %s (gpio=%u pdc=%u intid=%u activeHigh=%u "
+                           "gpio_cfg=0x%x pdc_cfg=0x%x pdc_spi=0x%x)\n",
+                           plan.mode == Dt2wSleepArmResumeParked ? "re-armed while parked" : "armed",
+                           kTouchIrqGpio, kPdcPinTouch, kTouchWakeIntid, activeHigh ? 1u : 0u,
+                           (unsigned)__atomic_load_n(&gDt2wGpioCfgLast, __ATOMIC_ACQUIRE),
+                           (unsigned)__atomic_load_n(&gDt2wPdcCfgLast, __ATOMIC_ACQUIRE),
+                           (unsigned)__atomic_load_n(&gDt2wPdcSpiLast, __ATOMIC_ACQUIRE));
+                } else if (dtRes == Dt2wArmClearPendFail) {
+                    printf("BALDUR Sleep: NT36536 DT2W clear_pending(%u) failed rc=0x%x -> aborted DT2W arm\n",
+                           kTouchWakeIntid, (unsigned)clearPendRc);
+                } else if (dtRes != Dt2wArmTouchEnterFail) {
+                    printf("BALDUR Sleep: NT36536 DT2W arm aborted/failed (rc=%u) -> power-key wake only\n",
+                           (unsigned)dtRes);
+                }
             }
         }
 
@@ -507,6 +626,13 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                 baldur_touch_dt2w_exit_sleep != nullptr) {
                 baldur_touch_dt2w_exit_sleep(false);
             }
+            break;
+        }
+
+        // A re-entry with the sleep hold already owned (DarkWake timeout -> Maintenance
+        // Sleep) re-armed DT2W above; the display/DP were already turned off on the first
+        // entry and the deep-sleep Wi-Fi pause (if enabled) is still held. Nothing else to do.
+        if (!entered) {
             break;
         }
 
@@ -527,8 +653,17 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     }
     case kIOMessageSystemWillPowerOn: {
         const int32_t src = __atomic_load_n(&gCycle.wake_source, __ATOMIC_ACQUIRE);
-        if (root && src != WakeNone) {
-            root->claimSystemWakeEvent(root, kWakeSourceOption, wake_reason_name(ArmcpuWakeSource, src));
+        const uint32_t claimFlags = power_on_claim_flags(src);
+        if (root && claimFlags != 0u) {
+            root->claimSystemWakeEvent(root, claimFlags, wake_reason_name(ArmcpuWakeSource, src));
+        }
+        // DarkWake does not deliver HasPoweredOn to this backend. Power-key and
+        // touch-DT2W wakes are user-initiated: promote dark->full right here so
+        // the panel lights up and HasPoweredOn follows (which keeps the same
+        // requestUserActive call as a fallback).
+        const char *reason = user_active_reason(src);
+        if (root && reason != nullptr) {
+            root->requestUserActive(root, reason);
         }
         break;
     }
@@ -593,10 +728,11 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                    gTlmmCtx.last_masked_count, st.cpu_off_failures, st.unarmed,
                    st.phase, btnIrqs, btnForeign, btnSpurious);
         }
-        if (root && cycleSource == WakePower) {
-            root->requestUserActive(root, "baldur power key");
-        } else if (root && cycleSource == WakeTouchDt2w) {
-            root->requestUserActive(root, "baldur touch dt2w");
+        if (root) {
+            const char *reason = user_active_reason(cycleSource);
+            if (reason != nullptr) {
+                root->requestUserActive(root, reason);
+            }
         }
         break;
     }
@@ -716,6 +852,14 @@ void sleepInitThread(void *, wait_result_t) {
         if (pm) pm->release();
         gDt2wPdcVa = gDt2wPdcMap
             ? reinterpret_cast<volatile uint32_t *>(gDt2wPdcMap->getVirtualAddress()) : nullptr;
+        // PDC SPI interface page (qcom,canoe-pdc second reg 0x179600f0 size 0xf4):
+        // the INTID 647 bit must be edge (0) before the PDC forwards GPIO 158's
+        // falling/rising edge to GIC SPI 615.
+        IODeviceMemory *sm = IODeviceMemory::withRange(kPdcSpiCfgPagePa, 0x1000ULL);
+        gDt2wPdcSpiMap = sm ? sm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (sm) sm->release();
+        gDt2wPdcSpiVa = gDt2wPdcSpiMap
+            ? reinterpret_cast<volatile uint32_t *>(gDt2wPdcSpiMap->getVirtualAddress()) : nullptr;
         const uint32_t ver = gDt2wPdcVa ? gDt2wPdcVa[kPdcVersionOff / 4u] : 0u;
         if (gDt2wPdcVa && ver != 0u && ver != UINT32_MAX) {
             const IOReturn trc = armcpu_spi_attach_masked_edge(kTouchWakeIntid, dt2wPrimaryIrq, nullptr);
@@ -728,8 +872,9 @@ void sleepInitThread(void *, wait_result_t) {
                     __atomic_store_n(&gDt2wSpiAttached, 1u, __ATOMIC_RELEASE);
                     gWakeSpiCount = 2u;
                     gBoard.wake_spi_count = 2u;
-                    printf("BALDUR Sleep: opt-in DT2W PDC pin %u -> GIC INTID %u attached masked edge (pdc ver=0x%x)\n",
-                           kPdcPinTouch, kTouchWakeIntid, ver);
+                    printf("BALDUR Sleep: opt-in DT2W PDC pin %u -> GIC INTID %u attached masked edge "
+                           "(pdc ver=0x%x spi_cfg_map=%u)\n",
+                           kPdcPinTouch, kTouchWakeIntid, ver, gDt2wPdcSpiVa ? 1u : 0u);
                 } else {
                     printf("BALDUR Sleep: opt-in DT2W SPI %u clear_pending failed rc=0x%x -> power-key wake only\n",
                            kTouchWakeIntid, (unsigned)clearRc);
@@ -839,6 +984,15 @@ int baldurSleepSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
         baldur_touch_dt2w_stats(&snap.dt2w_enabled, &snap.dt2w_armed,
                                 &snap.dt2w_wakes, &snap.dt2w_ignored, &snap.dt2w_storms);
     }
+    // DT2W / PDC / GPIO 158 field diagnostics: pre_irqs is the INTID 647 count
+    // since the last arm (s2idle wake poll + primary handler); the *_rb values
+    // are latched at arm time so a single post-wake read shows the configuration
+    // that was live during sleep.
+    snap.dt2w_pre_irqs = __atomic_load_n(&gDt2wPreSleepIrqs, __ATOMIC_ACQUIRE);
+    snap.pdc_cfg_rb = __atomic_load_n(&gDt2wPdcCfgLast, __ATOMIC_ACQUIRE);
+    snap.pdc_spi_rb = __atomic_load_n(&gDt2wPdcSpiLast, __ATOMIC_ACQUIRE);
+    snap.gpio158_cfg_rb = __atomic_load_n(&gDt2wGpioCfgLast, __ATOMIC_ACQUIRE);
+    snap.dt2w_arm_rc = __atomic_load_n(&gDt2wLastArmRc, __ATOMIC_ACQUIRE);
 
     if (&armcpu_sleep_stats) {
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
@@ -852,7 +1006,7 @@ int baldurSleepSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
         snap.unarmed = st.unarmed;
     }
 
-    char buf[384];
+    char buf[640];
     const size_t len = format_sleep_telemetry(buf, sizeof(buf), snap);
     return SYSCTL_OUT(req, buf, len + 1u);
 }

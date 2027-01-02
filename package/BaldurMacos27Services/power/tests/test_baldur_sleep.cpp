@@ -1343,6 +1343,508 @@ void testLifecycleGateTimeoutAndClearPendingCheck() {
     }
 }
 
+void testWillPowerOnFullWakePolicy() {
+    // XNU xnu-12377: kIOPMWakeEventSource=0x1 (IOService.iig:65),
+    // kIOPMWakeEventFullWake=0x2 (IOService.iig:66; IOPMPrivate.h also aliases
+    // 0x2 as kIOPMWakeEventAOTExit).
+    assert(kIopmWakeEventSource == 0x1u);
+    assert(kIopmWakeEventFullWake == 0x2u);
+    assert(kIopmUserWakeClaimFlags == (0x1u | 0x2u));
+
+    // Power key and touch DT2W are user-initiated; timer is not.
+    assert(wake_source_is_user_initiated(WakePower));
+    assert(wake_source_is_user_initiated(WakeTouchDt2w));
+    assert(!wake_source_is_user_initiated(WakeTimer));
+    assert(!wake_source_is_user_initiated(WakeNone));
+
+    // WillPowerOn must claim Source|FullWake for user wakes and Source only for timer.
+    assert(power_on_claim_flags(WakePower) == 0x3u);
+    assert(power_on_claim_flags(WakeTouchDt2w) == 0x3u);
+    assert(power_on_claim_flags(WakeTimer) == 0x1u);
+    assert(power_on_claim_flags(WakeNone) == 0u);
+
+    assert(strcmp(user_active_reason(WakePower), "baldur power key") == 0);
+    assert(strcmp(user_active_reason(WakeTouchDt2w), "baldur touch dt2w") == 0);
+    assert(user_active_reason(WakeTimer) == nullptr);
+    assert(user_active_reason(WakeNone) == nullptr);
+
+    // Ordering inside WillPowerOn: claim(System|FullWake) then requestUserActive,
+    // without waiting for HasPoweredOn (which DarkWake does not deliver).
+    enum Event { EvClaim = 1, EvUserActive = 2 };
+    std::vector<std::pair<Event, uint32_t>> log;
+    auto onWillPowerOn = [&](int32_t src) {
+        const uint32_t flags = power_on_claim_flags(src);
+        if (flags != 0u) {
+            log.push_back({EvClaim, flags});
+        }
+        const char *reason = user_active_reason(src);
+        if (reason != nullptr) {
+            log.push_back({EvUserActive, 1u});
+        }
+    };
+
+    onWillPowerOn(WakePower);
+    assert(log.size() == 2u);
+    assert(log[0].first == EvClaim && log[0].second == 0x3u);
+    assert(log[1].first == EvUserActive);
+
+    log.clear();
+    onWillPowerOn(WakeTouchDt2w);
+    assert(log.size() == 2u);
+    assert(log[0].first == EvClaim && log[0].second == 0x3u);
+    assert(log[1].first == EvUserActive);
+
+    // Timer wake stays dark: claim Source only, no user-active promotion.
+    log.clear();
+    onWillPowerOn(WakeTimer);
+    assert(log.size() == 1u);
+    assert(log[0].first == EvClaim && log[0].second == 0x1u);
+
+    // WakeNone claims nothing and never promotes.
+    log.clear();
+    onWillPowerOn(WakeNone);
+    assert(log.empty());
+
+    // HasPoweredOn fallback covers exactly the same two user wake sources.
+    assert(wake_source_is_user_initiated(WakePower) &&
+           user_active_reason(WakePower) != nullptr);
+    assert(wake_source_is_user_initiated(WakeTouchDt2w) &&
+           user_active_reason(WakeTouchDt2w) != nullptr);
+}
+
+void testDt2wSleepArmPlan() {
+    // First sleep entry: enabled + attached + not armed + ready + not parked -> full arm.
+    {
+        const Dt2wSleepArmPlan p = plan_dt2w_sleep_arm(false, true, true, false, true, false);
+        assert(p.rc == Dt2wArmOk && p.mode == Dt2wSleepArmFull);
+    }
+    // DarkWake -> Maintenance Sleep: sleepRestore() cleared armed, NT36536 is
+    // still parked in 0x13 -> re-arm GPIO/PDC/GIC only, never park twice.
+    {
+        const Dt2wSleepArmPlan p = plan_dt2w_sleep_arm(false, true, true, false, true, true);
+        assert(p.rc == Dt2wArmOk && p.mode == Dt2wSleepArmResumeParked);
+    }
+    // Already armed: never arm twice.
+    {
+        Dt2wSleepArmPlan p = plan_dt2w_sleep_arm(false, true, true, true, true, false);
+        assert(p.rc == Dt2wArmSkippedAlreadyArmed && p.mode == Dt2wSleepArmNone);
+        p = plan_dt2w_sleep_arm(false, true, true, true, true, true);
+        assert(p.rc == Dt2wArmSkippedAlreadyArmed && p.mode == Dt2wSleepArmNone);
+    }
+    // Skipped / aborted cases.
+    {
+        Dt2wSleepArmPlan p = plan_dt2w_sleep_arm(false, false, true, false, true, false);
+        assert(p.rc == Dt2wArmSkippedDisabled && p.mode == Dt2wSleepArmNone);
+        p = plan_dt2w_sleep_arm(false, true, false, false, true, false);
+        assert(p.rc == Dt2wArmSkippedNotAttached && p.mode == Dt2wSleepArmNone);
+        p = plan_dt2w_sleep_arm(false, true, true, false, false, false);
+        assert(p.rc == Dt2wArmSkippedTouchUnavailable && p.mode == Dt2wSleepArmNone);
+        p = plan_dt2w_sleep_arm(true, true, true, false, true, false);
+        assert(p.rc == Dt2wArmAbortedShutdown && p.mode == Dt2wSleepArmNone);
+        p = plan_dt2w_sleep_arm(true, true, true, false, true, true);
+        assert(p.rc == Dt2wArmAbortedShutdown && p.mode == Dt2wSleepArmNone);
+    }
+}
+
+void testDt2wArmFullOrderingSettleAndShutdownRollback() {
+    // 0x13 settle window must be 30..50 ms so clear_pending(647) always runs
+    // after the mode-switch IRQ glitch can settle.
+    assert(kDt2wStabilizeMs >= 30u);
+    assert(kDt2wStabilizeMs <= 50u);
+
+    // Normal full sequence:
+    //   touch park -> settle -> GPIO wakeup -> PDC -> clear_pending -> armed=1 -> unmask
+    {
+        volatile uint32_t armed = 0u;
+        std::vector<int> steps;
+        uint32_t armedDuringClear = 99u, armedDuringUnmask = 99u;
+        uint32_t disarmCalls = 0u, touchExitCalls = 0u;
+        const Dt2wArmResult rc = arm_dt2w_for_sleep_full(
+            &armed,
+            []() { return false; },
+            [&]() { steps.push_back(1); return true; },   // touch enter (0x13 park)
+            [&]() { steps.push_back(2); },                 // settle window
+            [&]() { steps.push_back(3); return true; },   // arm GPIO 158 wakeup
+            [&]() { steps.push_back(4); return true; },   // PDC pin 104 + SPI_CFG
+            [&]() { steps.push_back(5); armedDuringClear = armed; return true; },
+            [&]() { steps.push_back(6); armedDuringUnmask = armed; return true; },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        assert(rc == Dt2wArmOk);
+        assert((steps == std::vector<int>{1, 2, 3, 4, 5, 6}));
+        assert(armedDuringClear == 0u);
+        assert(armedDuringUnmask == 1u);
+        assert(armed == 1u && disarmCalls == 0u && touchExitCalls == 0u);
+    }
+
+    // Failure at each stage rolls back armed + hardware + touch park.
+    for (int failAt = 3; failAt <= 6; ++failAt) {
+        volatile uint32_t armed = 0u;
+        uint32_t pdcCalls = 0u, clearCalls = 0u, unmaskCalls = 0u;
+        uint32_t disarmCalls = 0u, touchExitCalls = 0u;
+        const Dt2wArmResult rc = arm_dt2w_for_sleep_full(
+            &armed,
+            []() { return false; },
+            []() { return true; },
+            []() {},
+            [&]() { return failAt != 3; },
+            [&]() { ++pdcCalls; return failAt != 4; },
+            [&]() { ++clearCalls; return failAt != 5; },
+            [&]() { ++unmaskCalls; return failAt != 6; },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        assert(armed == 0u);
+        assert(disarmCalls == 1u && touchExitCalls == 1u);
+        if (failAt == 3) {
+            assert(rc == Dt2wArmGpioFail && pdcCalls == 0u && clearCalls == 0u && unmaskCalls == 0u);
+        } else if (failAt == 4) {
+            assert(rc == Dt2wArmPdcFail && clearCalls == 0u && unmaskCalls == 0u);
+        } else if (failAt == 5) {
+            assert(rc == Dt2wArmClearPendFail && unmaskCalls == 0u);
+        } else {
+            assert(rc == Dt2wArmUnmaskFail && unmaskCalls == 1u);
+        }
+    }
+
+    // Shutdown injected at every stage (0=before touch park, 1..6=inside each step).
+    for (int inject = 0; inject <= 6; ++inject) {
+        volatile uint32_t armed = 0u;
+        bool shuttingDown = (inject == 0);
+        uint32_t touchCalls = 0u, settleCalls = 0u, gpioCalls = 0u;
+        uint32_t pdcCalls = 0u, clearCalls = 0u, unmaskCalls = 0u;
+        uint32_t disarmCalls = 0u, touchExitCalls = 0u;
+        auto maybeShutdown = [&](int step) {
+            if (inject == step) shuttingDown = true;
+        };
+        const Dt2wArmResult rc = arm_dt2w_for_sleep_full(
+            &armed,
+            [&]() { return shuttingDown; },
+            [&]() { ++touchCalls; maybeShutdown(1); return true; },
+            [&]() { ++settleCalls; maybeShutdown(2); },
+            [&]() { ++gpioCalls; maybeShutdown(3); return true; },
+            [&]() { ++pdcCalls; maybeShutdown(4); return true; },
+            [&]() { ++clearCalls; maybeShutdown(5); return true; },
+            [&]() { ++unmaskCalls; maybeShutdown(6); return true; },
+            [&]() { ++disarmCalls; },
+            [&]() { ++touchExitCalls; });
+        assert(rc == Dt2wArmAbortedShutdown);
+        assert(armed == 0u);
+        if (inject == 0) {
+            assert(touchCalls == 0u && settleCalls == 0u && gpioCalls == 0u);
+            assert(disarmCalls == 0u && touchExitCalls == 0u);
+        } else {
+            assert(disarmCalls == 1u && touchExitCalls == 1u);
+            if (inject == 1) assert(settleCalls == 0u && gpioCalls == 0u);
+            if (inject == 2) assert(settleCalls == 1u && gpioCalls == 0u);
+            if (inject == 3) assert(gpioCalls == 1u && pdcCalls == 0u);
+            if (inject == 4) assert(pdcCalls == 1u && clearCalls == 0u);
+            if (inject == 5) assert(clearCalls == 1u && unmaskCalls == 0u);
+            if (inject == 6) assert(unmaskCalls == 1u);
+        }
+    }
+}
+
+void testDt2wParkedRearmOrderingAndRollback() {
+    // Parked re-arm order: GPIO wakeup -> PDC -> clear_pending -> armed=1 -> unmask.
+    // No touch park callback and no settle wait.
+    {
+        volatile uint32_t armed = 0u;
+        std::vector<int> steps;
+        uint32_t armedDuringClear = 99u, armedDuringUnmask = 99u;
+        uint32_t disarmCalls = 0u;
+        const Dt2wArmResult rc = arm_dt2w_parked_for_sleep(
+            &armed,
+            []() { return false; },
+            [&]() { steps.push_back(1); return true; },
+            [&]() { steps.push_back(2); return true; },
+            [&]() { steps.push_back(3); armedDuringClear = armed; return true; },
+            [&]() { steps.push_back(4); armedDuringUnmask = armed; return true; },
+            [&]() { ++disarmCalls; });
+        assert(rc == Dt2wArmOk);
+        assert((steps == std::vector<int>{1, 2, 3, 4}));
+        assert(armedDuringClear == 0u && armedDuringUnmask == 1u);
+        assert(armed == 1u && disarmCalls == 0u);
+    }
+
+    // Failures roll back to pre-call state: armed=0 and hardware disarmed.
+    for (int failAt = 1; failAt <= 4; ++failAt) {
+        volatile uint32_t armed = 0u;
+        uint32_t pdcCalls = 0u, clearCalls = 0u, unmaskCalls = 0u, disarmCalls = 0u;
+        const Dt2wArmResult rc = arm_dt2w_parked_for_sleep(
+            &armed,
+            []() { return false; },
+            [&]() { return failAt != 1; },
+            [&]() { ++pdcCalls; return failAt != 2; },
+            [&]() { ++clearCalls; return failAt != 3; },
+            [&]() { ++unmaskCalls; return failAt != 4; },
+            [&]() { ++disarmCalls; });
+        assert(armed == 0u && disarmCalls == 1u);
+        if (failAt == 1) {
+            assert(rc == Dt2wArmGpioFail && pdcCalls == 0u && clearCalls == 0u && unmaskCalls == 0u);
+        } else if (failAt == 2) {
+            assert(rc == Dt2wArmPdcFail && clearCalls == 0u && unmaskCalls == 0u);
+        } else if (failAt == 3) {
+            assert(rc == Dt2wArmClearPendFail && unmaskCalls == 0u);
+        } else {
+            assert(rc == Dt2wArmUnmaskFail && unmaskCalls == 1u);
+        }
+    }
+
+    // Shutdown at each parked re-arm stage: rollback disarms hardware and never
+    // arms the GIC before the shutdown check.
+    for (int inject = 0; inject <= 4; ++inject) {
+        volatile uint32_t armed = 0u;
+        bool shuttingDown = (inject == 0);
+        uint32_t gpioCalls = 0u, pdcCalls = 0u, clearCalls = 0u, unmaskCalls = 0u;
+        uint32_t disarmCalls = 0u;
+        auto maybeShutdown = [&](int step) {
+            if (inject == step) shuttingDown = true;
+        };
+        const Dt2wArmResult rc = arm_dt2w_parked_for_sleep(
+            &armed,
+            [&]() { return shuttingDown; },
+            [&]() { ++gpioCalls; maybeShutdown(1); return true; },
+            [&]() { ++pdcCalls; maybeShutdown(2); return true; },
+            [&]() { ++clearCalls; maybeShutdown(3); return true; },
+            [&]() { ++unmaskCalls; maybeShutdown(4); return true; },
+            [&]() { ++disarmCalls; });
+        assert(rc == Dt2wArmAbortedShutdown && armed == 0u);
+        if (inject == 0) {
+            assert(gpioCalls == 0u && pdcCalls == 0u && disarmCalls == 0u);
+        } else {
+            assert(disarmCalls == 1u);
+            if (inject == 1) assert(pdcCalls == 0u && clearCalls == 0u && unmaskCalls == 0u);
+            if (inject == 2) assert(pdcCalls == 1u && clearCalls == 0u && unmaskCalls == 0u);
+            if (inject == 3) assert(clearCalls == 1u && unmaskCalls == 0u);
+            if (inject == 4) assert(unmaskCalls == 1u);
+        }
+    }
+}
+
+void testDt2wMaintenanceSleepRearmFlow() {
+    // Full state simulation of the M17 root-cause chain:
+    // first WillSleep arms (touch parks in 0x13, PDC/GIC armed) -> DarkWake
+    // sleepRestore() disarms ONLY PDC/GIC while touch stays parked -> second
+    // WillSleep (Maintenance Sleep, entered == false) must re-arm PDC/GIC and
+    // must NOT park NT36536 again -> duplicate notification while armed skips.
+    bool shuttingDown = false;
+    bool touchParked = false;
+    uint32_t touchParkCalls = 0u, settleCalls = 0u, gpioArmCalls = 0u;
+    uint32_t pdcArmCalls = 0u, clearPendCalls = 0u, unmaskCalls = 0u, disarmHwCalls = 0u;
+    uint32_t touchExitCalls = 0u;
+    uint32_t armed_i = 0u;
+    auto isShutdown = [&]() { return shuttingDown; };
+    auto armGpio = [&]() { ++gpioArmCalls; return true; };
+    auto enablePdc = [&]() { ++pdcArmCalls; return true; };
+    auto clearPending = [&]() { ++clearPendCalls; return true; };
+    auto unmask = [&]() { ++unmaskCalls; return true; };
+    auto disarmHw = [&]() { ++disarmHwCalls; armed_i = 0u; };
+
+    // 1. First sleep entry: not parked -> full arm.
+    {
+        Dt2wSleepArmPlan plan = plan_dt2w_sleep_arm(
+            isShutdown(), true, true, armed_i != 0u, true, touchParked);
+        assert(plan.mode == Dt2wSleepArmFull);
+        const Dt2wArmResult rc = arm_dt2w_for_sleep_full(
+            &armed_i, isShutdown,
+            [&]() { ++touchParkCalls; touchParked = true; return true; },
+            [&]() { ++settleCalls; },
+            armGpio, enablePdc, clearPending, unmask, disarmHw,
+            [&]() { ++touchExitCalls; touchParked = false; });
+        assert(rc == Dt2wArmOk);
+        assert(armed_i == 1u && touchParked);
+        assert(touchParkCalls == 1u && settleCalls == 1u && gpioArmCalls == 1u);
+        assert(pdcArmCalls == 1u && clearPendCalls == 1u && unmaskCalls == 1u);
+    }
+
+    // 2. DarkWake: ArmCpu sleepRestore() disarms PDC 104 / INTID 647; touch stays parked
+    //    because HasPoweredOn never ran (this was the M17 failure state).
+    disarmHw();
+    assert(armed_i == 0u && touchParked);
+    const uint32_t disarmAfterDarkWake = disarmHwCalls;
+    const uint32_t clearBeforeReentry = clearPendCalls;
+
+    // 3. Maintenance Sleep re-entry: re-arm without a second touch park or settle wait.
+    {
+        const Dt2wSleepArmPlan plan = plan_dt2w_sleep_arm(
+            isShutdown(), true, true, armed_i != 0u, true, touchParked);
+        assert(plan.mode == Dt2wSleepArmResumeParked);
+        const Dt2wArmResult rc = arm_dt2w_parked_for_sleep(
+            &armed_i, isShutdown, armGpio, enablePdc, clearPending, unmask, disarmHw);
+        assert(rc == Dt2wArmOk);
+        assert(armed_i == 1u);
+        assert(touchParkCalls == 1u);           // NEVER parked a second time!
+        assert(settleCalls == 1u);              // no extra settle wait
+        assert(gpioArmCalls == 2u && pdcArmCalls == 2u);
+        assert(clearPendCalls == clearBeforeReentry + 1u);
+        assert(unmaskCalls == 2u);
+        assert(disarmHwCalls == disarmAfterDarkWake);  // no rollback/disarm
+        assert(touchExitCalls == 0u);
+    }
+
+    // 4. Duplicate WillSleep while already armed: skip (no repeated arm).
+    {
+        const Dt2wSleepArmPlan plan = plan_dt2w_sleep_arm(
+            isShutdown(), true, true, armed_i != 0u, true, touchParked);
+        assert(plan.rc == Dt2wArmSkippedAlreadyArmed && plan.mode == Dt2wSleepArmNone);
+        assert(gpioArmCalls == 2u && pdcArmCalls == 2u && clearPendCalls == clearBeforeReentry + 1u);
+    }
+
+    // 5. Shutdown racing a parked re-arm: helper rolls back hardware; the handler's
+    //    shutdown cleanup is responsible for exiting the touch park.
+    {
+        disarmHw();  // e.g. dark wake again
+        shuttingDown = true;
+        const uint32_t gpioBefore = gpioArmCalls;
+        const Dt2wArmResult rc = arm_dt2w_parked_for_sleep(
+            &armed_i, isShutdown, armGpio, enablePdc, clearPending, unmask, disarmHw);
+        assert(rc == Dt2wArmAbortedShutdown);
+        assert(armed_i == 0u && gpioArmCalls == gpioBefore);  // initial shutdown check
+    }
+}
+
+void testDt2wHardwareRegisterLogic() {
+    // ---- TLMM GPIO 158 INTR_CFG ----
+    // Existing word: AP target, wakeup_present bit 6 set, unrelated bit 15 set.
+    const uint32_t base = (kTargetAp << kTargetShift) | kIntrWakeupPresentBit | (1u << 15);
+    // Active-low IRQ (idle=1 active=0) -> falling edge, polarity bit set, raw
+    // status set, AP line disabled, PDC wakeup_enable bit 7 set.
+    const uint32_t cfg = intr_cfg_wakeup_arm(base, false);
+    assert(((cfg >> kTargetShift) & kTargetMask) == kTargetAp);
+    assert((cfg & kIntrDetectMask) == kIntrDetectFalling);
+    assert((cfg & kIntrPolarityBit) != 0u);
+    assert((cfg & kIntrRawStatusBit) != 0u);
+    assert((cfg & kIntrEnableBit) == 0u);
+    assert((cfg & kIntrWakeupEnableBit) != 0u);
+    assert((cfg & (1u << 15)) != 0u);
+    assert(intr_cfg_wakeup_armed(cfg, false));
+    assert(!intr_cfg_wakeup_armed(cfg, true));
+    // wakeup_present=1 but wakeup_enable failed to stick -> not armed.
+    assert(!intr_cfg_wakeup_armed(cfg & ~kIntrWakeupEnableBit, false));
+
+    // Active-high IRQ -> rising edge.
+    const uint32_t cfgHigh = intr_cfg_wakeup_arm(base, true);
+    assert((cfgHigh & kIntrDetectMask) == kIntrDetectRising);
+    assert((cfgHigh & kIntrWakeupEnableBit) != 0u);
+    assert(intr_cfg_wakeup_armed(cfgHigh, true));
+
+    // Without hardware wakeup_present (bit 6), wakeup_enable (bit 7) must stay
+    // clear; never invent a capability the pin does not report.
+    const uint32_t noPresent = (kTargetAp << kTargetShift) | kIntrEnableBit | (1u << 15);
+    const uint32_t cfgNo = intr_cfg_wakeup_arm(noPresent, false);
+    assert((cfgNo & kIntrWakeupPresentBit) == 0u);
+    assert((cfgNo & kIntrWakeupEnableBit) == 0u);
+    assert((cfgNo & kIntrEnableBit) == 0u);
+    assert((cfgNo & (1u << 15)) != 0u);
+    assert(intr_cfg_wakeup_armed(cfgNo, false));
+
+    // Disarm drops wakeup_enable + AP enable but keeps detection/target.
+    const uint32_t dis = intr_cfg_wakeup_disarm(cfg);
+    assert((dis & kIntrWakeupEnableBit) == 0u);
+    assert((dis & kIntrEnableBit) == 0u);
+    assert((dis & kIntrDetectMask) == kIntrDetectFalling);
+    assert(((dis >> kTargetShift) & kTargetMask) == kTargetAp);
+    // Re-arm after a dark-wake disarm works from the disarmed word.
+    const uint32_t re = intr_cfg_wakeup_arm(dis, false);
+    assert((re & kIntrWakeupEnableBit) != 0u);
+    assert(intr_cfg_wakeup_armed(re, false));
+
+    // ---- PDC pin 104 IRQ_CFG (v3.2+) ----
+    // Pre-arm word: type=level-high(4), enable=1, gpio mask/sts bits 4/5 set,
+    // unrelated high bit 16 preserved.
+    const uint32_t pdcBase = 0x00010000u | (1u << 5) | (1u << 4) | kPdcEnable32 | 4u;
+    const uint32_t pdc = pdc_cfg_arm_v32(pdcBase, false);  // active-low -> falling
+    assert(pdc_cfg_armed_v32(pdc, false));
+    assert((pdc & kPdcCfgArmMask) == (kPdcEnable32 | kPdcEdgeFall));
+    assert((pdc & 0x30u) == 0u);  // gpio mask/sts cleared on arm
+    assert((pdc & 0x00010000u) != 0u);
+    assert((pdc & 0x7u) == kPdcEdgeFall);
+
+    const uint32_t pdcHigh = pdc_cfg_arm_v32(pdcBase, true);
+    assert(pdc_cfg_armed_v32(pdcHigh, true));
+    assert((pdcHigh & 0x7u) == kPdcEdgeRising);
+    assert((pdcHigh & 0x00010000u) != 0u);
+
+    const uint32_t pdcOff = pdc_cfg_disarm_v32(pdc);
+    assert((pdcOff & kPdcEnable32) == 0u);
+    assert((pdcOff & kPdcGpioMaskBit) != 0u);
+    assert(!pdc_cfg_armed_v32(pdcOff, false));
+    assert((pdcOff & 0x00010000u) != 0u);
+
+    // ---- PDC SPI_CFG bit for GIC SPI 615 (INTID 647) ----
+    // 0x179600f0 size 0xf4: word 79 (byte 0x13c), bit 7.
+    assert(kPdcSpiCfgPagePa == 0x17960000ULL);
+    assert(kPdcSpiCfgOff == 0xf0u);
+    assert(kPdcSpiCfgBytes == 0xf4u);
+    assert(pdc_spi_cfg_pos_valid(kTouchWakeIntid));
+    assert(pdc_spi_cfg_word_index(kTouchWakeIntid) == 79u);
+    assert(pdc_spi_cfg_bit(kTouchWakeIntid) == 0x80u);
+    assert(pdc_spi_cfg_word_index(kTouchWakeIntid) * 4u ==
+           kPdcSpiCfgOff + 4u * (kTouchWakeSpi / 32u));
+    assert(pdc_spi_cfg_pos_valid(32u + 1951u));    // last SPI covered by 0xf4 bytes
+    assert(!pdc_spi_cfg_pos_valid(32u + 1952u));   // past the SPI_CFG region
+    assert(!pdc_spi_cfg_pos_valid(32u + 2048u));
+    assert(!pdc_spi_cfg_pos_valid(31u));           // PPI rejected
+}
+
+void testDt2wDiagnosticTelemetry() {
+    SleepTelemetrySnapshot snap = {};
+    snap.enabled = 1u;
+    snap.stage = 2;
+    snap.last_intid = kTouchWakeIntid;
+    snap.last_reason = ArmcpuWakeSource;
+    snap.wake_source = WakeTouchDt2w;
+    snap.dt2w_enabled = 1u;
+    snap.dt2w_armed = 0u;
+    snap.dt2w_wakes = 2u;
+    snap.dt2w_ignored = 5u;
+    snap.dt2w_storms = 0u;
+    snap.deep_sleep = 1u;
+    snap.dt2w_pre_irqs = 17u;
+    snap.pdc_cfg_rb = 0x0au;
+    snap.pdc_spi_rb = 0u;
+    snap.gpio158_cfg_rb = 0x39au;  // falling + polarity + raw + target AP + wakeup_enable
+    snap.dt2w_arm_rc = Dt2wArmOk;
+
+    char buf[384] = {};
+    const size_t n = format_sleep_telemetry(buf, sizeof(buf), snap);
+    assert(n > 0u && n < sizeof(buf));
+    // Existing fields keep their original order and format.
+    assert(strstr(buf, "enabled=1") != nullptr);
+    assert(strstr(buf, "last_reason=touch_dt2w(1)") != nullptr);
+    assert(strstr(buf, "dt2w=1,0,2,5,0") != nullptr);
+    assert(strstr(buf, "deep=1") != nullptr);
+    // Appended DT2W/PDC/GPIO 158 diagnostics.
+    assert(strstr(buf, "dt2w_pre_irqs=17") != nullptr);
+    assert(strstr(buf, "pdc_cfg_rb=0xa") != nullptr);
+    assert(strstr(buf, "pdc_spi_rb=0x0") != nullptr);
+    assert(strstr(buf, "gpio158_cfg_rb=0x39a") != nullptr);
+    assert(strstr(buf, "dt2w_arm_rc=0") != nullptr);
+    const char *p1 = strstr(buf, "enabled=1");
+    const char *p2 = strstr(buf, "dt2w=1,0,2,5,0");
+    const char *p3 = strstr(buf, "deep=1");
+    const char *p4 = strstr(buf, "dt2w_pre_irqs=17");
+    assert(p1 && p2 && p3 && p4 && p1 < p2 && p2 < p3 && p3 < p4);
+
+    // Skip/failure codes and unreadable PDC SPI_CFG bit render cleanly.
+    snap.dt2w_arm_rc = Dt2wArmSkippedAlreadyArmed;
+    snap.pdc_cfg_rb = 0u;
+    snap.pdc_spi_rb = 0xffffffffu;
+    snap.gpio158_cfg_rb = 0u;
+    snap.dt2w_pre_irqs = 0u;
+    const size_t n2 = format_sleep_telemetry(buf, sizeof(buf), snap);
+    assert(n2 > 0u && n2 < sizeof(buf));
+    assert(strstr(buf, "dt2w_arm_rc=9") != nullptr);
+    assert(strstr(buf, "pdc_cfg_rb=0x0") != nullptr);
+    assert(strstr(buf, "pdc_spi_rb=0xffffffff") != nullptr);
+    assert(strstr(buf, "gpio158_cfg_rb=0x0") != nullptr);
+
+    // Truncation safety still holds with the appended fields.
+    char tiny[16] = {};
+    const size_t tlen = format_sleep_telemetry(tiny, sizeof(tiny), snap);
+    assert(tlen == 15u && tiny[15] == '\0');
+}
+
 #ifdef TEST_WITH_ARMCPU_HEADER
 void testPerSourceTimeWindowedIrqStormBreaker() {
     constexpr uint64_t kWindowTicks = 4800000ULL;  // 250 ms at 19.2 MHz
@@ -1403,6 +1905,13 @@ int main() {
     testShutdownSerializationAndWifiPauseHandshake();
     testWifiSleepCoordinatorSerializationAndRaceImpossibility();
     testLifecycleGateTimeoutAndClearPendingCheck();
+    testWillPowerOnFullWakePolicy();
+    testDt2wSleepArmPlan();
+    testDt2wArmFullOrderingSettleAndShutdownRollback();
+    testDt2wParkedRearmOrderingAndRollback();
+    testDt2wMaintenanceSleepRearmFlow();
+    testDt2wHardwareRegisterLogic();
+    testDt2wDiagnosticTelemetry();
 #ifdef TEST_WITH_ARMCPU_HEADER
     testPerSourceTimeWindowedIrqStormBreaker();
 #endif

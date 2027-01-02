@@ -374,6 +374,23 @@ def stage_a840_sources(src_dir: Path, staged_dir: Path, chip_id: str, uche_trap_
                 raise SystemExit(f"Unexpected include layout in {hp}: anchor {anchor!r} not found")
             hp.write_text(htxt.replace(anchor, replacement, 1), encoding="utf-8")
 
+    # 3b. driver/Formats.mm: map Apple7/Metal3 private 10-bit P010 plane formats
+    #     MTLPixelFormatR10Unorm_X6 (576) and MTLPixelFormatRG10Unorm_X12 (578)
+    #     so CoreImage/AVFoundation rendering 10-bit 'x420' video IOSurfaces does not
+    #     fail with green frames (P010 stores 10-bit samples in MSBs [15:6] of u16).
+    fmt_path = staged_dir / "driver/Formats.mm"
+    fmt_text = fmt_path.read_text(encoding="utf-8")
+    r16_anchor = "    texel(MTLPixelFormatR16Unorm, VK_FORMAT_R16_UNORM, 2),\n"
+    r10_patch = (
+        "    texel(MTLPixelFormatR16Unorm, VK_FORMAT_R16_UNORM, 2),\n"
+        "    texel(MTLPixelFormat(576), VK_FORMAT_R16_UNORM, 2),       // MTLPixelFormatR10Unorm_X6 (x420 Y plane)\n"
+        "    texel(MTLPixelFormat(578), VK_FORMAT_R16G16_UNORM, 4),    // MTLPixelFormatRG10Unorm_X12 (x420 CbCr plane)\n"
+    )
+    if "MTLPixelFormat(576)" not in fmt_text:
+        if r16_anchor not in fmt_text:
+            raise SystemExit(f"driver/Formats.mm missing expected R16Unorm anchor in {fmt_path}")
+        fmt_path.write_text(fmt_text.replace(r16_anchor, r10_patch, 1), encoding="utf-8")
+
     # 4. Validate driver/Info.plist contract.
     plist = plistlib.loads((staged_dir / "driver/Info.plist").read_bytes())
     if plist.get("CFBundleExecutable") != "TurnipMetal" or plist.get("NSPrincipalClass") != "TurnipMetalDevice":

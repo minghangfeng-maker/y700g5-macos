@@ -171,6 +171,158 @@ enum WakeSource : int {
     WakeTouchDt2w = 3,
 };
 
+// ---- User-initiated wake / FullWake promotion policy (xnu-12377.121.6) ----
+// kIOMessageSystemWillPowerOn is dispatched by IOPMrootDomain::willEnterFullWake()
+// (the dark->full promotion path), while a dark wake that never promotes does
+// not deliver kIOMessageSystemHasPoweredOn to this backend. Power-key and
+// touch-DT2W wakes are user-initiated, so they claim FullWake and request user
+// activity directly inside WillPowerOn; HasPoweredOn keeps the same request as
+// a fallback. Flag values verified in xnu-12377.121.6:
+//   kIOPMWakeEventSource   = 0x1 (IOService.iig:65, IOPMPrivate.h:716)
+//   kIOPMWakeEventFullWake = 0x2 (IOService.iig:66)
+// NOTE: IOPMPrivate.h:725 reuses 0x2 as kIOPMWakeEventAOTExit; the M17.1
+// contract explicitly requires passing 0x1|0x2 for these user wake sources.
+constexpr uint32_t kIopmWakeEventSource    = 0x1u;
+constexpr uint32_t kIopmWakeEventFullWake  = 0x2u;
+constexpr uint32_t kIopmUserWakeClaimFlags = kIopmWakeEventSource | kIopmWakeEventFullWake;
+
+inline bool wake_source_is_user_initiated(int32_t wake_source) {
+    return wake_source == WakePower || wake_source == WakeTouchDt2w;
+}
+
+// claimSystemWakeEvent() flags for a wake reason observed in WillPowerOn:
+// user wakes claim Source|FullWake, timer wakes claim Source only, and
+// WakeNone claims nothing.
+inline uint32_t power_on_claim_flags(int32_t wake_source) {
+    if (wake_source == WakeNone) {
+        return 0u;
+    }
+    return wake_source_is_user_initiated(wake_source)
+        ? kIopmUserWakeClaimFlags
+        : kIopmWakeEventSource;
+}
+
+// requestUserActive() reason string shared by WillPowerOn and HasPoweredOn.
+inline const char *user_active_reason(int32_t wake_source) {
+    if (wake_source == WakePower) return "baldur power key";
+    if (wake_source == WakeTouchDt2w) return "baldur touch dt2w";
+    return nullptr;
+}
+
+// ---- PDC pin 104 wake programming (PDC v3.2+) ----
+// IRQ_i_CFG = 0x110 + 4*i: type[2:0], irq_enable bit 3, gpio_irq_mask bit 4,
+// gpio_irq_sts bit 5. Type values follow Linux qcom-pdc pdc_v3_2: falling=2,
+// level-high=4, rising=6, dual=7.
+constexpr uint32_t kPdcEnable32    = 1u << 3;
+constexpr uint32_t kPdcGpioMaskBit = 1u << 4;
+constexpr uint32_t kPdcEdgeRising  = 6u;
+constexpr uint32_t kPdcEdgeFall    = 2u;
+constexpr uint32_t kPdcCfgArmMask  = 0x3fu;  // type[2:0] + enable + gpio mask/sts
+
+// Arm PDC pin 104 as an edge source: clear type and gpio_irq_mask/sts, then set
+// irq_enable + edge type. Matches Linux pdc_v3_2 and the SM8850 reference
+// PDC arming helper; bits above [5:0] are preserved.
+inline uint32_t pdc_cfg_arm_v32(uint32_t cur, bool activeHigh) {
+    const uint32_t trig = activeHigh ? kPdcEdgeRising : kPdcEdgeFall;
+    return (cur & ~kPdcCfgArmMask) | kPdcEnable32 | trig;
+}
+
+inline uint32_t pdc_cfg_disarm_v32(uint32_t cur) {
+    return (cur & ~kPdcEnable32) | kPdcGpioMaskBit;
+}
+
+inline bool pdc_cfg_armed_v32(uint32_t rb, bool activeHigh) {
+    const uint32_t trig = activeHigh ? kPdcEdgeRising : kPdcEdgeFall;
+    // Only verify type + irq_enable [3:0]; bits 4/5 are cleared on the write but
+    // a status bit may be sticky/read-only, so they must not fail the arm.
+    return (rb & 0xfu) == (kPdcEnable32 | trig);
+}
+
+// qcom,canoe-pdc second reg (live FDT of TB323FU: <0 0xb220000 0 0x10000
+// 0 0x179600f0 0 0xf4>): PDC "SPI interface" bits, one per GIC SPI covered by
+// the 0xf4-byte region (SPI 0..1951), where 1 = level and 0 = edge. A PDC GPIO
+// wake routed as an edge must clear its bit before enabling the PDC line,
+// otherwise the GIC sees a level output.
+// SPI 615 -> word (0xf0 + 4*(615/32))/4 = 79, bit 615%32 = 7.
+constexpr uint64_t kPdcSpiCfgPagePa = 0x17960000ULL;
+constexpr uint32_t kPdcSpiCfgOff    = 0xf0u;
+constexpr uint32_t kPdcSpiCfgBytes  = 0xf4u;
+
+inline bool pdc_spi_cfg_pos_valid(uint32_t intid) {
+    if (intid < kMinSpiIntid) {
+        return false;
+    }
+    const uint32_t spi = intid - kMinSpiIntid;
+    const uint32_t off = kPdcSpiCfgOff + 4u * (spi / 32u);
+    return off + 4u <= kPdcSpiCfgOff + kPdcSpiCfgBytes;
+}
+
+inline uint32_t pdc_spi_cfg_word_index(uint32_t intid) {
+    return (kPdcSpiCfgOff + 4u * ((intid - kMinSpiIntid) / 32u)) / 4u;
+}
+
+inline uint32_t pdc_spi_cfg_bit(uint32_t intid) {
+    return 1u << ((intid - kMinSpiIntid) % 32u);
+}
+
+// ---- TLMM GPIO 158 wake routing (GPIO 158 -> PDC pin 104) ----
+// qcom,canoe-tlmm: stride 0x1000, INTR_CFG +0x08, INTR_STATUS +0x0c. Encoding
+// verified against Linux pinctrl-msm/pinctrl-kaanapali.c (kaanapali_pdc_map
+// {158, 104}) and the SM8850P TLMM references:
+//   bit 0      INTR_ENABLE        route to target line (AP summary SPI if target=3)
+//   bit 1      INTR_POLARITY      1 for every edge trigger and level-high
+//   bits 3:2   INTR_DETECTION     0=level, 1=rising, 2=falling, 3=both
+//   bit 4      INTR_RAW_STATUS    latch edges into INTR_STATUS while disabled
+//   bit 6      INTR_WAKEUP_PRESENT read-only hardware capability
+//   bit 7      INTR_WAKEUP_ENABLE route wakeup edges to the PDC (gated on bit 6)
+//   bits 10:8  INTR_TARGET        3 = AP/KPSS
+// There is NO separate dir_conn register for this generation: bit 7 is the
+// PDC wake-enable ("direct connection"), and the PDC does not see GPIO 158
+// unless it is set (Linux pinctrl-msm sets it iff bit 6 is present).
+constexpr uint32_t kIntrStatusOff        = 0x0cu;
+constexpr uint32_t kIntrPolarityBit      = 1u << 1;
+constexpr uint32_t kIntrDetectShift      = 2u;
+constexpr uint32_t kIntrDetectMask       = 3u << kIntrDetectShift;
+constexpr uint32_t kIntrDetectRising     = 1u << kIntrDetectShift;
+constexpr uint32_t kIntrDetectFalling    = 2u << kIntrDetectShift;
+constexpr uint32_t kIntrRawStatusBit     = 1u << 4;
+constexpr uint32_t kIntrWakeupPresentBit = 1u << 6;
+constexpr uint32_t kIntrWakeupEnableBit  = 1u << 7;
+
+// Program GPIO 158 for PDC wake: active edge detection + polarity + raw status
+// + AP target, AP interrupt line disabled, and wakeup_enable set only when
+// hardware reports wakeup_present. Unrelated bits are preserved.
+inline uint32_t intr_cfg_wakeup_arm(uint32_t cur, bool activeHigh) {
+    const uint32_t detect = activeHigh ? kIntrDetectRising : kIntrDetectFalling;
+    uint32_t v = cur & ~(kIntrEnableBit | kIntrPolarityBit | kIntrDetectMask |
+                         (kTargetMask << kTargetShift) | kIntrWakeupEnableBit);
+    v |= detect | kIntrPolarityBit | kIntrRawStatusBit | (kTargetAp << kTargetShift);
+    if ((cur & kIntrWakeupPresentBit) != 0u) {
+        v |= kIntrWakeupEnableBit;
+    }
+    return v;
+}
+
+// Drop the PDC wake route and AP line enable; leave detection/target as armed
+// so the next arm only has to re-set wakeup_enable (reference disarm).
+inline uint32_t intr_cfg_wakeup_disarm(uint32_t cur) {
+    return cur & ~(kIntrWakeupEnableBit | kIntrEnableBit);
+}
+
+inline bool intr_cfg_wakeup_armed(uint32_t cfg, bool activeHigh) {
+    const uint32_t detect = activeHigh ? kIntrDetectRising : kIntrDetectFalling;
+    if ((cfg & kIntrDetectMask) != detect ||
+        (cfg & kIntrEnableBit) != 0u ||
+        ((cfg >> kTargetShift) & kTargetMask) != kTargetAp) {
+        return false;
+    }
+    // If hardware reports wakeup capability, the PDC wake route must be on.
+    if ((cfg & kIntrWakeupPresentBit) != 0u && (cfg & kIntrWakeupEnableBit) == 0u) {
+        return false;
+    }
+    return true;
+}
+
 // ---- Terminal shutdown / init / sleep-callback serialization gate ----
 // Serializes sleepInitThread registration, WillSleep/HasPoweredOn/WillNotSleep
 // callbacks, and WillPowerOff/WillRestart teardown so:
@@ -338,7 +490,7 @@ struct WifiSleepCoordinator {
     }
 };
 
-// ---- DT2W WillSleep arming helper with strict clear_pending check & shutdown guards (P1-6 + P1-8) ----
+// ---- DT2W WillSleep arming helpers with strict clear_pending check & shutdown guards (P1-6 + P1-8) ----
 enum Dt2wArmResult : uint32_t {
     Dt2wArmOk              = 0u,
     Dt2wArmAbortedShutdown = 1u,
@@ -346,8 +498,153 @@ enum Dt2wArmResult : uint32_t {
     Dt2wArmPdcFail         = 3u,
     Dt2wArmClearPendFail   = 4u,
     Dt2wArmUnmaskFail      = 5u,
+    Dt2wArmGpioFail        = 6u,
+    // Decision-only codes recorded in kern.baldur_sleep dt2w_arm_rc.
+    Dt2wArmSkippedDisabled         = 7u,
+    Dt2wArmSkippedNotAttached      = 8u,
+    Dt2wArmSkippedAlreadyArmed     = 9u,
+    Dt2wArmSkippedTouchUnavailable = 10u,
+    Dt2wArmNotAttempted            = 255u,
 };
 
+// NT36536 mode-switch settle: after the 0x13 wakeup-gesture host command the
+// IRQ line needs >= 30 ms to settle before armcpu_spi_clear_pending(647); use
+// 35 ms for margin. Only the full DT2W WillSleep park path waits (never normal
+// touch and never the already-parked re-arm).
+constexpr uint32_t kDt2wStabilizeMs = 35u;
+static_assert(kDt2wStabilizeMs >= 30u && kDt2wStabilizeMs <= 50u,
+              "DT2W 0x13 settle window must stay within 30..50 ms");
+
+enum Dt2wSleepArmMode : uint32_t {
+    Dt2wSleepArmNone         = 0u,
+    Dt2wSleepArmFull         = 1u,  // park touch (0x13), settle, arm GPIO/PDC/GIC
+    Dt2wSleepArmResumeParked = 2u,  // touch already parked in 0x13: arm GPIO/PDC/GIC only
+};
+
+struct Dt2wSleepArmPlan {
+    Dt2wArmResult rc;      // Dt2wArmOk when mode != Dt2wSleepArmNone
+    Dt2wSleepArmMode mode;
+};
+
+// Pure WillSleep decision for DT2W. Covers both the first sleep entry
+// (entered == true) and the DarkWake -> Maintenance Sleep re-entry where the
+// sleep hold is still owned (entered == false): once the previous wake's
+// sleepRestore() disarmed PDC pin 104 / INTID 647, the sleep must be re-armed.
+// An already armed DT2W is never re-armed, and an already parked NT36536 in
+// 0x13 is never parked a second time.
+inline Dt2wSleepArmPlan plan_dt2w_sleep_arm(bool shutting_down,
+                                            bool dt2w_enabled,
+                                            bool spi_attached,
+                                            bool already_armed,
+                                            bool touch_dt2w_ready,
+                                            bool touch_parked) {
+    if (shutting_down) {
+        return {Dt2wArmAbortedShutdown, Dt2wSleepArmNone};
+    }
+    if (!dt2w_enabled) {
+        return {Dt2wArmSkippedDisabled, Dt2wSleepArmNone};
+    }
+    if (!spi_attached) {
+        return {Dt2wArmSkippedNotAttached, Dt2wSleepArmNone};
+    }
+    if (already_armed) {
+        return {Dt2wArmSkippedAlreadyArmed, Dt2wSleepArmNone};
+    }
+    if (!touch_dt2w_ready) {
+        return {Dt2wArmSkippedTouchUnavailable, Dt2wSleepArmNone};
+    }
+    return {Dt2wArmOk, touch_parked ? Dt2wSleepArmResumeParked : Dt2wSleepArmFull};
+}
+
+// Full DT2W WillSleep arm: park touch in 0x13, wait settle, arm GPIO wakeup,
+// program PDC, clear stale pending on INTID 647, publish armed=1, then unmask
+// 647. Shutdown is re-checked before EVERY hardware mutation; any failure or
+// shutdown rolls back armed, hardware, and the touch park without touching
+// power-key wake (INTID 778 / PDC pin 1).
+template <typename IsShuttingDownFn,
+          typename TouchEnterFn,
+          typename SettleFn,
+          typename ArmGpioFn,
+          typename EnablePdcFn,
+          typename ClearPendingFn,
+          typename UnmaskSpiFn,
+          typename DisarmHwFn,
+          typename TouchExitFn>
+inline Dt2wArmResult arm_dt2w_for_sleep_full(volatile uint32_t *armed_flag,
+                                             IsShuttingDownFn &&is_shutting_down,
+                                             TouchEnterFn &&touch_enter_sleep,
+                                             SettleFn &&settle_after_touch,
+                                             ArmGpioFn &&arm_gpio,
+                                             EnablePdcFn &&enable_pdc,
+                                             ClearPendingFn &&clear_pending,
+                                             UnmaskSpiFn &&unmask_spi,
+                                             DisarmHwFn &&disarm_hw,
+                                             TouchExitFn &&touch_exit_sleep) {
+    if (is_shutting_down()) {
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!touch_enter_sleep()) {
+        return Dt2wArmTouchEnterFail;
+    }
+    auto rollback = [&]() {
+        if (armed_flag) {
+            __atomic_store_n(armed_flag, 0u, __ATOMIC_SEQ_CST);
+        }
+        disarm_hw();
+        touch_exit_sleep();
+    };
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    settle_after_touch();
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!arm_gpio()) {
+        rollback();
+        return Dt2wArmGpioFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!enable_pdc()) {
+        rollback();
+        return Dt2wArmPdcFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!clear_pending()) {
+        rollback();
+        return Dt2wArmClearPendFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (armed_flag) {
+        __atomic_store_n(armed_flag, 1u, __ATOMIC_SEQ_CST);
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    if (!unmask_spi()) {
+        rollback();
+        return Dt2wArmUnmaskFail;
+    }
+    if (is_shutting_down()) {
+        rollback();
+        return Dt2wArmAbortedShutdown;
+    }
+    return Dt2wArmOk;
+}
+
+// Legacy 8-argument wrapper (no settle/GPIO step) kept for existing callers.
 template <typename IsShuttingDownFn,
           typename TouchEnterFn,
           typename EnablePdcFn,
@@ -363,19 +660,44 @@ inline Dt2wArmResult arm_dt2w_for_sleep(volatile uint32_t *armed_flag,
                                         UnmaskSpiFn &&unmask_spi,
                                         DisarmHwFn &&disarm_hw,
                                         TouchExitFn &&touch_exit_sleep) {
+    return arm_dt2w_for_sleep_full(
+        armed_flag, is_shutting_down, touch_enter_sleep,
+        []() {},
+        []() -> bool { return true; },
+        enable_pdc, clear_pending, unmask_spi, disarm_hw, touch_exit_sleep);
+}
+
+// DT2W re-arm while BaldurTouch is already parked in 0x13 (DarkWake ->
+// Maintenance Sleep): no second 0x13 park and no settle wait. Same order and
+// shutdown checks as arm_dt2w_for_sleep_full; rollback returns to the pre-call
+// state (touch stays parked, hardware disarmed) so a failed re-arm never
+// leaves PDC/GIC half-armed and never disturbs power-key wake (778 / pin 1).
+template <typename IsShuttingDownFn,
+          typename ArmGpioFn,
+          typename EnablePdcFn,
+          typename ClearPendingFn,
+          typename UnmaskSpiFn,
+          typename DisarmHwFn>
+inline Dt2wArmResult arm_dt2w_parked_for_sleep(volatile uint32_t *armed_flag,
+                                               IsShuttingDownFn &&is_shutting_down,
+                                               ArmGpioFn &&arm_gpio,
+                                               EnablePdcFn &&enable_pdc,
+                                               ClearPendingFn &&clear_pending,
+                                               UnmaskSpiFn &&unmask_spi,
+                                               DisarmHwFn &&disarm_hw) {
     if (is_shutting_down()) {
         return Dt2wArmAbortedShutdown;
-    }
-    if (!touch_enter_sleep()) {
-        return Dt2wArmTouchEnterFail;
     }
     auto rollback = [&]() {
         if (armed_flag) {
             __atomic_store_n(armed_flag, 0u, __ATOMIC_SEQ_CST);
         }
         disarm_hw();
-        touch_exit_sleep();
     };
+    if (!arm_gpio()) {
+        rollback();
+        return Dt2wArmGpioFail;
+    }
     if (is_shutting_down()) {
         rollback();
         return Dt2wArmAbortedShutdown;
@@ -1077,6 +1399,11 @@ struct SleepTelemetrySnapshot {
     uint32_t dt2w_ignored;
     uint32_t dt2w_storms;
     uint32_t deep_sleep;
+    uint32_t dt2w_pre_irqs;   // INTID 647 entries counted since last DT2W arm
+    uint32_t pdc_cfg_rb;      // PDC pin 104 IRQ_CFG readback at last arm
+    uint32_t pdc_spi_rb;      // PDC SPI_CFG edge/level bit for SPI 615 (0xffffffff = unreadable)
+    uint32_t gpio158_cfg_rb;  // TLMM GPIO 158 INTR_CFG readback at last arm
+    uint32_t dt2w_arm_rc;     // last Dt2wArmResult / skip code
 };
 
 inline size_t format_sleep_telemetry(char *buf, size_t size, const SleepTelemetrySnapshot &s) {
@@ -1087,14 +1414,16 @@ inline size_t format_sleep_telemetry(char *buf, size_t size, const SleepTelemetr
         buf, size,
         "enabled=%u stage=%d hold=%u entries=%u spurious=%u last_intid=%u "
         "last_reason=%s(%u) cpu_off_failures=%u asleep_ms=%llu masked_gpios=%u "
-        "phase=%u unarmed=%u wake_irq=%u btn_irq=%u,%u,%u dt2w=%u,%u,%u,%u,%u deep=%u",
+        "phase=%u unarmed=%u wake_irq=%u btn_irq=%u,%u,%u dt2w=%u,%u,%u,%u,%u deep=%u "
+        "dt2w_pre_irqs=%u pdc_cfg_rb=0x%x pdc_spi_rb=0x%x gpio158_cfg_rb=0x%x dt2w_arm_rc=%u",
         s.enabled, s.stage, s.hold, s.entries, s.spurious, s.last_intid,
         wake_reason_name(s.last_reason, s.wake_source), s.last_reason,
         s.cpu_off_failures, (unsigned long long)s.asleep_ms, s.masked_gpios,
         s.armcpu_phase, s.unarmed, s.wake_irq_ready,
         s.btn_irqs, s.btn_foreign, s.btn_spurious,
         s.dt2w_enabled, s.dt2w_armed, s.dt2w_wakes, s.dt2w_ignored, s.dt2w_storms,
-        s.deep_sleep);
+        s.deep_sleep,
+        s.dt2w_pre_irqs, s.pdc_cfg_rb, s.pdc_spi_rb, s.gpio158_cfg_rb, s.dt2w_arm_rc);
     if (n <= 0) {
         buf[0] = '\0';
         return 0u;

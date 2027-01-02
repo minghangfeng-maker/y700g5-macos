@@ -849,13 +849,16 @@ bool lead() {
     const uint32_t is = aux();
     return (rc == 0) || gOut->out.fail("FSA4480 SBU switch failed", (uint32_t)rc, is);
 }
-// Two halves take an MDP clock that is fast enough: up to 4K at 60 Hz as it is, for more it is raised, and held until letClock(). false: until the next plug
-// the monitor does not have such a mode, or only not now, if the built-in display does not get through with the clock; or it is gone or dark (stay).
+// One mixer or two halves take an MDP clock that is fast enough: 337000 kHz as it is, for more it is raised, and held until letClock(). A single mixer
+// that fits in 337000 (1440p at 75 Hz asks 319462) keeps the boot loader's rate and is not read here; 1440p above that or 1080p at 144 Hz is checked and
+// raised as two halves are. false: until the next plug the monitor does not have such a mode, or only not now, if the built-in display does not get
+// through with the clock; or it is gone or dark (stay).
 bool clocked(const DpTimingMode &m) {
     Out &o = gOut->out;
-    const uint32_t need = Out::halved(m) ? Out::twinKhz(m) : 0;
+    const uint32_t need = Out::mdpKhz(m);
+    const bool two = Out::halved(m);
     if (need <= 337000) (void)wuji_mdp_clock(MdpExternal, 337000);   // what a mode before this one had: it goes while nothing runs from it
-    if (!need) return true;
+    if (need <= 337000 && !two) return true;
     const uint64_t until = nowMs() + kClockMs;
     uint32_t khz = 0;
     int error = 0;

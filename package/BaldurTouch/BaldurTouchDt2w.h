@@ -26,6 +26,9 @@ constexpr uint32_t kDt2wHostCmdOffset     = 0x50u;
 constexpr uint32_t kDt2wHostCmdAddr       = kDt2wEventBufAddr + kDt2wHostCmdOffset;
 constexpr uint8_t  kDt2wCmdDeepSleep      = 0x11u;
 constexpr uint8_t  kDt2wCmdWakeupGesture  = 0x13u;
+// After writing 0x13 the IRQ line needs >= 30 ms to settle before the sleep
+// coordinator clears the pending latch on GIC INTID 647 (BaldurSleep uses a
+// 35 ms kDt2wStabilizeMs window on the full park path only).
 
 constexpr unsigned kDt2wGestureFrameBytes = 65u;
 constexpr uint8_t  kDt2wRecoveryByte      = 0x77u;
@@ -567,5 +570,15 @@ struct Dt2wParkHandshake {
         __atomic_store_n(&workerExitedGen, gen, __ATOMIC_RELEASE);
     }
 };
+
+// True when the touch worker is actually parked in 0x13 gesture mode AND the
+// DT2W state machine is still armed (not storm-tripped and no GPI ring reset
+// pending). BaldurSleep uses this on the DarkWake -> Maintenance Sleep re-entry
+// to re-arm only the PDC/GIC hardware without parking NT36536 a second time.
+// A parked-but-tripped worker returns false so the full path re-runs recovery.
+inline bool dt2wParkedArmed(const Dt2wParkHandshake &park, const Dt2wStateMachine &state)
+{
+    return park.isParkedAndArmed() && state.isArmed();
+}
 
 }  // namespace baldurtouch

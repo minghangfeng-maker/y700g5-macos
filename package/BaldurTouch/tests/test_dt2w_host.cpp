@@ -294,6 +294,61 @@ int main()
         assert(!mhs.isParkedAndArmed());
     }
 
+    // 8b. Maintenance Sleep re-arm eligibility: the worker is parked in 0x13 AND
+    //     the state machine is still armed. A parked-but-tripped/ring-reset state
+    //     or a released park request must NOT take the resume-parked shortcut.
+    {
+        Dt2wStateMachine psm = {};
+        psm.configure(true);
+        Dt2wParkHandshake phs = {};
+        assert(!dt2wParkedArmed(phs, psm));
+
+        // Full arm: 0x13 sent, state armed, worker parked -> resume-parked eligible.
+        assert(psm.enterSleepTwoStep([]() { return true; }, []() { return true; }));
+        const uint32_t g = phs.beginRequest();
+        assert(phs.workerClaimRequest() == g);
+        // Park published but not yet armed -> still not eligible.
+        phs.workerPublishParked(g, false);
+        assert(!dt2wParkedArmed(phs, psm));
+        phs.workerPublishParked(g, true);
+        assert(dt2wParkedArmed(phs, psm));
+
+        // A duplicate notification while parked+armed must be recognized as parked.
+        assert(phs.isParkedAndArmed() && psm.isArmed());
+        assert(phs.workerShouldStayParked(g));
+
+        // Storm/timeout during sleep marks the state tripped + ringNeedsReset:
+        // worker is still parked, but it is no longer usable for the shortcut.
+        assert(psm.onSleepSpiTimeout() == -1);
+        assert(phs.isParkedAndArmed());          // worker still parked
+        assert(!psm.isArmed());                  // but state machine tripped
+        assert(!dt2wParkedArmed(phs, psm));
+
+        // Exit park releases the request -> not eligible even before worker exits.
+        assert(phs.releaseAny());
+        assert(!dt2wParkedArmed(phs, psm));
+        phs.workerMarkExited(g);
+
+        // Fresh normal armed+parked cycle is eligible again.
+        Dt2wStateMachine rsm = {};
+        rsm.configure(true);
+        Dt2wParkHandshake rhs = {};
+        assert(rsm.enterSleepTwoStep([]() { return true; }, []() { return true; }));
+        const uint32_t g2 = rhs.beginRequest();
+        assert(rhs.workerClaimRequest() == g2);
+        rhs.workerPublishParked(g2, true);
+        assert(dt2wParkedArmed(rhs, rsm));
+        // A pending ring reset alone blocks eligibility.
+        rsm.markRingNeedsReset();
+        assert(!dt2wParkedArmed(rhs, rsm));
+        rsm.completeRingReset(true);
+        assert(dt2wParkedArmed(rhs, rsm));
+        // After normal exitSleep the state is reloading -> no shortcut.
+        assert(rhs.releaseAny());
+        assert(rsm.exitSleep());
+        assert(!dt2wParkedArmed(rhs, rsm));
+    }
+
     // 9. New P1: Non-GPI FIFO mode has no 20 ms deadline -> DT2W arming and quiet sleep
     //    SPI transfer MUST fail closed whenever useGpiDma == false!
     {

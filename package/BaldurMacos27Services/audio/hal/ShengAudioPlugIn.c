@@ -400,7 +400,11 @@ static OSStatus displayData(AudioObjectID o, const AudioObjectPropertyAddress *a
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeDisplayPort);
         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, device);
         case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, running);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, input ? 0 : gDisplay->lead_frames);
+        // Output presentation latency relative to GetZeroTimeStamp() is only the small DAC/limiter
+        // pipeline (~1 period = 10 ms), NOT lead_frames (300 ms write-ahead ring safety offset).
+        // Reporting lead_frames as Latency double-counts with SafetyOffset and makes AVFoundation
+        // delay video ~300 ms behind audio.
+        case kAudioDevicePropertyLatency: REPLY(UInt32, input ? 0 : SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, input ? 0 : gDisplay->lead_frames + 2 * SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
@@ -480,7 +484,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, gIoUsers > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInLatency : latencyFrames());
+        // Output presentation latency relative to GetZeroTimeStamp() is ~1 period (10 ms: DAC +
+        // 64-frame BaldurSpeakerProtect look-ahead). The 300 ms ring write-ahead belongs ONLY in
+        // SafetyOffset — reporting it in Latency makes CoreAudio/AVFoundation delay video ~300 ms
+        // behind audio.
+        case kAudioDevicePropertyLatency: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInLatency : SHENG_AUDIO_PERIOD_FRAMES);
         // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
         // the audio server writes each frame at least that early.
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInSafety :

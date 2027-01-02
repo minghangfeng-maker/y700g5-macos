@@ -832,6 +832,10 @@ struct Out {
     // What the MDP clock has to be for two halves of the mode: half its pixels and 5 % more, as Android's driver has it, and never less than for the first
     // monitor this was worked out for. For four pipes a quarter.
     static uint32_t twinKhz(const DpTimingMode &m) { const uint32_t khz = static_cast<uint32_t>(m.pclkKhz * 105ull / (dense(m) ? 400 : 200)); return khz > kTwinKhz ? khz : kTwinKhz; }
+    // What the MDP clock has to be for any one mode: for one mixer its own pixel clock and 5 % more, as each half of two; two halves and four pipes keep
+    // twinKhz()'s numbers and floor. A single mixer under 337000 kHz (1440p at 75 Hz asks 319462) keeps the boot loader's rate; anything above it
+    // (1080p at 144 Hz asks 359625) goes through the same raise-and-verify path as two halves in clocked().
+    static uint32_t mdpKhz(const DpTimingMode &m) { return halved(m) ? twinKhz(m) : static_cast<uint32_t>(static_cast<uint64_t>(m.pclkKhz) * 105ull / 100ull); }
     // Whether the second pipeline is free. INTF_0 is not read here, its clock may be off.
     bool pipeFree() {
         const uint32_t version = rd(Mdss, 0);
@@ -1064,29 +1068,41 @@ struct Out {
         return -1;
     }
     static bool halves(const DpTimingMode &m) { return !(m.hdisplay & 15) && !(m.hsync & 1) && !((m.hfp + m.hbp) & 1); }   // it can be cut in two
+    // Non-dense modes carry 50 Hz to 145 Hz, on one mixer and in two halves alike. Two halves (> 2560) still need what more() asks for (big & 2 for a
+    // mode above 4K60), an MDP clock (twinKhz(), most or kMdpMostKhz) and the link. A single mixer that stays under the boot rate of 337000
+    // (1440p at 75 Hz asks 319462) needs neither big nor most; one that asks above it (1080p at 144 Hz asks 359625) is gated by most as two halves are.
+    // What is dense() (4K above 101 Hz, four pipes and compressed) is decided before this and keeps its own rules. 4K at 100 Hz in two halves stays
+    // inside the range, as the old 100 Hz exception did.
+    static bool refreshOk(const DpTimingMode &m) { return m.vrefreshMhz >= 50000u && m.vrefreshMhz <= 145000u; }
     bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
         const bool two = halved(m);
-        if (dense(m)) return (big & 4) && n == 4 && !m.interlaced && !tmdsMaxKhz && !((m.hsync | (m.hfp + m.hbp)) & 3) && twinKhz(m) <= (most ? most : kMdpMostKhz) && pixelBytes(m, room) == 4 &&
+        const uint32_t mostKhz = most ? most : kMdpMostKhz;   // what the MDP clock has shown it does not run at; before that, its ceiling
+        if (dense(m)) return (big & 4) && n == 4 && !m.interlaced && !tmdsMaxKhz && !((m.hsync | (m.hfp + m.hbp)) & 3) && twinKhz(m) <= mostKhz && pixelBytes(m, room) == 4 &&
                              denseRate(m, bw) >= 0 && dpDscSink(takes, corrects[0], slicesOf(m), m.pclkKhz);
-        if (two && (!(big & (more(m) ? 2 : 1)) || (most && twinKhz(m) > most) || !halves(m))) return false;
-        if ((m.vrefreshMhz < 59000 || m.vrefreshMhz > 61000) && !(two && m.vrefreshMhz >= 99000 && m.vrefreshMhz <= 101000)) return false;   // 60 Hz; 100 too
+        if (two && (!(big & (more(m) ? 2 : 1)) || twinKhz(m) > mostKhz || !halves(m))) return false;
+        if (!refreshOk(m)) return false;
+        if (!two && mdpKhz(m) > 337000u && mdpKhz(m) > mostKhz) return false;   // a single mixer above the boot rate needs the MDP clock raised
         return !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 5120, tmdsMaxKhz, two ? room / 2 : 32ull << 20);
     }
-    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 4K and 5K are.
-    // out: room for two.
+    // The first is where the display begins: 1080p60, then 1440p60 when it can be shown (the stable fall-back for a faster preferred one), then what the
+    // monitor prefers, or the largest it has if that is too much for us, as 4K and 5K are. The last one is what light() begins with; when 1080p60 itself
+    // is the preference it comes last, after 1440p60. out: room for three.
     unsigned modes(DpTimingMode *out, uint8_t bw, uint8_t n, uint64_t room) const {
-        int fhd = -1, wish = -1, best = -1;
+        int fhd = -1, qhd = -1, wish = -1, best = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
             const DpTimingMode &m = edid.modes[i];
             if (!usable(m, bw, n, room)) continue;
-            if (fhd < 0 && m.hdisplay == 1920 && m.vdisplay == 1080) fhd = static_cast<int>(i);
+            const bool hz60 = m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000;
+            if (fhd < 0 && hz60 && m.hdisplay == 1920 && m.vdisplay == 1080) fhd = static_cast<int>(i);
+            if (qhd < 0 && hz60 && m.hdisplay == 2560 && m.vdisplay == 1440) qhd = static_cast<int>(i);
             if (wish < 0 && m.preferred) wish = static_cast<int>(i);
             if (best < 0 || dpModeScore(m, false) > dpModeScore(edid.modes[best], false)) best = static_cast<int>(i);
         }
-        unsigned count = 0;
-        if (fhd >= 0) out[count++] = edid.modes[fhd];
         if (wish < 0) wish = best;
-        if (wish >= 0 && wish != fhd) out[count++] = edid.modes[wish];
+        unsigned count = 0;
+        if (fhd >= 0 && wish != fhd) out[count++] = edid.modes[fhd];
+        if (qhd >= 0 && qhd != fhd && qhd != wish) out[count++] = edid.modes[qhd];
+        if (wish >= 0) out[count++] = edid.modes[wish];
         return count;
     }
     // With `big` the EDID's timings are all here. Whether that one is the one to take of its size and rate: of those that can be shown the first, and for two
@@ -1147,11 +1163,12 @@ struct Out {
         }
         return best;
     }
-    // And what is more() than that: the one with the most pixels a second.
+    // And what is more() than that: the one with the most pixels a second, in two halves. A single-mixer mode that is more() (2K at 75 Hz) is not what 56
+    // lights in halves, so it is not a candidate here.
     const DpTimingMode *top(uint8_t bw, uint8_t n, uint64_t room) const {
         const auto pixels = [](const DpTimingMode &m) { return static_cast<uint64_t>(m.hdisplay) * m.vdisplay * m.vrefreshMhz; };
         const DpTimingMode *best = nullptr;
-        for (uint32_t i = 0; i < edid.modeCount; ++i) if (more(edid.modes[i]) && chosen(i, bw, n, room) && (!best || pixels(edid.modes[i]) > pixels(*best))) best = &edid.modes[i];
+        for (uint32_t i = 0; i < edid.modeCount; ++i) if (halved(edid.modes[i]) && more(edid.modes[i]) && chosen(i, bw, n, room) && (!best || pixels(edid.modes[i]) > pixels(*best))) best = &edid.modes[i];
         return best;
     }
     int fastest() const { const int i = findDpPllRateIndex(dpcd.maxBwCode); return i < 0 ? 1 : i; }
