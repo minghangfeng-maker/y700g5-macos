@@ -7,6 +7,13 @@
 
 static const int kLimitPresets[4] = { 0, 60, 80, 90 };
 
+NSString *const kBaldurDefaultsSavedBypassCharge = @"BaldurSavedBypassCharge";
+NSString *const kBaldurDefaultsHasSavedBypassCharge = @"BaldurHasSavedBypassCharge";
+NSString *const kBaldurDefaultsSavedChargeLimit = @"BaldurSavedChargeLimit";
+NSString *const kBaldurDefaultsHasSavedChargeLimit = @"BaldurHasSavedChargeLimit";
+NSString *const kBaldurDefaultsSavedPowerProfile = @"BaldurSavedPowerProfile";
+NSString *const kBaldurDefaultsHasSavedPowerProfile = @"BaldurHasSavedPowerProfile";
+
 @implementation BaldurPopoverController {
     BaldurTelemetrySnapshot _snap;
     BOOL _busy;
@@ -380,17 +387,26 @@ static NSStackView *makeHStack(CGFloat spacing) {
         BOOL dpBlocks = (ds.dpSysctlAvailable && !ds.dpHpdHigh);
         BOOL canEnable = (ds.hasBuiltinDisplay && ds.hasExternalDisplay &&
                           ds.displayServicesAvailable && !dpBlocks);
+        BOOL preferExtOnly = [BaldurDisplayMode sharedManager].preferExternalOnlyWhenConnected;
         _extOnlySwitch.enabled = !_busy && canEnable;
         if (!ds.displayServicesAvailable) {
             _extOnlySubLabel.stringValue = @"DisplayServices 背光接口不可用";
         } else if (!ds.hasExternalDisplay) {
-            _extOnlySubLabel.stringValue = @"接入外接显示器后可开启，拔线自动亮回";
+            _extOnlySubLabel.stringValue = preferExtOnly
+                ? @"已记忆：接入外接显示器时自动仅外屏，拔线自动恢复"
+                : @"接入外接显示器后可开启，拔线自动亮回";
         } else if (dpBlocks) {
-            _extOnlySubLabel.stringValue = @"外接 DP 链路无效或 HPD 为 0，暂不可开启";
+            _extOnlySubLabel.stringValue = preferExtOnly
+                ? @"已记忆仅外屏偏好 · 外接 DP 链路无效或 HPD 为 0，暂不可开启"
+                : @"外接 DP 链路无效或 HPD 为 0，暂不可开启";
         } else if (ds.kernelDecoupled && ds.buttonsRescueReady && ds.skyLightAvailable && ds.guardQueueReady) {
-            _extOnlySubLabel.stringValue = @"请求逻辑关闭平板内屏并关闭背光，拔线、超时或重启自动恢复";
+            _extOnlySubLabel.stringValue = preferExtOnly
+                ? @"已记忆仅外屏偏好 · 请求逻辑关闭平板内屏并关闭背光，拔线自动恢复"
+                : @"请求逻辑关闭平板内屏并关闭背光，拔线、超时或重启自动恢复";
         } else {
-            _extOnlySubLabel.stringValue = @"请求镜像熄屏兼容模式并关闭背光，拔线、超时或重启自动恢复";
+            _extOnlySubLabel.stringValue = preferExtOnly
+                ? @"已记忆仅外屏偏好 · 请求镜像熄屏兼容模式并关闭背光，拔线自动恢复"
+                : @"请求镜像熄屏兼容模式并关闭背光，拔线、超时或重启自动恢复";
         }
     }
 
@@ -612,6 +628,7 @@ static NSStackView *makeHStack(CGFloat spacing) {
             [self showMessage:@"" isError:NO];
         }
     } else {
+        mgr.preferExternalOnlyWhenConnected = NO;
         [mgr restoreInternalDisplayWithReason:@"已手动恢复平板内屏"];
     }
     [self refreshDisplayModeUI];
@@ -634,6 +651,9 @@ static NSStackView *makeHStack(CGFloat spacing) {
         if (!success) {
             [strongSelf showMessage:[NSString stringWithFormat:@"设置旁路供电失败: %@", err ?: @"未知错误"] isError:YES];
         } else {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setBool:wantOn forKey:kBaldurDefaultsSavedBypassCharge];
+            [ud setBool:YES forKey:kBaldurDefaultsHasSavedBypassCharge];
             [strongSelf showMessage:@"" isError:NO];
         }
         [strongSelf.delegate popoverDidRequestRefresh];
@@ -654,6 +674,9 @@ static NSStackView *makeHStack(CGFloat spacing) {
         if (!success) {
             [strongSelf showMessage:[NSString stringWithFormat:@"设置充电上限失败: %@", err ?: @"未知错误"] isError:YES];
         } else {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setInteger:target forKey:kBaldurDefaultsSavedChargeLimit];
+            [ud setBool:YES forKey:kBaldurDefaultsHasSavedChargeLimit];
             [strongSelf showMessage:@"" isError:NO];
         }
         [strongSelf.delegate popoverDidRequestRefresh];
@@ -673,6 +696,9 @@ static NSStackView *makeHStack(CGFloat spacing) {
         if (!success) {
             [strongSelf showMessage:[NSString stringWithFormat:@"切换性能模式失败: %@", err ?: @"未知错误"] isError:YES];
         } else {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setInteger:prof forKey:kBaldurDefaultsSavedPowerProfile];
+            [ud setBool:YES forKey:kBaldurDefaultsHasSavedPowerProfile];
             [strongSelf showMessage:@"" isError:NO];
         }
         [strongSelf.delegate popoverDidRequestRefresh];

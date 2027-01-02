@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import "BaldurDisplayMode.h"
 #import "BaldurPopoverController.h"
+#import "BaldurPrivileged.h"
 #import "BaldurTelemetry.h"
 #include <signal.h>
 #include <unistd.h>
@@ -26,6 +27,8 @@ static BaldurControlApp *gAppDelegate = nil;
     BOOL _refreshPending;
     BOOL _popoverOpen;
     BOOL _screenAsleep;
+    BOOL _didRestoreSavedSettings;
+    NSString *_pendingRestoreNotice;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -188,6 +191,79 @@ static BaldurControlApp *gAppDelegate = nil;
     }
     [_popoverController updateWithSnapshot:snap];
     [self syncPopoverContentSize];
+
+    if (!_didRestoreSavedSettings && snap.valid) {
+        _didRestoreSavedSettings = YES;
+        [self restoreSavedSettingsIfNeededWithSnapshot:snap];
+    }
+}
+
+- (void)restoreSavedSettingsIfNeededWithSnapshot:(BaldurTelemetrySnapshot)snap {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+
+    BOOL hasLimit = [ud boolForKey:kBaldurDefaultsHasSavedChargeLimit];
+    int savedLimit = (int)[ud integerForKey:kBaldurDefaultsSavedChargeLimit];
+    BOOL validLimit = (savedLimit == 0 || (savedLimit >= 50 && savedLimit <= 100));
+    BOOL limitMatchesCurrent = (savedLimit == snap.chargeLimit) ||
+                               (savedLimit == 0 && snap.chargeLimit == 100);
+    BOOL needLimit = hasLimit && validLimit && snap.kernelBattSupported && !limitMatchesCurrent;
+
+    BOOL hasBypass = [ud boolForKey:kBaldurDefaultsHasSavedBypassCharge];
+    BOOL savedBypass = [ud boolForKey:kBaldurDefaultsSavedBypassCharge];
+    BOOL needBypass = hasBypass && snap.kernelBattSupported &&
+                      (!savedBypass || snap.percent > 20) &&
+                      (savedBypass != snap.bypassRequested);
+
+    BOOL hasProfile = [ud boolForKey:kBaldurDefaultsHasSavedPowerProfile];
+    int savedProfile = (int)[ud integerForKey:kBaldurDefaultsSavedPowerProfile];
+    BOOL validProfile = (savedProfile >= 0 && savedProfile <= 2);
+    BOOL needProfile = hasProfile && validProfile &&
+                       snap.powerProfileValid && snap.cpuReady &&
+                       (savedProfile != snap.powerProfile);
+
+    __block NSInteger remaining = (needLimit ? 1 : 0) + (needBypass ? 1 : 0) + (needProfile ? 1 : 0);
+    if (remaining == 0) {
+        return;
+    }
+
+    __block BOOL anySucceeded = NO;
+    __block BOOL anyFailed = NO;
+    __weak typeof(self) weakSelf = self;
+    BaldurActionCompletion onOneDone = ^(BOOL success, NSString * _Nullable err) {
+        (void)err;
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (success) {
+            anySucceeded = YES;
+        } else {
+            anyFailed = YES;
+        }
+        remaining--;
+        if (remaining == 0) {
+            if (anyFailed) {
+                NSString *hint = @"已记住上次设置，运行 install.sh --install-sudoers 可开机自动静默恢复";
+                strongSelf->_pendingRestoreNotice = hint;
+                if (strongSelf->_popover.isShown) {
+                    [strongSelf->_popoverController showDisplayModeNotice:hint isError:NO];
+                    [strongSelf syncPopoverContentSize];
+                    strongSelf->_pendingRestoreNotice = nil;
+                }
+            }
+            if (anySucceeded) {
+                [strongSelf refreshTelemetry];
+            }
+        }
+    };
+
+    if (needLimit) {
+        BaldurSetChargeLimitNonInteractiveAsync(savedLimit, onOneDone);
+    }
+    if (needBypass) {
+        BaldurSetBypassChargeNonInteractiveAsync(savedBypass, onOneDone);
+    }
+    if (needProfile) {
+        BaldurSetPowerProfileNonInteractiveAsync(savedProfile, onOneDone);
+    }
 }
 
 - (void)syncPopoverContentSize {
@@ -228,6 +304,10 @@ static BaldurControlApp *gAppDelegate = nil;
     if (!btn) return;
     _popoverOpen = YES;
     [self refreshTelemetry];
+    if (_pendingRestoreNotice.length > 0) {
+        [_popoverController showDisplayModeNotice:_pendingRestoreNotice isError:NO];
+        _pendingRestoreNotice = nil;
+    }
     [self syncPopoverContentSize];
     [_popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     [NSApp activate];
@@ -308,6 +388,7 @@ static BaldurControlApp *gAppDelegate = nil;
 
 - (void)onMenuRestoreInternalDisplay:(id)sender {
     (void)sender;
+    [BaldurDisplayMode sharedManager].preferExternalOnlyWhenConnected = NO;
     [[BaldurDisplayMode sharedManager] restoreInternalDisplayWithReason:@"已通过托盘菜单恢复平板内屏"];
 }
 

@@ -8,6 +8,9 @@
 //       Zero-TCC 0->1 / 1->0 single-finger touch edge observer for double-tap summoning
 //   - External USB/BT Keyboard monitor (UsagePage 0x01 / Usage 0x06):
 //       Excludes our own Virtual HID Keyboard (0x0627:0x0001 / "BALDUR Virtual Keyboard")
+//   - External USB/BT Mouse/Pointer monitor (UsagePage 0x01 / Usage 0x02):
+//       Excludes built-in TouchScreen, Legacy Touch Pointer, Vendor Control, Physical Buttons,
+//       Virtual Keyboard, Built-In devices, and Virtual/SPMI/SPI transports.
 
 #import "BaldurHidBridge.h"
 #import <AppKit/AppKit.h>
@@ -32,11 +35,34 @@ static constexpr uint32_t kTouchReportLen  = 1u + kTouchPayloadLen;         // 4
 static constexpr uint8_t  kTouchFlagTip    = 0x01u;
 static constexpr double   kTouchLogicalMax = 32767.0;
 
+static constexpr uint32_t kTouchLegacyPtrVendorId  = 0x1af4u;
+static constexpr uint32_t kTouchLegacyPtrProductId = 0x5054u;
+static constexpr uint32_t kPhysButtonsVendorId     = 0x17efu;
+static constexpr uint32_t kPhysButtonsProductId    = 0xb002u;
+
 static BOOL readIntProperty(IOHIDDeviceRef dev, CFStringRef key, int *outVal) {
     if (!dev || !outVal) return NO;
     CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
     if (!ref || CFGetTypeID(ref) != CFNumberGetTypeID()) return NO;
     return CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, outVal) ? YES : NO;
+}
+
+static BOOL readBoolProperty(IOHIDDeviceRef dev, CFStringRef key, BOOL *outVal) {
+    if (!dev || !outVal) return NO;
+    CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
+    if (!ref) return NO;
+    if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+        *outVal = CFBooleanGetValue((CFBooleanRef)ref) ? YES : NO;
+        return YES;
+    }
+    if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+        int v = 0;
+        if (CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, &v)) {
+            *outVal = (v != 0) ? YES : NO;
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL isValidControlDevice(IOHIDDeviceRef dev) {
@@ -88,6 +114,47 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     return NO;
 }
 
+static BOOL isSelfOrBuiltinPointerDevice(IOHIDDeviceRef dev) {
+    if (!dev) return YES;
+    int vid = 0, pid = 0;
+    BOOL hasVid = readIntProperty(dev, CFSTR(kIOHIDVendorIDKey), &vid);
+    BOOL hasPid = readIntProperty(dev, CFSTR(kIOHIDProductIDKey), &pid);
+    if (hasVid && hasPid) {
+        uint32_t uvid = (uint32_t)vid;
+        uint32_t upid = (uint32_t)pid;
+        // Virtual keyboard (0x0627:0x0001)
+        if (uvid == baldur_kbd::kKbdVendorId && upid == baldur_kbd::kKbdProductId) return YES;
+        // Built-in TouchScreen (0x1af4:0x5453)
+        if (uvid == baldur_kbd::kTouchVendorId && upid == baldur_kbd::kTouchProductId) return YES;
+        // Built-in Legacy Touch Pointer (0x1af4:0x5054)
+        if (uvid == kTouchLegacyPtrVendorId && upid == kTouchLegacyPtrProductId) return YES;
+        // Vendor Control HID (0x1af4:0x544b)
+        if (uvid == baldur_kbd::kCtrlVendorId && upid == baldur_kbd::kCtrlProductId) return YES;
+        // Physical buttons (0x17ef:0xb002)
+        if (uvid == kPhysButtonsVendorId && upid == kPhysButtonsProductId) return YES;
+    }
+    CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
+    if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
+        if (CFStringCompare((CFStringRef)prodRef, CFSTR("BALDUR Virtual Keyboard"), kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+            return YES;
+        }
+    }
+    BOOL builtIn = NO;
+    if (readBoolProperty(dev, CFSTR(kIOHIDBuiltInKey), &builtIn) && builtIn) {
+        return YES;
+    }
+    CFTypeRef transportRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey));
+    if (transportRef && CFGetTypeID(transportRef) == CFStringGetTypeID()) {
+        CFStringRef tr = (CFStringRef)transportRef;
+        if (CFStringCompare(tr, CFSTR("Virtual"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+            CFStringCompare(tr, CFSTR("SPMI"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
+            CFStringCompare(tr, CFSTR("SPI"), kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @interface BaldurHidBridge ()
 - (void)notifyStateChanged;
 - (void)setupControlHidManager;
@@ -99,6 +166,8 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length;
 - (void)setupExternalKeyboardMonitor;
 - (void)handleExternalKeyboardDevice:(IOHIDDeviceRef)dev added:(BOOL)added;
+- (void)setupExternalMouseMonitor;
+- (void)handleExternalMouseDevice:(IOHIDDeviceRef)dev added:(BOOL)added;
 @end
 
 @implementation BaldurHidBridge {
@@ -112,6 +181,8 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
     double                   _lastTouchNormY;
     IOHIDManagerRef          _extKbdMgr;
     NSMutableSet<NSValue *> *_extKbdSet;
+    IOHIDManagerRef          _extMouseMgr;
+    NSMutableSet<NSValue *> *_extMouseSet;
     NSTimer                 *_reconnectTimer;
     dispatch_queue_t         _hidIoQueue;
 
@@ -124,6 +195,7 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
 
     BOOL                     _hidConnected;
     BOOL                     _hasExternalHardwareKeyboard;
+    BOOL                     _hasExternalHardwareMouse;
     int32_t                  _displayRotDeg;
     BOOL                     _started;
 }
@@ -156,6 +228,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self handleExternalKeyboardDevice:dev added:NO];
 }
 
+static void onExtMouseMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender;
+    BaldurHidBridge *self = (__bridge BaldurHidBridge *)ctx;
+    if (!self || isSelfOrBuiltinPointerDevice(dev)) return;
+    [self handleExternalMouseDevice:dev added:YES];
+}
+
+static void onExtMouseRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender;
+    BaldurHidBridge *self = (__bridge BaldurHidBridge *)ctx;
+    if (!self) return;
+    [self handleExternalMouseDevice:dev added:NO];
+}
+
 static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                                 IOHIDReportType type, uint32_t reportID,
                                 uint8_t *report, CFIndex length) {
@@ -177,6 +263,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _hidIoQueue = dispatch_queue_create("org.baldur.keyboard.hidio", hiAttr);
         _extKbdSet = [NSMutableSet set];
+        _extMouseSet = [NSMutableSet set];
         _displayRotDeg = readCurrentDisplayRotationDeg();
     }
     return self;
@@ -198,6 +285,14 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     return _hasExternalHardwareKeyboard;
 }
 
+- (BOOL)hasExternalHardwareMouse {
+    return _hasExternalHardwareMouse;
+}
+
+- (BOOL)hasExternalPointerOrKeyboard {
+    return _hasExternalHardwareKeyboard || _hasExternalHardwareMouse;
+}
+
 - (int32_t)displayRotationDeg {
     return _displayRotDeg;
 }
@@ -215,6 +310,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     [self setupControlHidManager];
     [self setupTouchEdgeObserver];
     [self setupExternalKeyboardMonitor];
+    [self setupExternalMouseMonitor];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onScreenParametersChanged:)
@@ -241,7 +337,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 }
 
 - (void)stop {
-    if (!_started && !_hidMgr && !_touchMgr && !_extKbdMgr && !_ctrlDev) return;
+    if (!_started && !_hidMgr && !_touchMgr && !_extKbdMgr && !_extMouseMgr && !_ctrlDev) return;
     _started = NO;
 
     [_reconnectTimer invalidate];
@@ -274,6 +370,17 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     }
     [_extKbdSet removeAllObjects];
     _hasExternalHardwareKeyboard = NO;
+
+    if (_extMouseMgr) {
+        IOHIDManagerRegisterDeviceMatchingCallback(_extMouseMgr, NULL, NULL);
+        IOHIDManagerRegisterDeviceRemovalCallback(_extMouseMgr, NULL, NULL);
+        IOHIDManagerUnscheduleFromRunLoop(_extMouseMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDManagerClose(_extMouseMgr, kIOHIDOptionsTypeNone);
+        CFRelease(_extMouseMgr);
+        _extMouseMgr = NULL;
+    }
+    [_extMouseSet removeAllObjects];
+    _hasExternalHardwareMouse = NO;
 
     if (_touchMgr) {
         IOHIDManagerRegisterInputReportCallback(_touchMgr, NULL, NULL);
@@ -594,6 +701,64 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         _hasExternalHardwareKeyboard = nowHas;
         void (^cb)(BOOL) = self.onExternalKeyboardChanged;
         if (cb) cb(nowHas);
+        void (^inputCb)(BOOL, BOOL) = self.onExternalInputDeviceChanged;
+        if (inputCb) inputCb(_hasExternalHardwareKeyboard, _hasExternalHardwareMouse);
+        [self notifyStateChanged];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// External Physical Mouse / Trackpad Monitor (UsagePage 0x01 / Usage 0x02)
+// Excludes built-in touch, pointer, buttons, virtual keyboard, and virtual/SPI/SPMI.
+// -----------------------------------------------------------------------------
+- (void)setupExternalMouseMonitor {
+    _extMouseMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!_extMouseMgr) return;
+    NSDictionary *match = @{
+        @(kIOHIDDeviceUsagePageKey): @(0x01), // Generic Desktop
+        @(kIOHIDDeviceUsageKey):     @(0x02), // Mouse
+    };
+    IOHIDManagerSetDeviceMatching(_extMouseMgr, (__bridge CFDictionaryRef)match);
+    IOHIDManagerRegisterDeviceMatchingCallback(_extMouseMgr, onExtMouseMatched, (__bridge void *)self);
+    IOHIDManagerRegisterDeviceRemovalCallback(_extMouseMgr, onExtMouseRemoved, (__bridge void *)self);
+    IOHIDManagerScheduleWithRunLoop(_extMouseMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOReturn openRC = IOHIDManagerOpen(_extMouseMgr, kIOHIDOptionsTypeNone);
+    if (openRC != kIOReturnSuccess) {
+        IOHIDManagerRegisterDeviceMatchingCallback(_extMouseMgr, NULL, NULL);
+        IOHIDManagerRegisterDeviceRemovalCallback(_extMouseMgr, NULL, NULL);
+        IOHIDManagerUnscheduleFromRunLoop(_extMouseMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        CFRelease(_extMouseMgr);
+        _extMouseMgr = NULL;
+        _hasExternalHardwareMouse = NO;
+        return;
+    }
+
+    CFSetRef devs = IOHIDManagerCopyDevices(_extMouseMgr);
+    if (devs) {
+        CFIndex cnt = CFSetGetCount(devs);
+        if (cnt > 0) {
+            std::vector<IOHIDDeviceRef> arr((size_t)cnt, NULL);
+            CFSetGetValues(devs, (const void **)arr.data());
+            for (IOHIDDeviceRef d : arr) {
+                if (d && !isSelfOrBuiltinPointerDevice(d)) {
+                    [_extMouseSet addObject:[NSValue valueWithPointer:d]];
+                }
+            }
+        }
+        CFRelease(devs);
+    }
+    _hasExternalHardwareMouse = (_extMouseSet.count > 0);
+}
+
+- (void)handleExternalMouseDevice:(IOHIDDeviceRef)dev added:(BOOL)added {
+    NSValue *key = [NSValue valueWithPointer:dev];
+    if (added) [_extMouseSet addObject:key];
+    else       [_extMouseSet removeObject:key];
+    BOOL nowHas = (_extMouseSet.count > 0);
+    if (nowHas != _hasExternalHardwareMouse) {
+        _hasExternalHardwareMouse = nowHas;
+        void (^inputCb)(BOOL, BOOL) = self.onExternalInputDeviceChanged;
+        if (inputCb) inputCb(_hasExternalHardwareKeyboard, _hasExternalHardwareMouse);
         [self notifyStateChanged];
     }
 }

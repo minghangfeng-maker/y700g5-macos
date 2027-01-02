@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur) Root Power-Button Sleep Daemon.
 //
-// Listens to "Baldur Buttons" Consumer Control Power (UsagePage 0x0C, Usage 0x30)
-// via IOHIDManager in the system root LaunchDaemon context so short power-button
-// presses trigger real IOPMSleepSystem() (platform-sleep=1 s2idle + DT2W) on BOTH
-// the Desktop and the Lock Screen, while preserving wake presses and >= 1.5s
-// emergency display/touch rescue holds.
+// Listens to "Baldur Buttons" power button usage — both the vendor-defined
+// power usage (UsagePage 0xFF00, Usage 0x30) and legacy Consumer Control Power
+// (UsagePage 0x0C, Usage 0x30) — via IOHIDManager in the system root
+// LaunchDaemon context so short power-button presses trigger real
+// IOPMSleepSystem() (platform-sleep=1 s2idle + DT2W) on BOTH the Desktop and
+// the Lock Screen, while preserving wake presses and >= 1.5s emergency
+// display/touch rescue holds.
 //
 // M17.1 wake-press handling:
 //   When the panel/DPU is dark at press time (the 1-2 s sleep-entry window,
@@ -45,11 +47,15 @@
 
 static const int kBaldurButtonsVid = 6127;   /* 0x17EF */
 static const int kBaldurButtonsPid = 45058;  /* 0xB002 */
+static const uint32_t kBaldurVendorUsagePage  = 0xFF00u;
+static const uint32_t kBaldurVendorPowerUsage = 0x30u;
 
 static const uint64_t kMaxShortPressMs    = 1300ULL;
 static const uint64_t kWakeGraceNs        = 2000000000ULL;  /* 2.0 s */
 static const uint64_t kDisplayOnGraceNs   = 1500000000ULL;  /* 1.5 s */
 static const uint64_t kSleepDebounceNs    = 2500000000ULL;  /* 2.5 s */
+static const CFTimeInterval kWakeAssertionTimeoutSec     = 4.0;
+static const CFTimeInterval kWakeAssertionDisplayOnSec   = 0.5;
 
 #define kBaldurWakeActivityName "baldur power key wake"
 
@@ -79,12 +85,63 @@ static bool gDownWakePress = false;
 static bool gDownOriginatingSleep = false;
 static bool gDownDeclaredActivity = false;
 
-/* Tracked as documented by IOPMAssertionDeclareUserActivity(): pass the ID
- * returned by the previous call so repeated presses report continuous activity. */
+/* Active UserIsActive assertion ID declared on wake presses; always released on
+ * display-on, sleep/wake completion, or a 4.0 s safety timer so it never lingers. */
 static IOPMAssertionID gWakeAssertionId = 0;
+static CFRunLoopTimerRef gWakeReleaseTimer = NULL;
 
 static uint64_t nowNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void cancelWakeReleaseTimer(void) {
+    if (gWakeReleaseTimer != NULL) {
+        CFRunLoopTimerInvalidate(gWakeReleaseTimer);
+        CFRelease(gWakeReleaseTimer);
+        gWakeReleaseTimer = NULL;
+    }
+}
+
+static void releasePowerKeyWakeAssertion(const char *reason) {
+    cancelWakeReleaseTimer();
+    if (gWakeAssertionId != 0) {
+        const IOPMAssertionID aid = gWakeAssertionId;
+        gWakeAssertionId = 0;
+        const IOReturn rc = IOPMAssertionRelease(aid);
+        fprintf(stderr,
+                "[baldur-powerbuttond] released wake assertion aid=%u (%s) rc=0x%x\n",
+                (unsigned)aid, reason ? reason : "unknown", (unsigned)rc);
+        fflush(stderr);
+    }
+}
+
+static void wakeReleaseTimeoutCallback(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    releasePowerKeyWakeAssertion("timeout");
+}
+
+static void wakeReleaseDisplayOnCallback(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    releasePowerKeyWakeAssertion("display-has-powered-on");
+}
+
+static void armWakeReleaseTimer(CFTimeInterval delaySec,
+                                CFRunLoopTimerCallBack callback) {
+    cancelWakeReleaseTimer();
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault,
+        CFAbsoluteTimeGetCurrent() + delaySec,
+        0.0,
+        0,
+        0,
+        callback,
+        NULL);
+    if (timer != NULL) {
+        gWakeReleaseTimer = timer;
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
+    }
 }
 
 static bool queryDpuPowered(void) {
@@ -112,13 +169,19 @@ static uint64_t querySleepEntries(void) {
 }
 
 /* Ask powerd to power the display on / promote DarkWake to FullWake and reset
- * the wake/sleep debounce so the release of this same press cannot sleep. */
+ * the wake/sleep debounce so the release of this same press cannot sleep.
+ * Release any prior assertion first so every wake press gets a clean fresh
+ * trigger, and arm a 4.0 s one-shot timer so the assertion can never linger. */
 static IOReturn declarePowerKeyWake(uint64_t now) {
-    IOPMAssertionID aid = gWakeAssertionId;
+    if (gWakeAssertionId != 0) {
+        releasePowerKeyWakeAssertion("re-declare");
+    }
+    IOPMAssertionID aid = 0;
     const IOReturn rc = IOPMAssertionDeclareUserActivity(
         CFSTR(kBaldurWakeActivityName), kIOPMUserActiveLocal, &aid);
-    if (rc == kIOReturnSuccess) {
+    if (rc == kIOReturnSuccess && aid != 0) {
         gWakeAssertionId = aid;
+        armWakeReleaseTimer(kWakeAssertionTimeoutSec, wakeReleaseTimeoutCallback);
     }
     gLastWakeNs = now;
     gLastSleepReqNs = now;
@@ -134,6 +197,7 @@ static void systemPowerCallback(void *refcon, io_service_t service,
         IOAllowPowerChange(gRootPort, (long)msgArg);
         break;
     case kIOMessageSystemWillSleep:
+        releasePowerKeyWakeAssertion("system-will-sleep");
         gSystemSleeping = true;
         gSleepEntryAbs = mach_absolute_time();
         gDownNs = 0;
@@ -143,7 +207,16 @@ static void systemPowerCallback(void *refcon, io_service_t service,
         IOAllowPowerChange(gRootPort, (long)msgArg);
         break;
     case kIOMessageSystemWillNotSleep:
+        gSystemSleeping = false;
+        gLastWakeNs = nowNs();
+        gLastWakeAbs = mach_absolute_time();
+        gDownNs = 0;
+        gDownWakePress = false;
+        gDownOriginatingSleep = false;
+        gDownDeclaredActivity = false;
+        break;
     case kIOMessageSystemHasPoweredOn:
+        releasePowerKeyWakeAssertion("system-has-powered-on");
         gSystemSleeping = false;
         gLastWakeNs = nowNs();
         gLastWakeAbs = mach_absolute_time();
@@ -175,6 +248,12 @@ static void displayPowerCallback(void *refcon, io_service_t service,
     } else if (msgType == kIOMessageDeviceHasPoweredOn) {
         gDisplayAwake = true;
         gLastDisplayOnNs = nowNs();
+        if (gWakeAssertionId != 0) {
+            /* Give loginwindow 0.5 s after display power-on to observe user
+             * activity, then release the wake assertion cleanly. */
+            armWakeReleaseTimer(kWakeAssertionDisplayOnSec,
+                                wakeReleaseDisplayOnCallback);
+        }
     }
 }
 
@@ -189,7 +268,11 @@ static void hidInputCallback(void *context, IOReturn result, void *sender,
 
     const uint32_t page = IOHIDElementGetUsagePage(elem);
     const uint32_t usage = IOHIDElementGetUsage(elem);
-    if (page != kHIDPage_Consumer || usage != kHIDUsage_Csmr_Power) {
+    const bool isVendorPower =
+        (page == kBaldurVendorUsagePage && usage == kBaldurVendorPowerUsage);
+    const bool isLegacyConsumerPower =
+        (page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_Power);
+    if (!isVendorPower && !isLegacyConsumerPower) {
         return;
     }
 

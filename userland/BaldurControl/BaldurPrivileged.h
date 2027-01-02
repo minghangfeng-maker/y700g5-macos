@@ -12,4 +12,11 @@ void BaldurSetBypassChargeAsync(BOOL enabled, BaldurActionCompletion completion)
 void BaldurSetPowerProfileAsync(int profile, BaldurActionCompletion completion);
 void BaldurSwitchToAndroidAsync(BaldurActionCompletion completion);
 
+// Strictly non-interactive variants (sudo -n only; never invoke osascript admin prompt).
+// Safe for boot-time preference restore and display-mode hardware backlight cutoff.
+BOOL BaldurSetInternalBacklightOffSyncNonInteractive(BOOL off);
+void BaldurSetChargeLimitNonInteractiveAsync(int limitPercent, BaldurActionCompletion completion);
+void BaldurSetBypassChargeNonInteractiveAsync(BOOL enabled, BaldurActionCompletion completion);
+void BaldurSetPowerProfileNonInteractiveAsync(int profile, BaldurActionCompletion completion);
+
 NS_ASSUME_NONNULL_END

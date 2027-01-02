@@ -32,14 +32,20 @@
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
+
+SYSCTL_DECL(_kern);
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void baldur_backlight_static_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 void baldur_backlight_probe(void);
 void baldur_backlight_sleep(bool dark);
+bool baldur_backlight_power(bool on);
 bool baldur_backlight_is_dark(void);
 bool baldur_backlight_is_hw_off(void);
 void baldur_backlight_ensure_lit(void);
@@ -47,6 +53,7 @@ uint32_t baldur_backlight_rescue_gen(void);
 bool baldur_backlight_power_for_rescue_gen(bool on, uint32_t expectedRescueGen);
 void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
                            uint32_t *outWrites, uint32_t *outErrs);
+bool baldur_ext_display_active(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -105,7 +112,76 @@ volatile uint64_t gPowerReq = 0;
 volatile uint32_t gRescueGen = 0;
 volatile uint32_t gRescuePending = 0;
 volatile uint32_t gRescueFloorPowerGen = 0;
+volatile uint32_t gExtOnlyBacklightOff = 0u;
 IOTimerEventSource *gReqTimer = nullptr;
+bool gBacklightSysctlReg = false;
+struct sysctl_oid gInternalBacklightOffOid;
+
+static int internalBacklightOffSysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2,
+                                             struct sysctl_req *req) {
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int cur = (int)__atomic_load_n(&gExtOnlyBacklightOff, __ATOMIC_ACQUIRE);
+    const int outErr = SYSCTL_OUT(req, &cur, sizeof(cur));
+    if (outErr || !req->newptr) {
+        return outErr;
+    }
+    if (!kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    if (req->newlen != sizeof(int)) {
+        return EINVAL;
+    }
+    int next = 0;
+    const int inErr = SYSCTL_IN(req, &next, sizeof(next));
+    if (inErr) {
+        return inErr;
+    }
+    if (next != 0 && next != 1) {
+        return EINVAL;
+    }
+    if (__atomic_load_n(&gStage, __ATOMIC_ACQUIRE) < 2) {
+        return ENXIO;
+    }
+    if (next == 1) {
+        if (!baldur_ext_display_active || !baldur_ext_display_active()) {
+            printf("BALDUR Backlight: refused kern.baldur_internal_backlight_off=1 (no active ext display)\n");
+            return ENODEV;
+        }
+        const uint32_t prev = __atomic_exchange_n(&gExtOnlyBacklightOff, 1u, __ATOMIC_ACQ_REL);
+        if (prev == 0u || __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u) {
+            if (!baldur_backlight_power(false)) {
+                __atomic_store_n(&gExtOnlyBacklightOff, 0u, __ATOMIC_RELEASE);
+                return ENXIO;
+            }
+            printf("BALDUR Backlight: kern.baldur_internal_backlight_off %u -> 1 (AW99706A cutoff)\n", prev);
+        }
+    } else {
+        const uint32_t prev = __atomic_exchange_n(&gExtOnlyBacklightOff, 0u, __ATOMIC_ACQ_REL);
+        if (prev == 1u) {
+            (void)baldur_backlight_power(true);
+            printf("BALDUR Backlight: kern.baldur_internal_backlight_off 1 -> 0 (restored)\n");
+        }
+    }
+    return 0;
+}
+
+void registerBacklightSysctl() {
+    if (gBacklightSysctlReg) return;
+    gInternalBacklightOffOid.oid_parent = &sysctl__kern_children;
+    gInternalBacklightOffOid.oid_number = OID_AUTO;
+    gInternalBacklightOffOid.oid_kind =
+        static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gInternalBacklightOffOid.oid_name = "baldur_internal_backlight_off";
+    gInternalBacklightOffOid.oid_handler = internalBacklightOffSysctlHandler;
+    gInternalBacklightOffOid.oid_fmt = "I";
+    gInternalBacklightOffOid.oid_descr =
+        "Cut internal AW99706A backlight in external-only mode (0=normal, 1=off)";
+    gInternalBacklightOffOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gInternalBacklightOffOid);
+    gBacklightSysctlReg = true;
+}
 
 constexpr uint32_t kRescueGenMask30 = 0x3fffffffu;
 
@@ -537,6 +613,10 @@ class BaldurBacklight : public IOService {
             }
             return;
         }
+        if (__atomic_load_n(&gExtOnlyBacklightOff, __ATOMIC_ACQUIRE) != 0u &&
+            (!baldur_ext_display_active || !baldur_ext_display_active())) {
+            __atomic_store_n(&gExtOnlyBacklightOff, 0u, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
         displayOn = true;
         __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
@@ -858,6 +938,7 @@ extern "C" bool baldur_backlight_is_hw_off(void) {
 }
 
 extern "C" void baldur_backlight_ensure_lit(void) {
+    __atomic_store_n(&gExtOnlyBacklightOff, 0u, __ATOMIC_RELEASE);
     if (!gTlmmVa || !gBusLock) return;
     __atomic_store_n(&gHwConfirmedOff, 0u, __ATOMIC_RELEASE);
     IOTimerEventSource *timer = __atomic_load_n(&gReqTimer, __ATOMIC_ACQUIRE);
@@ -924,6 +1005,8 @@ extern "C" void baldur_backlight_diag(int32_t *outStage, uint32_t *outLevel,
 extern "C" void baldur_backlight_probe(void) {
     static volatile uint32_t gStarted = 0;
     if (__atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
+
+    registerBacklightSysctl();
 
     unsigned enabled = 1u;
     (void)PE_parse_boot_argn("baldur-backlight", &enabled, sizeof(enabled));

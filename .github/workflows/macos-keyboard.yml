@@ -1,6 +1,13 @@
 name: Baldur Touch Keyboard (arm64)
 
 on:
+  push:
+    branches:
+      - main
+      - 'feat/*'
+    paths:
+      - userland/BaldurKeyboard/**
+      - .github/workflows/macos-keyboard.yml
   workflow_dispatch:
     inputs:
       runner:
@@ -115,7 +122,20 @@ jobs:
           otool -L "${APP}/Contents/MacOS/BaldurKeyboard"
           otool -L out/baldur-kbd-inject
 
-          tar -czf out/baldur-keyboard-arm64.tar.gz -C out BaldurKeyboard.app baldur-kbd-inject
+          cp userland/BaldurKeyboard/install.sh \
+             userland/BaldurKeyboard/org.baldur.keyboard.plist \
+             userland/BaldurKeyboard/org.baldur.keyboard.loginwindow.plist \
+             out/
+          chmod 0755 out/install.sh
+          chmod 0644 out/org.baldur.keyboard.plist out/org.baldur.keyboard.loginwindow.plist
+          plutil -lint out/org.baldur.keyboard.plist out/org.baldur.keyboard.loginwindow.plist
+
+          tar -czf out/baldur-keyboard-arm64.tar.gz -C out \
+            BaldurKeyboard.app \
+            baldur-kbd-inject \
+            install.sh \
+            org.baldur.keyboard.plist \
+            org.baldur.keyboard.loginwindow.plist
           shasum -a 256 out/baldur-keyboard-arm64.tar.gz
 
       - name: Upload BaldurKeyboard artifact

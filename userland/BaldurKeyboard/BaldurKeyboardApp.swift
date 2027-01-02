@@ -40,11 +40,14 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keyboard.onVisibilityChanged = { [weak self] _ in
             self?.updateStatusIcon()
         }
-        focusMonitor.onScreenLockedDetected = { [weak self] in
-            self?.keyboard.handleSessionLockChanged(locked: true)
-        }
-        focusMonitor.onSessionLockStateChanged = { [weak self] locked in
-            self?.keyboard.handleSessionLockChanged(locked: locked)
+        focusMonitor.onSessionStateChanged = { [weak self] state in
+            guard let self else { return }
+            if baldurIsLoginWindowMode && state == .unlocked {
+                baldurKbdPerfLog("[baldur-kbd] loginwindow session unlocked; terminating cleanly for Aqua agent")
+                NSApp.terminate(nil)
+                return
+            }
+            self.keyboard.handleSessionLockChanged(state: state)
         }
 
         bridge.onStateChanged = { [weak self] in
@@ -52,9 +55,9 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.updateStatusIcon()
             }
         }
-        bridge.onExternalKeyboardChanged = { [weak self] connected in
+        bridge.onExternalInputDeviceChanged = { [weak self] hasKeyboard, hasMouse in
             Task { @MainActor [weak self] in
-                self?.keyboard.notifyExternalKeyboardChanged(connected)
+                self?.keyboard.notifyExternalInputDeviceChanged(hasKeyboard: hasKeyboard, hasMouse: hasMouse)
                 self?.updateStatusIcon()
             }
         }
@@ -68,15 +71,17 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keyboard.start()
         focusMonitor.start()
 
-        setupMenuBar()
+        if !baldurIsLoginWindowMode {
+            setupMenuBar()
+        }
         installSignalHandlers()
 
-        if !AXIsProcessTrusted() {
+        if !baldurIsLoginWindowMode && !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
         }
 
-        baldurKbdPerfLog("[baldur-kbd] started hidConnected=\(bridge.hidConnected ? 1 : 0) trusted=\(AXIsProcessTrusted() ? 1 : 0) extKbd=\(bridge.hasExternalHardwareKeyboard ? 1 : 0)")
+        baldurKbdPerfLog("[baldur-kbd] started hidConnected=\(bridge.hidConnected ? 1 : 0) trusted=\(AXIsProcessTrusted() ? 1 : 0) extKbd=\(bridge.hasExternalHardwareKeyboard ? 1 : 0) extMouse=\(bridge.hasExternalHardwareMouse ? 1 : 0) loginWindow=\(baldurIsLoginWindowMode ? 1 : 0)")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -202,7 +207,7 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dblItem.state = keyboard.doubleTapToShowEnabled ? .on : .off
         menu.addItem(dblItem)
 
-        let extItem = NSMenuItem(title: "外接硬件键盘时自动隐藏", action: #selector(toggleExternalSilenceAction), keyEquivalent: "")
+        let extItem = NSMenuItem(title: "外接键鼠时自动隐藏", action: #selector(toggleExternalSilenceAction), keyEquivalent: "")
         extItem.target = self
         extItem.state = keyboard.silenceOnExternalKeyboard ? .on : .off
         menu.addItem(extItem)
@@ -241,6 +246,11 @@ final class BaldurAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let extStatusItem = NSMenuItem(title: "已检测到外接硬件键盘", action: nil, keyEquivalent: "")
             extStatusItem.isEnabled = false
             menu.addItem(extStatusItem)
+        }
+        if bridge.hasExternalHardwareMouse {
+            let extMouseItem = NSMenuItem(title: "已检测到外接鼠标", action: nil, keyEquivalent: "")
+            extMouseItem.isEnabled = false
+            menu.addItem(extMouseItem)
         }
 
         menu.addItem(.separator())

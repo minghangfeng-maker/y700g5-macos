@@ -312,7 +312,7 @@ final class BaldurMultiTouchKeyView: NSView {
     #endif
 
     private var isSensitivePasswordContext: Bool {
-        inputContextKind == .password || IsSecureEventInputEnabled()
+        inputContextKind == .password || IsSecureEventInputEnabled() || isSessionLockedOrOffConsole()
     }
 
     private func syncEngineFlags() {
@@ -518,7 +518,7 @@ final class BaldurMultiTouchKeyView: NSView {
     /// never silently drop input without permission.
     @discardableResult
     func sendLiteralText(_ text: String, updateContext: Bool = true) -> Bool {
-        guard !text.isEmpty, !isSessionLockedOrOffConsole() else { return false }
+        guard !text.isEmpty, !isSessionOffConsole() else { return false }
         let isPw = isSensitivePasswordContext
         if stateMachine.isPasswordField != isPw {
             stateMachine.isPasswordField = isPw
@@ -535,7 +535,7 @@ final class BaldurMultiTouchKeyView: NSView {
             }
             return true
         }
-        guard AXIsProcessTrusted(), CGEventSource(stateID: .hidSystemState) != nil else {
+        guard !isSessionLockedOrOffConsole(), AXIsProcessTrusted(), CGEventSource(stateID: .hidSystemState) != nil else {
             return false
         }
         delegate?.keyboardViewDidTypeUnicodeText(text)
@@ -892,7 +892,7 @@ final class BaldurMultiTouchKeyView: NSView {
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
-        if isSessionLockedOrOffConsole() {
+        if isSessionOffConsole() {
             resetAllInputState(sendClear: true)
             return
         }
@@ -1652,7 +1652,7 @@ final class BaldurMultiTouchKeyView: NSView {
     }
 
     private func emitComposedReport() {
-        if isSessionLockedOrOffConsole() {
+        if isSessionOffConsole() {
             resetAllInputState(sendClear: true)
             return
         }
@@ -1683,7 +1683,7 @@ final class BaldurMultiTouchKeyView: NSView {
     /// or transient disconnect). Clears dedup cache so the live state is re-synchronized.
     func handleAsyncDeliveryFailure() {
         lastSentReport = nil
-        guard !isSessionLockedOrOffConsole() else {
+        guard !isSessionOffConsole() else {
             resetAllInputState(sendClear: true)
             return
         }
@@ -1698,7 +1698,7 @@ final class BaldurMultiTouchKeyView: NSView {
     /// Invoked on main thread when the control HID device (re)connects.
     func handleControlReconnected() {
         lastSentReport = nil
-        guard !isSessionLockedOrOffConsole() else { return }
+        guard !isSessionOffConsole() else { return }
         let rep = hidComposer.effectiveReport()
         if rep.mods != 0 || !rep.keys.isEmpty {
             emitComposedReport()
@@ -1706,7 +1706,7 @@ final class BaldurMultiTouchKeyView: NSView {
     }
 
     private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, completion: (() -> Void)? = nil) {
-        guard !isSessionLockedOrOffConsole() else { return }
+        guard !isSessionOffConsole() else { return }
         if isCursorStep {
             let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
             if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
@@ -1753,7 +1753,7 @@ final class BaldurMultiTouchKeyView: NSView {
         watchdogHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if isSessionLockedOrOffConsole() {
+                if isSessionOffConsole() {
                     self.resetAllInputState(sendClear: true)
                     return
                 }

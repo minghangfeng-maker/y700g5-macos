@@ -67,6 +67,7 @@ typedef void (^BaldurDisplayModeChangeBlock)(BaldurDisplayModeSnapshot snapshot,
 @property (nonatomic, readonly) BaldurDisplayModeEngine activeEngine;
 @property (nonatomic, readonly) BOOL isExternalOnlyActive;
 @property (nonatomic, readonly, nullable) dispatch_queue_t guardQueue;
+@property (nonatomic, assign) BOOL preferExternalOnlyWhenConnected;
 
 // Call once at application launch. Registers the display reconfiguration
 // callback (dispatched directly to _guardQueue) and performs L4 crash/orphan
@@ -84,7 +85,10 @@ typedef void (^BaldurDisplayModeChangeBlock)(BaldurDisplayModeSnapshot snapshot,
 // Enters external-only mode: prefers Route A (SkyLight logical disable) when
 // M13.8 kernel decoupling, _guardQueue, and both SkyLight symbols are available,
 // falling back to Route C2 (session-scoped mirror + WLED cutoff), pre-arming
-// monotonic 15s timeout and 1s watchdog on _guardQueue before showing the panel.
+// monotonic 15s timeout (when requireConfirm is YES) and 1s watchdog on
+// _guardQueue before showing the panel.
+- (BOOL)enableExternalOnlyModeWithConfirm:(BOOL)requireConfirm
+                                    error:(NSString * _Nullable * _Nullable)errorOut;
 - (BOOL)enableExternalOnlyModeWithError:(NSString * _Nullable * _Nullable)errorOut;
 
 // Restores the built-in display topology and backlight on _guardQueue, verifies

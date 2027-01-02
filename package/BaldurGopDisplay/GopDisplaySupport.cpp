@@ -666,6 +666,7 @@ extern "C" bool wuji_extdisp_plugged(void);
 extern "C" bool wuji_extdisp_mode_switching(void);
 extern "C" void wuji_extdisp_clear_mode_switch(void);
 extern "C" void baldur_dpu_power(bool on);
+extern "C" void native_legacy_power_transition(bool on);
 extern "C" int wuji_dpout_quiesce(uint32_t ms);
 extern "C" void wuji_dpout_resume(void) __attribute__((weak_import));
 
@@ -756,6 +757,7 @@ void pmCoordinatorWorker(void *, wait_result_t)
 
         if (modeSwitchExpiredWithoutPlug && !gPm.internalOn && wuji_sleep_holds() == 0) {
             IOLockUnlock(lock);
+            native_legacy_power_transition(true);
             if (baldur_touch_force_enable) {
                 baldur_touch_force_enable();
             }
@@ -1003,6 +1005,9 @@ extern "C" void baldur_on_extdisp_gone(void)
     }
 
     printf("BALDUR ExtDisplay: gone -> L5 failsafe (internalOn=%u)\n", internalOn ? 1u : 0u);
+    if (!internalOn) {
+        native_legacy_power_transition(true);
+    }
     if (baldur_touch_force_enable) {
         baldur_touch_force_enable();
     }

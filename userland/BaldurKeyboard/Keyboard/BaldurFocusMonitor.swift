@@ -11,23 +11,52 @@ import Carbon
 import Foundation
 import QuartzCore
 
-/// Unified lock screen & fast-user-switch off-console guard shared across focus monitor,
-/// keyboard panel, summon capsule, popups, and key dispatch.
-func isSessionLockedOrOffConsole() -> Bool {
+/// True when launched by the system LoginWindow LaunchAgent (`--loginwindow`).
+let baldurIsLoginWindowMode: Bool = CommandLine.arguments.contains("--loginwindow")
+
+/// 3-state console session classifier distinguishing normal unlocked desktop,
+/// Lock Screen / Boot LoginWindow on console, and Fast-User-Switch off-console.
+enum BaldurConsoleSessionState: Equatable, Sendable {
+    case unlocked
+    case lockedOnConsole
+    case offConsole
+}
+
+func currentConsoleSessionState() -> BaldurConsoleSessionState {
     guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-        return true
+        return baldurIsLoginWindowMode ? .lockedOnConsole : .offConsole
+    }
+    if let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool, !onConsole {
+        return .offConsole
+    }
+    if let onConsoleNum = dict[kCGSessionOnConsoleKey as String] as? Int, onConsoleNum == 0 {
+        return .offConsole
     }
     if (dict["CGSSessionScreenIsLocked"] as? Bool) == true
         || (dict["CGSSessionScreenIsLocked"] as? Int) == 1 {
-        return true
+        return .lockedOnConsole
     }
-    if let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool, !onConsole {
-        return true
+    if let loginDone = dict[kCGSessionLoginDoneKey as String] as? Bool, !loginDone {
+        return .lockedOnConsole
     }
-    if let onConsoleNum = dict[kCGSessionOnConsoleKey as String] as? Int, onConsoleNum == 0 {
-        return true
+    if let loginDoneNum = dict[kCGSessionLoginDoneKey as String] as? Int, loginDoneNum == 0 {
+        return .lockedOnConsole
     }
-    return false
+    return .unlocked
+}
+
+func isSessionOffConsole() -> Bool {
+    currentConsoleSessionState() == .offConsole
+}
+
+func isSessionLockedOnConsole() -> Bool {
+    currentConsoleSessionState() == .lockedOnConsole
+}
+
+/// Unified lock screen & fast-user-switch guard for sensitive features
+/// (QuickType, AX read, IME IPC, CGEvent Unicode, popovers, shortcuts, long-press right-click).
+func isSessionLockedOrOffConsole() -> Bool {
+    currentConsoleSessionState() != .unlocked
 }
 
 @available(macOS 26.0, *)
@@ -75,9 +104,8 @@ final class BaldurFocusMonitor {
     private(set) var lastFocusedFrameInScreen: NSRect = .zero
     private(set) var lastInputContextKind: BaldurInputContextKind = .normal
     var onFocusedElementChanged: ((BaldurInputContextKind) -> Void)?
-    var onScreenLockedDetected: (() -> Void)?
-    var onSessionLockStateChanged: ((Bool) -> Void)?
-    private var wasScreenLocked: Bool = false
+    var onSessionStateChanged: ((BaldurConsoleSessionState) -> Void)?
+    private var lastSessionState: BaldurConsoleSessionState = .unlocked
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -231,7 +259,7 @@ final class BaldurFocusMonitor {
                 self.scheduleSecureInputBurst(trigger: "deactivate_secure")
                 for delay in [0.08, 0.25, 0.50] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
+                        guard let self, !isSessionLockedOrOffConsole(), let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
                         self.evaluateSystemFocusedElementAsync(trigger: "deactivate_focus", allowHide: false)
                     }
                 }
@@ -285,19 +313,37 @@ final class BaldurFocusMonitor {
         }
 
         // Zero-TCC kernel TouchScreen HID edge observer (0x1af4:0x5453)
+        // Continues delivering raw touch edges on Lock Screen & LoginWindow even while SecureEventInput blocks NSEvent.
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY in
             Task { @MainActor [weak self] in
                 guard let self, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
                 let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
                 let tNow = CACurrentMediaTime()
                 if isDown {
+                    let state = currentConsoleSessionState()
+                    if state == .lockedOnConsole {
+                        if let kbd = self.keyboard,
+                           !kbd.isVisible,
+                           !(self.bridge?.hasExternalHardwareKeyboard ?? false),
+                           !kbd.containsScreenPoint(loc) {
+                            kbd.show(animated: true)
+                        }
+                        return
+                    }
+                    if state == .offConsole {
+                        return
+                    }
                     #if DEBUG
                     if self.debugLogging {
                         baldurKbdPerfLog(String(format: "[kbd-focus] hidTouch down loc=(%.0f,%.0f) dt=%.3f", loc.x, loc.y, tNow - self.lastTouchOrMouseDownTime))
                     }
                     #endif
                     self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: true)
-                } else if let kbd = self.keyboard, self.pendingDoubleTapUpCheck, kbd.doubleTapToShowEnabled, !kbd.isVisible {
+                } else if !isSessionLockedOrOffConsole(),
+                          let kbd = self.keyboard,
+                          self.pendingDoubleTapUpCheck,
+                          kbd.doubleTapToShowEnabled,
+                          !kbd.isVisible {
                     let isLocal = self.pendingDoubleTapIsLocal
                     self.pendingDoubleTapUpCheck = false
                     self.scheduleDoubleTapUpFollowup(at: loc, allowSelfPid: isLocal)
@@ -308,7 +354,7 @@ final class BaldurFocusMonitor {
         mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
             let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
-                guard let self, let kbd = self.keyboard else { return }
+                guard let self, !isSessionLockedOrOffConsole(), let kbd = self.keyboard else { return }
                 let loc: NSPoint = mouseLoc
                 guard !kbd.containsScreenPoint(loc) else {
                     self.pendingDoubleTapUpCheck = false
@@ -332,12 +378,26 @@ final class BaldurFocusMonitor {
             }
         }
 
+        let initialState = currentConsoleSessionState()
+        lastSessionState = initialState
         wasSecureInputActive = IsSecureEventInputEnabled()
         startSecureInputWatcher()
-        if let front = NSWorkspace.shared.frontmostApplication {
-            handleFrontAppChanged(pid: front.processIdentifier)
+        if initialState == .unlocked && !baldurIsLoginWindowMode {
+            if let front = NSWorkspace.shared.frontmostApplication {
+                handleFrontAppChanged(pid: front.processIdentifier)
+            }
+        } else if initialState == .lockedOnConsole {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, self.isStarted, currentConsoleSessionState() == .lockedOnConsole else { return }
+                self.onSessionStateChanged?(.lockedOnConsole)
+            }
+        } else if baldurIsLoginWindowMode && initialState == .unlocked {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isStarted else { return }
+                self.onSessionStateChanged?(.unlocked)
+            }
         }
-        baldurKbdPerfLog("[kbd-focus] started trusted=\(isTrusted ? 1 : 0) activePID=\(activePID) secure=\(wasSecureInputActive ? 1 : 0)")
+        baldurKbdPerfLog("[kbd-focus] started trusted=\(isTrusted ? 1 : 0) activePID=\(activePID) secure=\(wasSecureInputActive ? 1 : 0) session=\(initialState) loginWindow=\(baldurIsLoginWindowMode ? 1 : 0)")
     }
 
     func stop() {
@@ -413,20 +473,24 @@ final class BaldurFocusMonitor {
 
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
-        let locked = isSessionLockedOrOffConsole()
-        let prevLocked = wasScreenLocked
-        wasScreenLocked = locked
-        if locked {
+        let state = currentConsoleSessionState()
+        let prevState = lastSessionState
+        lastSessionState = state
+        if state != .unlocked {
             wasSecureInputActive = nowSecure
             cancelPendingDebounces()
-            if !prevLocked || (keyboard?.isVisible == true) {
-                onScreenLockedDetected?()
-                onSessionLockStateChanged?(true)
+            if prevState != state {
+                onSessionStateChanged?(state)
+            } else if state == .offConsole && keyboard?.isVisible == true {
+                onSessionStateChanged?(.offConsole)
             }
             return
         }
-        if prevLocked && !locked {
-            onSessionLockStateChanged?(false)
+        if prevState != .unlocked {
+            onSessionStateChanged?(.unlocked)
+        }
+        if baldurIsLoginWindowMode {
+            return
         }
         let prev = wasSecureInputActive
         wasSecureInputActive = nowSecure
@@ -435,7 +499,7 @@ final class BaldurFocusMonitor {
             onFocusedElementChanged?(.password)
             guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
             cancelSecureChecks()
-            if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
+            if kbd.isSilencedByExternalInput { return }
             guard !kbd.isVisible else { return }
             openedBySecureInput = true
             let now = CACurrentMediaTime()
@@ -475,6 +539,10 @@ final class BaldurFocusMonitor {
     }
 
     private func handleFrontAppChanged(pid: pid_t) {
+        guard !isSessionLockedOrOffConsole() else {
+            detachObserver()
+            return
+        }
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
 
@@ -729,9 +797,9 @@ final class BaldurFocusMonitor {
             pendingDoubleTapUpCheck = false
             return
         }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
+        if kbd.isSilencedByExternalInput {
             pendingDoubleTapUpCheck = false
-            baldurKbdPerfLog("[kbd-focus] dbltap skip: external keyboard")
+            baldurKbdPerfLog("[kbd-focus] dbltap skip: external input device")
             return
         }
         if IsSecureEventInputEnabled() {
@@ -1084,7 +1152,7 @@ final class BaldurFocusMonitor {
         allowHide: Bool
     ) -> Bool {
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return false }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
+        if kbd.isSilencedByExternalInput {
             cancelPendingDebounces()
             return false
         }
@@ -1302,7 +1370,7 @@ final class BaldurFocusMonitor {
         tapFollowupWork?.cancel()
         tapFollowupWork = nil
         guard let kbd = keyboard, kbd.autoPopupEnabled else { return }
-        if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return }
+        if kbd.isSilencedByExternalInput { return }
         if kbd.isVisible { return }
         lastAutoShowTime = CACurrentMediaTime()
         kbd.show(animated: true, perfContext: perfContext)

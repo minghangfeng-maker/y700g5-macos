@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "BaldurDisplayMode.h"
+#import "BaldurPrivileged.h"
 #import <AppKit/AppKit.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,7 +33,11 @@ static const int kConfirmTimeoutSeconds = 15;
 static const uint32_t kMaxAutoRecoveryRetries = 20u;
 static const uint32_t kMaxStartupScanRetries = 8u;
 static const uint64_t kRecoveryMonitorIntervalSec = 2u;
+static const double kAutoExtOnlyDebounceSec = 1.0;
+static const double kAutoExtOnlyFailureWindowSec = 5.0;
+static const double kAutoExtOnlyCooldownSec = 10.0;
 static const void *kGuardQueueKey = &kGuardQueueKey;
+static NSString *const kBaldurDefaultsPreferExternalOnly = @"BaldurPreferExternalOnly";
 
 typedef int (*BaldurDSGetBrightnessFn)(CGDirectDisplayID display, float *brightness);
 typedef int (*BaldurDSSetBrightnessFn)(CGDirectDisplayID display, float brightness);
@@ -394,8 +400,15 @@ static float sanitizeRestoreBrightness(float brt) {
     dispatch_source_t _recoveryMonitorTimer;
     dispatch_source_t _postRecoveryVerifyTimer;
     dispatch_source_t _startupScanTimer;
+    dispatch_source_t _autoExtOnlyTimer;
     BOOL _postRecoveryVerifyPending;
     int _confirmSecondsRemaining;
+
+    BOOL _preferExternalOnly;
+    BOOL _lastEntryWasAuto;
+    double _lastAutoEntryMono;
+    double _autoExtOnlyCooldownUntilMono;
+    BOOL _suppressAutoExtOnlyUntilUnplug;
 
     // AppKit UI state (accessed strictly on the main queue).
     BaldurConfirmPanel *_confirmPanel;
@@ -429,6 +442,7 @@ static float sanitizeRestoreBrightness(float brt) {
         _origBuiltinMirrorTarget = kCGNullDirectDisplay;
         _origExternalMirrorTarget = kCGNullDirectDisplay;
         _savedBrightness = kDefaultSavedBrightness;
+        _preferExternalOnly = [[NSUserDefaults standardUserDefaults] boolForKey:kBaldurDefaultsPreferExternalOnly];
         [self loadDisplayServices];
         [self loadSkyLight];
     }
@@ -521,6 +535,152 @@ static float sanitizeRestoreBrightness(float brt) {
     return (self.state != BaldurDisplayModeStateNormal);
 }
 
+- (BOOL)preferExternalOnlyWhenConnected {
+    __block BOOL prefer = NO;
+    [self runOnGuardQueueSync:^{
+        prefer = self->_preferExternalOnly;
+    }];
+    return prefer;
+}
+
+- (void)setPreferExternalOnlyWhenConnected:(BOOL)prefer {
+    [self runOnGuardQueueSync:^{
+        self->_preferExternalOnly = prefer;
+        [[NSUserDefaults standardUserDefaults] setBool:prefer forKey:kBaldurDefaultsPreferExternalOnly];
+        self->_suppressAutoExtOnlyUntilUnplug = NO;
+        if (!prefer) {
+            [self stopAutoExtOnlyTimerLocked];
+        }
+    }];
+}
+
+- (BOOL)isExternalDpDisconnectedLocked {
+    BOOL dpAvail = NO;
+    BOOL dpHpd = NO;
+    BOOL dpExplicitZero = NO;
+    queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
+    return (dpAvail && (!dpHpd || dpExplicitZero)) ||
+           (_startedWithDpSysctlAvailable && !dpAvail);
+}
+
+- (BOOL)shouldBypassScreenAsleepForRecoveryLocked {
+    if ([self isExternalDpDisconnectedLocked]) {
+        return YES;
+    }
+    CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+    if (builtinID != kCGNullDirectDisplay &&
+        (!CGDisplayIsOnline(builtinID) || !CGDisplayIsActive(builtinID))) {
+        return YES;
+    }
+    return NO;
+}
+
+- (void)stopAutoExtOnlyTimerLocked {
+    if (_autoExtOnlyTimer) {
+        dispatch_source_cancel(_autoExtOnlyTimer);
+        _autoExtOnlyTimer = nil;
+    }
+}
+
+- (void)scheduleAutoExternalOnlyIfEligibleLockedWithDelay:(double)delaySec {
+    if (_guardQueue == NULL) return;
+
+    CGDirectDisplayID externalID = kCGNullDirectDisplay;
+    uint32_t extCount = 0;
+    (void)[self enumerateOnlineDisplaysLockedWithBuiltin:NULL
+                                              hasBuiltin:NULL
+                                                external:&externalID
+                                           externalCount:&extCount
+                                           externalWidth:NULL
+                                          externalHeight:NULL];
+    BOOL dpAvail = NO;
+    BOOL dpHpd = NO;
+    BOOL dpExplicitZero = NO;
+    queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
+    BOOL dpDown = (dpAvail && (!dpHpd || dpExplicitZero));
+
+    if (extCount == 0 || externalID == kCGNullDirectDisplay || dpDown) {
+        _suppressAutoExtOnlyUntilUnplug = NO;
+        [self stopAutoExtOnlyTimerLocked];
+        return;
+    }
+
+    if (_state != BaldurDisplayModeStateNormal ||
+        !_preferExternalOnly ||
+        _screenAsleep ||
+        _transitioning ||
+        _suppressAutoExtOnlyUntilUnplug) {
+        [self stopAutoExtOnlyTimerLocked];
+        return;
+    }
+
+    double now = monotonicNowSeconds();
+    double remainingCooldown = _autoExtOnlyCooldownUntilMono - now;
+    double effectiveDelay = fmax(delaySec, remainingCooldown);
+    if (effectiveDelay < 0.1) effectiveDelay = 0.1;
+
+    [self stopAutoExtOnlyTimerLocked];
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _guardQueue);
+    if (!timer) return;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(effectiveDelay * (double)NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER,
+                              (uint64_t)(100 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf stopAutoExtOnlyTimerLocked];
+
+        if (strongSelf->_state != BaldurDisplayModeStateNormal ||
+            !strongSelf->_preferExternalOnly ||
+            strongSelf->_screenAsleep ||
+            strongSelf->_transitioning ||
+            strongSelf->_suppressAutoExtOnlyUntilUnplug) {
+            return;
+        }
+        if (monotonicNowSeconds() < strongSelf->_autoExtOnlyCooldownUntilMono) {
+            return;
+        }
+        if (![strongSelf isDisplayServicesReady] || !strongSelf->_guardQueueReady) {
+            return;
+        }
+
+        CGDirectDisplayID curBuiltin = kCGNullDirectDisplay;
+        CGDirectDisplayID curExternal = kCGNullDirectDisplay;
+        BOOL curHasBuiltin = NO;
+        uint32_t curExtCount = 0;
+        (void)[strongSelf enumerateOnlineDisplaysLockedWithBuiltin:&curBuiltin
+                                                        hasBuiltin:&curHasBuiltin
+                                                          external:&curExternal
+                                                     externalCount:&curExtCount
+                                                     externalWidth:NULL
+                                                    externalHeight:NULL];
+        if (!curHasBuiltin || curBuiltin == kCGNullDirectDisplay || !CGDisplayIsOnline(curBuiltin)) {
+            return;
+        }
+        if (curExtCount == 0 || curExternal == kCGNullDirectDisplay ||
+            !CGDisplayIsOnline(curExternal) || !CGDisplayIsActive(curExternal)) {
+            return;
+        }
+
+        BOOL curDpAvail = NO;
+        BOOL curDpHpd = NO;
+        BOOL curDpExplicitZero = NO;
+        queryWujiDpStatus(&curDpAvail, &curDpHpd, &curDpExplicitZero);
+        if (curDpAvail && (!curDpHpd || curDpExplicitZero)) {
+            return;
+        }
+
+        if (![strongSelf enableExternalOnlyModeWithConfirm:NO error:NULL]) {
+            strongSelf->_autoExtOnlyCooldownUntilMono = monotonicNowSeconds() + kAutoExtOnlyCooldownSec;
+            strongSelf->_suppressAutoExtOnlyUntilUnplug = YES;
+        }
+    });
+    _autoExtOnlyTimer = timer;
+    dispatch_resume(timer);
+}
+
 static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                                           CGDisplayChangeSummaryFlags flags,
                                           void *userInfo) {
@@ -547,6 +707,13 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             }
         }
         [self recoverFromCrashStateIfNeededLocked];
+        if (self->_state == BaldurDisplayModeStateNormal &&
+            self->_preferExternalOnly &&
+            !self->_screenAsleep &&
+            !self->_transitioning &&
+            !self->_suppressAutoExtOnlyUntilUnplug) {
+            [self scheduleAutoExternalOnlyIfEligibleLockedWithDelay:kAutoExtOnlyDebounceSec];
+        }
     }];
 }
 
@@ -554,7 +721,15 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     [self runOnGuardQueueAsync:^{
         BOOL wasAsleep = self->_screenAsleep;
         self->_screenAsleep = asleep;
-        if (wasAsleep && !asleep) {
+        if (asleep) {
+            [self stopAutoExtOnlyTimerLocked];
+            if (self->_state == BaldurDisplayModeStatePendingConfirm ||
+                self->_state == BaldurDisplayModeStateExternalOnly) {
+                // Immediately check whether ScreensDidSleep was caused by HDMI unplug
+                // (0 active displays under Route A) so recovery starts right away.
+                [self evaluateActiveModeHealthLockedFromSource:@"screen-sleep"];
+            }
+        } else if (wasAsleep) {
             // On screen wake, immediately re-verify health or retry pending recovery (P1-6).
             if (self->_state == BaldurDisplayModeStateRecovering) {
                 [self stopPostRecoveryVerifyTimerLocked];
@@ -567,8 +742,13 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                        self->_state == BaldurDisplayModeStateExternalOnly) {
                 [self evaluateActiveModeHealthLockedFromSource:@"screen-wake"];
             } else {
-                [self scanForOrphanDisabledBuiltinLockedFromSource:@"screen-wake"
-                                                     slsEnumFailed:NULL];
+                if (![self scanForOrphanDisabledBuiltinLockedFromSource:@"screen-wake"
+                                                          slsEnumFailed:NULL] &&
+                    self->_preferExternalOnly &&
+                    !self->_suppressAutoExtOnlyUntilUnplug &&
+                    !self->_transitioning) {
+                    [self scheduleAutoExternalOnlyIfEligibleLockedWithDelay:kAutoExtOnlyDebounceSec];
+                }
             }
         }
     }];
@@ -981,7 +1161,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                                        slsEnumFailed:(BOOL * _Nullable)outSlsEnumFailed {
     (void)source;
     if (outSlsEnumFailed) *outSlsEnumFailed = NO;
-    if (_state != BaldurDisplayModeStateNormal || _transitioning || _screenAsleep) {
+    if (_state != BaldurDisplayModeStateNormal || _transitioning) {
         return NO;
     }
     if (_slsGetDisplayList == NULL || _slsConfigureDisplayEnabled == NULL) {
@@ -993,7 +1173,10 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     BOOL dpHpd = NO;
     BOOL dpExplicitZero = NO;
     queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
-    BOOL noActiveExternal = (activeExtCount == 0) || (dpAvail && (!dpHpd || dpExplicitZero));
+    BOOL dpDisconnected = (dpAvail && (!dpHpd || dpExplicitZero));
+    BOOL noActiveExternal = (activeExtCount == 0) || dpDisconnected;
+    // Allow scanning during _screenAsleep when activeExternalDisplayCount == 0 or DP is
+    // disconnected (unplugging HDMI while built-in is disabled fires ScreensDidSleep).
     if (!noActiveExternal) {
         return NO;
     }
@@ -1017,7 +1200,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             _ownsStateFile = NO;
             [self beginRecoveryLockedWithReason:@"检测到无活跃外屏且平板内屏处于禁用状态，已自动拉回内屏"
                                     synchronous:NO
-                                allowFromNormal:YES];
+                                allowFromNormal:YES
+                                       isUnplug:YES];
             return YES;
         }
     }
@@ -1104,7 +1288,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
                 startedFileRecovery = YES;
                 [self beginRecoveryLockedWithReason:@"检测到上次异常退出残留状态，已自动恢复平板内屏"
                                         synchronous:NO
-                                    allowFromNormal:YES];
+                                    allowFromNormal:YES
+                                           isUnplug:noUsableExternal];
             } else if (!otherLiveOwner && terminalStateVerified) {
                 // Exited instance whose display topology AND brightness (>= 0.20f) are fully verified.
                 (void)removeStateFileWithLock(_instanceUUID, YES);
@@ -1123,7 +1308,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         BOOL foundOrphan = [self scanForOrphanDisabledBuiltinLockedFromSource:@"startup"
                                                                 slsEnumFailed:&slsEnumFailed];
         // P1-5: Also retry startup scan when SLS enumeration failed even if online displays exist.
-        if (!foundOrphan && !_screenAsleep && (!hasAnyOnline || slsEnumFailed)) {
+        if (!foundOrphan &&
+            (!_screenAsleep || [self shouldBypassScreenAsleepForRecoveryLocked]) &&
+            (!hasAnyOnline || slsEnumFailed)) {
             [self scheduleStartupScanRetryLocked];
         }
     }
@@ -1171,12 +1358,18 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 }
 
 - (BOOL)enableExternalOnlyModeWithError:(NSString * _Nullable * _Nullable)errorOut {
+    return [self enableExternalOnlyModeWithConfirm:YES error:errorOut];
+}
+
+- (BOOL)enableExternalOnlyModeWithConfirm:(BOOL)requireConfirm
+                                    error:(NSString * _Nullable * _Nullable)errorOut {
     __block BOOL entryCommitted = NO;
     __block NSString *localError = nil;
     __block CGDirectDisplayID targetExternalID = kCGNullDirectDisplay;
     __block uint64_t entryGeneration = 0;
 
     [self runOnGuardQueueSync:^{
+        [self stopAutoExtOnlyTimerLocked];
         if (self->_transitioning) {
             localError = @"显示模式切换正在进行中，请稍候";
             return;
@@ -1252,9 +1445,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 
         self->_transitioning = YES;
 
-        // P0-1: Pre-create and validate BOTH monotonic confirm timer AND 1s watchdog timer
-        // BEFORE touching brightness or display topology; refuse entry if either fails.
-        BOOL confirmArmed = [self startConfirmDeadlineTimerLocked];
+        // P0-1: Pre-create and validate monotonic confirm timer (when requireConfirm) AND
+        // 1s watchdog timer BEFORE touching brightness or display topology; refuse entry if either fails.
+        BOOL confirmArmed = requireConfirm ? [self startConfirmDeadlineTimerLocked] : YES;
         BOOL watchdogArmed = confirmArmed && [self startWatchdogTimerLocked];
         if (!confirmArmed || !watchdogArmed) {
             [self stopConfirmTimerLocked];
@@ -1412,6 +1605,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             // Both routes failed (or Route A baseline rollback unconfirmed): run verified rollback pipeline!
             [self stopConfirmTimerLocked];
             [self stopWatchdogTimerLocked];
+            (void)BaldurSetInternalBacklightOffSyncNonInteractive(NO);
             self->_activeEngine = tryRouteA
                 ? BaldurDisplayModeEngineSkyLight
                 : BaldurDisplayModeEngineMirrorFallback;
@@ -1421,13 +1615,20 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             self->_origExternalMirrorTarget = origExternalMirror;
             self->_savedBrightness = savedBrt;
             self->_transitioning = NO;
+            self->_autoExtOnlyCooldownUntilMono = monotonicNowSeconds() + kAutoExtOnlyCooldownSec;
+            self->_suppressAutoExtOnlyUntilUnplug = YES;
             [self beginRecoveryLockedWithReason:
                 [NSString stringWithFormat:@"配置仅外屏显示失败（CGError=%d），正在恢复平板内屏", (int)cgErr]
                                     synchronous:NO
-                                allowFromNormal:YES];
+                                allowFromNormal:YES
+                                       isUnplug:NO];
             localError = [NSString stringWithFormat:@"配置仅外屏显示失败（CGError=%d），已触发恢复内屏", (int)cgErr];
             return;
         }
+
+        // Physically cut AW99706A WLED backlight (STR_EN=0x00) for both Route A and Route C2
+        // alongside DisplayServicesSetBrightness(0.0f) compatibility cutoff.
+        (void)BaldurSetInternalBacklightOffSyncNonInteractive(YES);
 
         self->_activeEngine = activeEngine;
         self->_builtinDisplayID = builtinID;
@@ -1439,9 +1640,20 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         self->_startedWithDpHpdHigh = (dpAvail && dpHpd);
         self->_hasInitialRecoverSeq = kernelDecoupled;
         self->_initialRecoverSeq = startRecoverSeq;
-        self->_state = BaldurDisplayModeStatePendingConfirm;
-        self->_confirmDeadlineMono = monotonicNowSeconds() + (double)kConfirmTimeoutSeconds;
-        self->_confirmSecondsRemaining = kConfirmTimeoutSeconds;
+        if (requireConfirm) {
+            self->_state = BaldurDisplayModeStatePendingConfirm;
+            self->_confirmDeadlineMono = monotonicNowSeconds() + (double)kConfirmTimeoutSeconds;
+            self->_confirmSecondsRemaining = kConfirmTimeoutSeconds;
+            self->_lastEntryWasAuto = NO;
+            self->_lastAutoEntryMono = 0.0;
+            self->_suppressAutoExtOnlyUntilUnplug = NO;
+        } else {
+            self->_state = BaldurDisplayModeStateExternalOnly;
+            self->_confirmDeadlineMono = 0.0;
+            self->_confirmSecondsRemaining = 0;
+            self->_lastEntryWasAuto = YES;
+            self->_lastAutoEntryMono = monotonicNowSeconds();
+        }
         self->_transitioning = NO;
 
         // Route C2 immediate + 250ms dark re-assert both run full safety re-verification
@@ -1470,6 +1682,13 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     if (!entryCommitted) {
         if (errorOut) *errorOut = localError ?: @"无法开启仅外屏模式";
         return NO;
+    }
+
+    if (!requireConfirm) {
+        [self runOnGuardQueueAsync:^{
+            [self notifyChangeLockedWithNotice:@"已根据记忆偏好自动开启仅外屏模式（拔线自动恢复）" isError:NO];
+        }];
+        return YES;
     }
 
     // (f) Show confirmation panel on main thread inside @try/@catch; any exception or failure
@@ -1507,6 +1726,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         [self stopConfirmTimerLocked];
         self->_confirmSecondsRemaining = 0;
         self->_state = BaldurDisplayModeStateExternalOnly;
+        self->_preferExternalOnly = YES;
+        self->_suppressAutoExtOnlyUntilUnplug = NO;
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kBaldurDefaultsPreferExternalOnly];
         confirmed = YES;
         [self notifyChangeLockedWithNotice:nil isError:NO];
     }];
@@ -1536,18 +1758,41 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 
 - (void)beginRecoveryLockedWithReason:(NSString * _Nullable)reason
                           synchronous:(BOOL)synchronous {
-    [self beginRecoveryLockedWithReason:reason synchronous:synchronous allowFromNormal:NO];
+    [self beginRecoveryLockedWithReason:reason
+                            synchronous:synchronous
+                        allowFromNormal:NO
+                               isUnplug:NO];
 }
 
 - (void)beginRecoveryLockedWithReason:(NSString * _Nullable)reason
                           synchronous:(BOOL)synchronous
                       allowFromNormal:(BOOL)allowFromNormal {
+    [self beginRecoveryLockedWithReason:reason
+                            synchronous:synchronous
+                        allowFromNormal:allowFromNormal
+                               isUnplug:NO];
+}
+
+- (void)beginRecoveryLockedWithReason:(NSString * _Nullable)reason
+                          synchronous:(BOOL)synchronous
+                      allowFromNormal:(BOOL)allowFromNormal
+                             isUnplug:(BOOL)isUnplug {
     if (_transitioning) return;
+
+    [self stopAutoExtOnlyTimerLocked];
 
     if (_state == BaldurDisplayModeStateNormal && !allowFromNormal) {
         // Only remove our own stale file under flock, never touch another live instance's state file (P1-5).
         [self removeStateFileIfOwnedLockedWithDeadTakeover:NO];
         return;
+    }
+
+    double now = monotonicNowSeconds();
+    if (_lastEntryWasAuto && (now - _lastAutoEntryMono) < kAutoExtOnlyFailureWindowSec) {
+        _autoExtOnlyCooldownUntilMono = now + kAutoExtOnlyCooldownSec;
+        if (!isUnplug) {
+            _suppressAutoExtOnlyUntilUnplug = YES;
+        }
     }
 
     [self stopWatchdogTimerLocked];
@@ -1666,7 +1911,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             strongSelf->_transitioning) {
             return;
         }
-        if (strongSelf->_screenAsleep) {
+        if (strongSelf->_screenAsleep && ![strongSelf shouldBypassScreenAsleepForRecoveryLocked]) {
             // Keep Recovering + /tmp intact; setScreenAsleep:NO will re-verify on wake.
             return;
         }
@@ -1714,6 +1959,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     _initialRecoverSeq = 0;
     _recoveryAttemptCount = 0;
     _pendingRecoveryReason = nil;
+    _lastEntryWasAuto = NO;
+    _lastAutoEntryMono = 0.0;
     _generation++;
 
     [self notifyChangeLockedWithNotice:doneReason isError:NO];
@@ -1728,10 +1975,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     CGDirectDisplayID builtinID = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
     // P1-6 / HDMI-unplug deadlock guard: When Route A (SkyLight) disabled the built-in panel
     // and the external monitor is unplugged, WindowServer has zero active physical displays and
-    // posts ScreensDidSleep (_screenAsleep = YES). Never defer recovery while the built-in
-    // panel itself is offline/disabled, or the system deadlocks dark with no wakeable display.
-    BOOL builtinOffline = (builtinID != kCGNullDirectDisplay && !CGDisplayIsOnline(builtinID));
-    if (!synchronous && _screenAsleep && !builtinOffline) {
+    // posts ScreensDidSleep (_screenAsleep = YES). Never defer recovery while DP is disconnected
+    // or the built-in panel itself is offline/disabled.
+    if (!synchronous && _screenAsleep && ![self shouldBypassScreenAsleepForRecoveryLocked]) {
         return NO;
     }
 
@@ -1743,6 +1989,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
     BOOL builtinOnline = NO;
     BOOL visibleOk = NO;
     BOOL topologyOk = NO;
+    BOOL wasScreenAsleep = _screenAsleep;
+    BOOL wasBuiltinOffline = (builtinID != kCGNullDirectDisplay &&
+                              (!CGDisplayIsOnline(builtinID) || !CGDisplayIsActive(builtinID)));
 
     _suppressReconfigUntilMono = monotonicNowSeconds() + 0.8;
 
@@ -1754,8 +2003,23 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         if (needEnable) {
             (void)[self enableDisplayForSessionLocked:builtinID];
         }
+        if (wasScreenAsleep || wasBuiltinOffline) {
+            // Wake WindowServer out of screen-sleep after re-enabling the built-in display.
+            IOPMAssertionID wakeAid = 0;
+            IOReturn wakeRc = IOPMAssertionDeclareUserActivity(
+                CFSTR("baldur display unplug recovery"),
+                kIOPMUserActiveLocal,
+                &wakeAid);
+            if (wakeRc == kIOReturnSuccess && wakeAid != 0) {
+                (void)IOPMAssertionRelease(wakeAid);
+            }
+        }
         builtinOnline = CGDisplayIsOnline(builtinID);
     }
+
+    // Restore hardware AW99706A WLED backlight cutoff (kern.baldur_internal_backlight_off=0)
+    // before DisplayServices brightness restore so the internal panel can physically light up.
+    (void)BaldurSetInternalBacklightOffSyncNonInteractive(NO);
 
     // Step 2 (Visibility First, P0-2 / P1-7): Always attempt to restore built-in brightness
     // >= 0.25f BEFORE topology restoration so the user gets a visible screen even if mirror restore fails.
@@ -1831,7 +2095,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             if (strongSelf) [strongSelf stopRecoveryMonitorTimerLocked];
             return;
         }
-        if (strongSelf->_screenAsleep || strongSelf->_transitioning) {
+        if ((strongSelf->_screenAsleep && ![strongSelf shouldBypassScreenAsleepForRecoveryLocked]) ||
+            strongSelf->_transitioning) {
             return;
         }
         uint32_t curSeq = 0;
@@ -1883,7 +2148,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         if (!strongSelf) return;
         [strongSelf stopRecoveryRetryTimerLocked];
         if (strongSelf->_state != BaldurDisplayModeStateRecovering) return;
-        if (strongSelf->_screenAsleep) {
+        if (strongSelf->_screenAsleep && ![strongSelf shouldBypassScreenAsleepForRecoveryLocked]) {
             // Do not burn retries while screen is asleep; setScreenAsleep:NO will retry on wake.
             return;
         }
@@ -1975,8 +2240,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 
 - (void)handleDisplayReconfigurationOnGuardQueue {
     if (_state == BaldurDisplayModeStateNormal) {
-        // P1-5 / P1-6: Scan for orphaned disabled built-in displays on reconfiguration (skipped during sleep).
+        // P1-5 / P1-6: Scan for orphaned disabled built-in displays on reconfiguration.
         if (![self scanForOrphanDisabledBuiltinLockedFromSource:@"reconfig" slsEnumFailed:NULL]) {
+            [self scheduleAutoExternalOnlyIfEligibleLockedWithDelay:kAutoExtOnlyDebounceSec];
             [self notifyChangeLockedWithNotice:nil isError:NO];
         }
         return;
@@ -1986,7 +2252,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         // P0-2 / P1-6: Coalesce reconfiguration callbacks during Recovering so self-induced
         // config commits never bypass backoff or retry caps, while still honoring genuine
         // external changes (rate-limited to 2s after retry budget exhaustion).
-        if (_screenAsleep || _reconfigDebounceScheduled) {
+        if ((_screenAsleep && ![self shouldBypassScreenAsleepForRecoveryLocked]) ||
+            _reconfigDebounceScheduled) {
             return;
         }
         double now = monotonicNowSeconds();
@@ -2001,7 +2268,8 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
             if (!strongSelf) return;
             strongSelf->_reconfigDebounceScheduled = NO;
             if (strongSelf->_state != BaldurDisplayModeStateRecovering ||
-                strongSelf->_screenAsleep || strongSelf->_transitioning) {
+                (strongSelf->_screenAsleep && ![strongSelf shouldBypassScreenAsleepForRecoveryLocked]) ||
+                strongSelf->_transitioning) {
                 return;
             }
             if (strongSelf->_recoveryRetryTimer != nil ||
@@ -2086,20 +2354,32 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         }
     }
 
-    // 3. P1-6: While macOS screens are asleep, do not treat external display sleep/inactive as unplug.
-    if (_screenAsleep) {
+    // 3. P1-4 / HDMI-unplug deadlock fix: Check kern.wuji_dp HPD / link validity BEFORE
+    // checking _screenAsleep so an HDMI unplug (which causes WindowServer to see 0 displays
+    // and immediately fire ScreensDidSleep) is never masked by screen sleep!
+    if ([self isExternalDpDisconnectedLocked]) {
+        [self beginRecoveryLockedWithReason:@"检测到外接显示器 DP 链路断开或状态不可读，已自动恢复平板内屏"
+                                synchronous:NO
+                            allowFromNormal:NO
+                                   isUnplug:YES];
         return;
     }
 
-    // 4. P1-4: Check kern.wuji_dp HPD / link validity whenever sysctl is available (or was previously available).
-    BOOL dpAvail = NO;
-    BOOL dpHpd = NO;
-    BOOL dpExplicitZero = NO;
-    queryWujiDpStatus(&dpAvail, &dpHpd, &dpExplicitZero);
-    if ((dpAvail && (!dpHpd || dpExplicitZero)) ||
-        (_startedWithDpSysctlAvailable && !dpAvail)) {
-        [self beginRecoveryLockedWithReason:@"检测到外接显示器 DP 链路断开或状态不可读，已自动恢复平板内屏"
-                                synchronous:NO];
+    // 4. P1-6: While macOS screens are asleep, do not treat external display sleep/inactive as unplug,
+    // EXCEPT when BOTH built-in AND external displays are offline (0 displays — unplug deadlock!).
+    if (_screenAsleep) {
+        CGDirectDisplayID curBuiltin = [self findBuiltinDisplayIDIncludingDisabledLocked:_builtinDisplayID];
+        BOOL builtinOfflineOrDisabled =
+            (curBuiltin != kCGNullDirectDisplay &&
+             (!CGDisplayIsOnline(curBuiltin) || !CGDisplayIsActive(curBuiltin)));
+        BOOL externalOffline =
+            (_externalDisplayID == kCGNullDirectDisplay || !CGDisplayIsOnline(_externalDisplayID));
+        if (builtinOfflineOrDisabled && externalOffline) {
+            [self beginRecoveryLockedWithReason:@"息屏期间检测到外接显示器已离线且平板内屏关闭，已自动恢复平板内屏"
+                                    synchronous:NO
+                                allowFromNormal:NO
+                                       isUnplug:YES];
+        }
         return;
     }
 
@@ -2108,7 +2388,9 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
         !CGDisplayIsOnline(_externalDisplayID) ||
         !CGDisplayIsActive(_externalDisplayID)) {
         [self beginRecoveryLockedWithReason:@"锁定外接显示器已离线或无活跃输出，已自动恢复平板内屏"
-                                synchronous:NO];
+                                synchronous:NO
+                            allowFromNormal:NO
+                                   isUnplug:YES];
         return;
     }
 
@@ -2198,7 +2480,10 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 
     __weak typeof(self) weakSelf = self;
     panel.onCancelAction = ^{
-        [weakSelf restoreInternalDisplayWithReason:@"已取消并恢复平板内屏"];
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.preferExternalOnlyWhenConnected = NO;
+        [strongSelf restoreInternalDisplayWithReason:@"已取消并恢复平板内屏"];
     };
 
     NSView *content = [[NSView alloc] initWithFrame:frame];
@@ -2299,6 +2584,7 @@ static void baldurDisplayReconfigCallback(CGDirectDisplayID display,
 
 - (void)onConfirmCancelClicked:(id)sender {
     (void)sender;
+    self.preferExternalOnlyWhenConnected = NO;
     [self restoreInternalDisplayWithReason:@"已取消并恢复平板内屏"];
 }
 

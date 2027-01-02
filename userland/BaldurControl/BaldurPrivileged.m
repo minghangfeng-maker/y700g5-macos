@@ -6,6 +6,7 @@
 static NSString *const kInstalledHelperPath = @"/Library/PrivilegedHelperTools/org.baldur.control.helper";
 static const NSUInteger kMaxStderrBytes = 16384;
 static const NSTimeInterval kNonInteractiveTimeoutSec = 5.0;
+static const NSTimeInterval kBacklightSyncTimeoutSec = 1.5;
 static const NSTimeInterval kInteractivePromptTimeoutSec = 60.0;
 
 static BOOL pathComponentIsRootOwnedSecureDir(const char *path) {
@@ -119,6 +120,7 @@ static BOOL runViaAdminPrompt(NSString * _Nonnull shellCommand, NSString * _Null
 
 static void runPrivilegedAction(NSString * _Nonnull helperVerb,
                                 NSNumber * _Nullable intValue,
+                                BOOL allowInteractivePrompt,
                                 BaldurActionCompletion _Nonnull completion) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *err = nil;
@@ -132,7 +134,7 @@ static void runPrivilegedAction(NSString * _Nonnull helperVerb,
                                @[@"-n", kInstalledHelperPath, helperVerb, valStr],
                                kNonInteractiveTimeoutSec,
                                &err);
-            if (!ok) {
+            if (!ok && allowInteractivePrompt) {
                 // Default safe path (--no-sudoers): prompt for admin credentials to invoke the verified root helper.
                 NSString *cmd = [NSString stringWithFormat:@"%@ %@ %d", kInstalledHelperPath, helperVerb, intValue.intValue];
                 ok = runViaAdminPrompt(cmd, &err);
@@ -142,7 +144,7 @@ static void runPrivilegedAction(NSString * _Nonnull helperVerb,
                                @[@"-n", kInstalledHelperPath, helperVerb],
                                kNonInteractiveTimeoutSec,
                                &err);
-            if (!ok) {
+            if (!ok && allowInteractivePrompt) {
                 NSString *cmd = [NSString stringWithFormat:@"%@ %@", kInstalledHelperPath, helperVerb];
                 ok = runViaAdminPrompt(cmd, &err);
             }
@@ -158,11 +160,11 @@ void BaldurSetChargeLimitAsync(int limitPercent, BaldurActionCompletion completi
         completion(NO, @"充电上限必须为 0（关闭）或 50..100%");
         return;
     }
-    runPrivilegedAction(@"set-charge-limit", @(limitPercent), completion);
+    runPrivilegedAction(@"set-charge-limit", @(limitPercent), YES, completion);
 }
 
 void BaldurSetBypassChargeAsync(BOOL enabled, BaldurActionCompletion completion) {
-    runPrivilegedAction(@"set-bypass", @(enabled ? 1 : 0), completion);
+    runPrivilegedAction(@"set-bypass", @(enabled ? 1 : 0), YES, completion);
 }
 
 void BaldurSetPowerProfileAsync(int profile, BaldurActionCompletion completion) {
@@ -170,9 +172,40 @@ void BaldurSetPowerProfileAsync(int profile, BaldurActionCompletion completion) 
         completion(NO, @"无效的性能模式");
         return;
     }
-    runPrivilegedAction(@"set-profile", @(profile), completion);
+    runPrivilegedAction(@"set-profile", @(profile), YES, completion);
 }
 
 void BaldurSwitchToAndroidAsync(BaldurActionCompletion completion) {
-    runPrivilegedAction(@"switch-android", nil, completion);
+    runPrivilegedAction(@"switch-android", nil, YES, completion);
+}
+
+BOOL BaldurSetInternalBacklightOffSyncNonInteractive(BOOL off) {
+    if (!helperIsTrustedRootExecutable()) {
+        return NO;
+    }
+    NSString *valStr = off ? @"1" : @"0";
+    return runSubprocess(@"/usr/bin/sudo",
+                         @[@"-n", kInstalledHelperPath, @"set-internal-backlight", valStr],
+                         kBacklightSyncTimeoutSec,
+                         NULL);
+}
+
+void BaldurSetChargeLimitNonInteractiveAsync(int limitPercent, BaldurActionCompletion completion) {
+    if (limitPercent != 0 && (limitPercent < 50 || limitPercent > 100)) {
+        completion(NO, @"充电上限必须为 0（关闭）或 50..100%");
+        return;
+    }
+    runPrivilegedAction(@"set-charge-limit", @(limitPercent), NO, completion);
+}
+
+void BaldurSetBypassChargeNonInteractiveAsync(BOOL enabled, BaldurActionCompletion completion) {
+    runPrivilegedAction(@"set-bypass", @(enabled ? 1 : 0), NO, completion);
+}
+
+void BaldurSetPowerProfileNonInteractiveAsync(int profile, BaldurActionCompletion completion) {
+    if (profile < 0 || profile > 2) {
+        completion(NO, @"无效的性能模式");
+        return;
+    }
+    runPrivilegedAction(@"set-profile", @(profile), NO, completion);
 }

@@ -4,6 +4,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern NSString *const kBaldurDefaultsSavedBypassCharge;
+extern NSString *const kBaldurDefaultsHasSavedBypassCharge;
+extern NSString *const kBaldurDefaultsSavedChargeLimit;
+extern NSString *const kBaldurDefaultsHasSavedChargeLimit;
+extern NSString *const kBaldurDefaultsSavedPowerProfile;
+extern NSString *const kBaldurDefaultsHasSavedPowerProfile;
+
 @protocol BaldurPopoverDelegate <NSObject>
 - (void)popoverDidRequestRefresh;
 - (void)popoverDidRequestQuit;

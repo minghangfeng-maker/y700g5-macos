@@ -11,7 +11,7 @@
 //      0 = long-edge bottom (USB 3.2 + DP + HS, full-featured, ucsi port0)
 //      1 = short-edge side (USB 2.0 only, ucsi port1)
 //      2 = auto-scan (default: start at 0, toggle every 4s when all ports CCS==0,
-//          latch onto connected port and only resume toggling if disconnected > 8s).
+//          latch onto connected port and only resume toggling if disconnected > 20s).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IODeviceMemory.h>
@@ -54,6 +54,7 @@ extern "C" int baldur_usb_cdc_host_requested(void) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+extern "C" volatile uint32_t wuji_sleep_hold __attribute__((weak_import));
 
 namespace {
 
@@ -1859,16 +1860,20 @@ void dumpPortPowerStates(const char *tag)
     it->release();
 }
 
-/* Optional diagnostic clamp (default OFF once ArmDTPlatform::PMRegisterDevice
- * restores the bus power hierarchy): calling public IOService::changePowerStateTo(3)
- * submits an async gIOPMPowerClientDriver=3 request on AppleUSB20XHCIPort. */
+/* Port power-state clamp (default ON; pass baldur-usbhost-pinport=0 to disable):
+ * calling public IOService::changePowerStateTo(3) submits an async
+ * gIOPMPowerClientDriver=3 request on USB 2.0 / 3.0 XHCI ports stuck in
+ * low-power states (1..2) while the controller itself is awake (>= 3). */
 uint64_t gLastPinPortMs = 0ull;
-uint32_t gPinPortMode = 0u;
+uint32_t gPinPortMode = 1u;
 uint32_t gLastEnumDevCount = 0u;
 
 void maybePinUsb20PortsOn(uint64_t now)
 {
     if (!gPinPortMode || !gXhciSvc) {
+        return;
+    }
+    if (gXhciSvc->getPowerState() < 3ul) {
         return;
     }
     if (gLastPinPortMs != 0ull && (now - gLastPinPortMs) < 500ull) {
@@ -1885,7 +1890,9 @@ void maybePinUsb20PortsOn(uint64_t now)
         }
         const char *cls = port->getMetaClass()->getClassName();
         if (!cls || (strcmp(cls, "AppleUSB20XHCIPort") != 0 &&
-                     strcmp(cls, "AppleUSB20XHCITypeCPort") != 0)) {
+                     strcmp(cls, "AppleUSB20XHCITypeCPort") != 0 &&
+                     strcmp(cls, "AppleUSB30XHCIPort") != 0 &&
+                     strcmp(cls, "AppleUSB30XHCITypeCPort") != 0)) {
             continue;
         }
         const unsigned curPwr = static_cast<unsigned>(port->getPowerState());
@@ -2614,7 +2621,7 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
     uint64_t fastUntilMs = 0ull;
     uint64_t lastEnumPollMs = startMs;
 
-    gPinPortMode = 0u;
+    gPinPortMode = 1u;
     (void)PE_parse_boot_argn("baldur-usbhost-pinport", &gPinPortMode, sizeof(gPinPortMode));
 
     uint32_t usbDbgArg = 0u;
@@ -2766,9 +2773,16 @@ void runPortWatchLoop(uintptr_t opBase, uint32_t maxPorts)
             lastConnectedMs = now;
         }
 
-        if (gPortMode == 2u && (now - lastAutoCheckMs) >= 4000ull) {
+        const bool ctrlAsleep = gXhciSvc && (gXhciSvc->getPowerState() < 3ul);
+        const bool sleepHeld = (&wuji_sleep_hold != nullptr) &&
+                               (__atomic_load_n(&wuji_sleep_hold, __ATOMIC_ACQUIRE) != 0u);
+        if (ctrlAsleep || sleepHeld) {
+            if (everConnected) {
+                lastConnectedMs = now;
+            }
+        } else if (gPortMode == 2u && (now - lastAutoCheckMs) >= 4000ull) {
             lastAutoCheckMs = now;
-            if (!anyConnected && (!everConnected || (now - lastConnectedMs) > 8000ull)) {
+            if (!anyConnected && (!everConnected || (now - lastConnectedMs) > 20000ull)) {
                 const uint32_t nextPort = gActivePort ? 0u : 1u;
                 const bool logSwitch = (watchVerbose != 0u) || !loggedFirstAutoSwitch || everConnected;
                 selectUsbPort(nextPort, logSwitch);

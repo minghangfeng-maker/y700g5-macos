@@ -14,8 +14,9 @@
 // Read-only polling (20 ms active / 50 ms idle) avoids shared SPMI/PDC interrupt storms.
 // Publishes a standard HID 1.11 Consumer Control device (Usage Page 0x0C, Usage 0x01) via
 // BaldurHidDevice so macOS IOHIDEventDriver handles Volume Up (0xE9) & Volume Down (0xEA) natively.
-// Power key (0x30) HID reporting defaults ON (baldur-buttons-power=1, with ADT sleep-disabled=1
-// preventing unsafe system suspend; pass baldur-buttons-power=0 to gate HID power events).
+// Power key HID reporting defaults to Vendor Defined 0xFF00:0x30 (baldur-buttons-power=1,
+// handled by baldur-powerbuttond without racing macOS loginwindow's 0x0C:0x30 handler;
+// pass baldur-buttons-power=0 to gate HID power events, or =2 for legacy Consumer 0x0C:0x30).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -101,11 +102,15 @@ constexpr uint8_t kReportId       = 1u;
 constexpr uint8_t kBitPower       = 1u << 0;
 constexpr uint8_t kBitVolUp       = 1u << 1;
 constexpr uint8_t kBitVolDown     = 1u << 2;
+constexpr uint8_t kBitVendorPower = 1u << 3;
 
 // HID 1.11 Consumer Control (Usage Page 0x0C, Usage 0x01):
 //   byte 0: Report ID (1)
-//   byte 1: bit 0 = Power (0x30), bit 1 = Volume Increment (0xE9),
-//           bit 2 = Volume Decrement (0xEA), bits 3..7 = constant padding
+//   byte 1: bit 0 = Consumer Power (0x0C:0x30, legacy baldur-buttons-power=2),
+//           bit 1 = Volume Increment (0x0C:0xE9),
+//           bit 2 = Volume Decrement (0x0C:0xEA),
+//           bit 3 = Vendor Power (0xFF00:0x30, default baldur-buttons-power=1),
+//           bits 4..7 = constant padding
 constexpr uint8_t kButtonsDescriptor[] = {
     0x05, 0x0c,        // Usage Page (Consumer)
     0x09, 0x01,        // Usage (Consumer Control)
@@ -119,7 +124,11 @@ constexpr uint8_t kButtonsDescriptor[] = {
     0x09, 0xe9,        //   Usage (Volume Increment)
     0x09, 0xea,        //   Usage (Volume Decrement)
     0x81, 0x02,        //   Input (Data, Variable, Absolute)
-    0x95, 0x05,        //   Report Count (5)
+    0x06, 0x00, 0xff,  //   Usage Page (Vendor Defined 0xFF00)
+    0x95, 0x01,        //   Report Count (1)
+    0x09, 0x30,        //   Usage (0x30)
+    0x81, 0x02,        //   Input (Data, Variable, Absolute)
+    0x95, 0x04,        //   Report Count (4)
     0x81, 0x03,        //   Input (Constant, Variable, Absolute)
     0xc0               // End Collection
 };
@@ -613,12 +622,11 @@ void buttonsWorker(void *, wait_result_t) {
     const bool hidOk = createHidDevice();
     const bool rescueReady = gVolUpAvailable;
     __atomic_store_n(&gRescueReady, rescueReady ? 1u : 0u, __ATOMIC_RELEASE);
-    printf("BALDUR Buttons: worker active (hid=%u rescue_ready=%u)\n",
-           hidOk ? 1u : 0u, rescueReady ? 1u : 0u);
-    // Even without HID or rescue, keep servicing deferred wake IRQ restores.
-
     unsigned reportPower = 1u;
     (void)PE_parse_boot_argn("baldur-buttons-power", &reportPower, sizeof(reportPower));
+    printf("BALDUR Buttons: worker active (hid=%u rescue_ready=%u pwr_mode=%u)\n",
+           hidOk ? 1u : 0u, rescueReady ? 1u : 0u, reportPower);
+    // Even without HID or rescue, keep servicing deferred wake IRQ restores.
 
     uint8_t lastPon = 0;
     uint8_t lastSent = 0;
@@ -711,7 +719,7 @@ void buttonsWorker(void *, wait_result_t) {
         uint8_t mask = 0;
         if (volUp) mask |= kBitVolUp;
         if (volDown) mask |= kBitVolDown;
-        if (reportPower) {
+        if (reportPower == 2u) {
             if (effectivePower) {
                 mask |= kBitPower;
                 if (!(lastSent & kBitPower)) {
@@ -722,6 +730,11 @@ void buttonsWorker(void *, wait_result_t) {
             } else {
                 powerHoldUntilMs = 0;
             }
+        } else if (reportPower != 0u) {
+            powerHoldUntilMs = 0;
+            if (effectivePower) {
+                mask |= kBitVendorPower;
+            }
         }
 
         __atomic_store_n(&gPressedMask, mask, __ATOMIC_RELEASE);
@@ -729,11 +742,12 @@ void buttonsWorker(void *, wait_result_t) {
             lastSent = mask;
             lastChangeMs = now;
             sendConsumerReport(mask);
-            printf("BALDUR Buttons: mask=0x%02x (vol+=%u vol-=%u pwr=%u)\n",
+            printf("BALDUR Buttons: mask=0x%02x (vol+=%u vol-=%u pwr=%u vpwr=%u)\n",
                    mask,
                    (mask & kBitVolUp) ? 1u : 0u,
                    (mask & kBitVolDown) ? 1u : 0u,
-                   (mask & kBitPower) ? 1u : 0u);
+                   (mask & kBitPower) ? 1u : 0u,
+                   (mask & kBitVendorPower) ? 1u : 0u);
         }
 
         const bool active = (mask != 0) || (now - lastChangeMs < kIdleAfterMs);

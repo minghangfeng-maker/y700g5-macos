@@ -1032,7 +1032,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     @Published var precisionLongPressRightClick: Bool = true {
         didSet {
             UserDefaults.standard.set(precisionLongPressRightClick, forKey: Self.prefKeyLongPress)
-            precisionAssist.isEnabled = precisionLongPressRightClick
+            precisionAssist.isEnabled = !baldurIsLoginWindowMode && precisionLongPressRightClick
         }
     }
     @Published var customShortcuts: [BaldurCustomShortcut] = BaldurCustomShortcut.defaultSlots {
@@ -1082,11 +1082,25 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     private var didWarmUp: Bool = false
     private var visibilityGeneration: UInt64 = 0
     private var focusGeneration: UInt64 = 0
+    private var isLockedWindowLevelActive: Bool = false
+    private var shownForLockScreen: Bool = false
     private var observers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
     var isComposing: Bool { topBarView.candidateState.isComposing }
+
+    /// External-input silence rule:
+    /// - Unlocked desktop: silenced when external keyboard OR external mouse is connected.
+    /// - Lock Screen / LoginWindow: silenced ONLY when an external physical keyboard is connected,
+    ///   so users with only a mouse plugged in can still type their password on the virtual keyboard.
+    var isSilencedByExternalInput: Bool {
+        guard silenceOnExternalKeyboard, let bridge else { return false }
+        if isSessionLockedOnConsole() {
+            return bridge.hasExternalHardwareKeyboard
+        }
+        return bridge.hasExternalPointerOrKeyboard
+    }
 
     func clearCompositionOnExternalTap() {
         guard topBarView.candidateState.isComposing || !topBarView.candidateState.candidates.isEmpty else { return }
@@ -1095,14 +1109,30 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         setCandidateGridExpanded(false)
     }
 
-    private static var keyboardBaseLevel: NSWindow.Level {
-        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
+    private static func baseWindowLevel(locked: Bool) -> Int {
+        let assistive = Int(CGWindowLevelForKey(.assistiveTechHighWindow))
+        guard locked else { return assistive }
+        let shielding = Int(CGShieldingWindowLevel())
+        let maxLevel = Int(CGWindowLevelForKey(.maximumWindow))
+        let safeCap = min(max(maxLevel, shielding + 2), Int(Int32.max) - 4)
+        return min(max(assistive, shielding) + 50, safeCap - 2)
+    }
+
+    private func applySessionWindowLevel(locked: Bool) {
+        isLockedWindowLevelActive = locked
+        let base = Self.baseWindowLevel(locked: locked)
+        panel.level = NSWindow.Level(rawValue: base)
+        calloutPanel.level = NSWindow.Level(rawValue: base + 2)
+        variantsPanel?.level = NSWindow.Level(rawValue: base + 2)
+        edgeCapsulePanel?.level = NSWindow.Level(rawValue: base + 1)
     }
 
     init(bridge: BaldurHidBridge) {
         self.bridge = bridge
 
-        let baseLevel = Self.keyboardBaseLevel
+        let lockedInit = isSessionLockedOnConsole()
+        isLockedWindowLevelActive = lockedInit
+        let baseLevel = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: lockedInit))
         let initRect = NSRect(x: 0, y: 0, width: 656, height: 300)
         panel = BaldurNonActivatingPanel(
             contentRect: initRect,
@@ -1115,9 +1145,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         panel.hasShadow = false
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
-        panel.canBecomeVisibleWithoutLogin = false
+        panel.canBecomeVisibleWithoutLogin = true
         panel.level = baseLevel
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
 
         backdropView = BaldurKeyboardBackdropView(frame: initRect)
 
@@ -1149,9 +1179,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         calloutPanel.backgroundColor = .clear
         calloutPanel.hasShadow = false
         calloutPanel.ignoresMouseEvents = true
-        calloutPanel.canBecomeVisibleWithoutLogin = false
+        calloutPanel.canBecomeVisibleWithoutLogin = true
         calloutPanel.level = NSWindow.Level(rawValue: baseLevel.rawValue + 2)
-        calloutPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        calloutPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         calloutOverlay = BaldurKeyCalloutOverlayView(frame: calloutRect)
         calloutOverlay.autoresizingMask = [.width, .height]
         calloutPanel.contentView = calloutOverlay
@@ -1249,11 +1279,13 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             self.applyContextKind(ctxKind)
         }
         precisionAssist.bridge = bridge
-        precisionAssist.isEnabled = precisionLongPressRightClick
+        precisionAssist.isEnabled = !baldurIsLoginWindowMode && precisionLongPressRightClick
         precisionAssist.shouldIgnoreScreenPoint = { [weak self] pt in
             self?.containsScreenPoint(pt) ?? false
         }
-        precisionAssist.start()
+        if !baldurIsLoginWindowMode {
+            precisionAssist.start()
+        }
 
         inputSources.onChange = { [weak self] in
             guard let self else { return }
@@ -1274,36 +1306,43 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         keyView.isCapsLockOn = inputSources.isCapsLockOn
         topBarView.isChineseActive = inputSources.isChineseActive
 
-        let ipc = BaldurDatagramEndpoint(
-            localPath: BaldurKeyboardIPCPaths.keyboardSocketPath(),
-            peerPath: BaldurKeyboardIPCPaths.inputMethodSocketPath(),
-            queueLabel: "org.baldur.keyboard.imeipc"
-        )
-        ipc.onMessage = { [weak self] msg in
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch msg {
-                case .candidateUpdate(let snap):
-                    self.handleCandidateSnapshot(snap)
-                case .imePong:
-                    self.lastIMEPongTime = CACurrentMediaTime()
-                    baldurKbdPerfLog("[kbd-ime] pong received")
-                    self.sendIMEKeyboardState()
-                case .toggleVirtualKeyboard:
-                    if self.bridge?.hasExternalHardwareKeyboard == true {
-                        baldurKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: external keyboard connected")
+        if !baldurIsLoginWindowMode {
+            let ipc = BaldurDatagramEndpoint(
+                localPath: BaldurKeyboardIPCPaths.keyboardSocketPath(),
+                peerPath: BaldurKeyboardIPCPaths.inputMethodSocketPath(),
+                queueLabel: "org.baldur.keyboard.imeipc"
+            )
+            ipc.onMessage = { [weak self] msg in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    switch msg {
+                    case .candidateUpdate(let snap):
+                        guard !isSessionLockedOrOffConsole() else {
+                            self.handleCandidateSnapshot(.empty)
+                            return
+                        }
+                        self.handleCandidateSnapshot(snap)
+                    case .imePong:
+                        self.lastIMEPongTime = CACurrentMediaTime()
+                        baldurKbdPerfLog("[kbd-ime] pong received")
                         self.sendIMEKeyboardState()
-                        return
+                    case .toggleVirtualKeyboard:
+                        guard !isSessionLockedOrOffConsole() else { return }
+                        if self.isSilencedByExternalInput {
+                            baldurKbdPerfLog("[kbd-ime] toggleVirtualKeyboard ignored: external input device connected")
+                            self.sendIMEKeyboardState()
+                            return
+                        }
+                        self.toggle()
+                    default:
+                        break
                     }
-                    self.toggle()
-                default:
-                    break
                 }
             }
+            ipc.start()
+            imeIPC = ipc
+            sendIMEKeyboardState()
         }
-        ipc.start()
-        imeIPC = ipc
-        sendIMEKeyboardState()
 
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(
@@ -1499,7 +1538,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             imeIPC?.send(.imePing)
         case "status", "dump":
             let f = panel.frame
-            baldurKbdPerfLog(String(format: "[kbd-status] visible=%d hid=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d frame=(%.0f,%.0f,%.0f,%.0f)",
+            baldurKbdPerfLog(String(format: "[kbd-status] visible=%d hid=%d trusted=%d mode=%d ctx=%d qt=%d qp=%d sound=%d warm=%d dark=%d capsule=%d auto=%d dbl=%d extkbd=%d extmouse=%d frame=(%.0f,%.0f,%.0f,%.0f)",
                                     isVisible ? 1 : 0, (bridge?.hidConnected ?? false) ? 1 : 0,
                                     AXIsProcessTrusted() ? 1 : 0,
                                     presentationMode.rawValue, keyView.inputContextKind.rawValue,
@@ -1507,6 +1546,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
                                     didWarmUp ? 1 : 0, effectiveDark ? 1 : 0, showEdgeCapsule ? 1 : 0,
                                     autoPopupEnabled ? 1 : 0, doubleTapToShowEnabled ? 1 : 0,
                                     (bridge?.hasExternalHardwareKeyboard ?? false) ? 1 : 0,
+                                    (bridge?.hasExternalHardwareMouse ?? false) ? 1 : 0,
                                     f.origin.x, f.origin.y, f.width, f.height))
         default:
             break
@@ -1514,8 +1554,11 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
     #endif
 
-    func handleSessionLockChanged(locked: Bool) {
-        if locked {
+    func handleSessionLockChanged(state: BaldurConsoleSessionState) {
+        switch state {
+        case .offConsole:
+            shownForLockScreen = false
+            applySessionWindowLevel(locked: false)
             undoHighlightWork?.cancel()
             undoHighlightWork = nil
             inputSources.cancelPendingSwitch()
@@ -1526,7 +1569,39 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             edgeCapsulePanel?.orderOut(nil)
             _ = bridge?.clearAllKeys()
             _ = bridge?.clearDirectTouchRect()
-        } else {
+
+        case .lockedOnConsole:
+            undoHighlightWork?.cancel()
+            undoHighlightWork = nil
+            inputSources.cancelPendingSwitch()
+            dismissPopover()
+            keyboardViewDidHideCallout()
+            keyboardViewDidHideVariants()
+            keyView.resetAllInputState(sendClear: true)
+            quickType.clear()
+            topBarView.quickTypeCandidates = []
+            setCandidateGridExpanded(false)
+            imeIPC?.send(.clearComposition)
+            handleCandidateSnapshot(.empty)
+            applyContextKind(.password)
+            applySessionWindowLevel(locked: true)
+
+            if !(bridge?.hasExternalHardwareKeyboard ?? false) {
+                shownForLockScreen = true
+                show(animated: true)
+            } else {
+                shownForLockScreen = false
+                hide(animated: false, manual: false)
+                edgeCapsulePanel?.orderOut(nil)
+                updateEdgeCapsuleVisibility()
+            }
+
+        case .unlocked:
+            applySessionWindowLevel(locked: false)
+            if shownForLockScreen {
+                shownForLockScreen = false
+                hide(animated: false, manual: false)
+            }
             updateEdgeCapsuleVisibility()
         }
     }
@@ -1537,10 +1612,19 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func show(animated: Bool = true, perfContext: BaldurFocusPerfContext? = nil) {
-        guard !isSessionLockedOrOffConsole() else {
-            handleSessionLockChanged(locked: true)
+        let sessionState = currentConsoleSessionState()
+        guard sessionState != .offConsole else {
+            handleSessionLockChanged(state: .offConsole)
             return
         }
+        let lockedOnConsole = (sessionState == .lockedOnConsole)
+        if lockedOnConsole {
+            shownForLockScreen = true
+            applySessionWindowLevel(locked: true)
+        } else if isLockedWindowLevelActive {
+            applySessionWindowLevel(locked: false)
+        }
+
         let tShowStart = CACurrentMediaTime()
         visibilityGeneration &+= 1
         focusGeneration &+= 1
@@ -1550,7 +1634,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         keyView.isCapsLockOn = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
 
         let rawCtx = perfContext?.inputContextKind ?? focusMonitor?.lastInputContextKind ?? .normal
-        let ctxKind: BaldurInputContextKind = IsSecureEventInputEnabled() ? .password : rawCtx
+        let ctxKind: BaldurInputContextKind = (lockedOnConsole || IsSecureEventInputEnabled()) ? .password : rawCtx
         applyContextKind(ctxKind)
         setCandidateGridExpanded(false)
 
@@ -1570,7 +1654,8 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             )
         }
 
-        if quickTypeEnabled && !inputSources.isChineseActive && !IsSecureEventInputEnabled() &&
+        if quickTypeEnabled && !lockedOnConsole && !isSessionLockedOrOffConsole() &&
+           !inputSources.isChineseActive && !IsSecureEventInputEnabled() &&
            (ctxKind == .normal || ctxKind == .messaging || ctxKind == .search) {
             focusMonitor?.readTextBeforeCursorAsync { [weak self] text in
                 guard let self,
@@ -1680,6 +1765,8 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             }
         } else {
             panel.orderFrontRegardless()
+            syncCalloutPanelFrame(for: target)
+            calloutPanel.orderFrontRegardless()
             if frameChanged {
                 relayoutPanel(animated: animated)
             } else {
@@ -2025,7 +2112,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
 
     private func applyContextKind(_ kind: BaldurInputContextKind) {
         let wasPassword = (keyView.inputContextKind == .password)
-        let effectiveKind: BaldurInputContextKind = IsSecureEventInputEnabled() ? .password : kind
+        let effectiveKind: BaldurInputContextKind = (IsSecureEventInputEnabled() || isSessionLockedOnConsole()) ? .password : kind
         keyView.inputContextKind = effectiveKind
         topBarView.contextKind = effectiveKind
         if effectiveKind == .password || wasPassword != (effectiveKind == .password) {
@@ -2042,7 +2129,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         if effectiveKind == .password {
             imeIPC?.send(.clearComposition)
             handleCandidateSnapshot(.empty)
-            if inputSources.isChineseActive, !IsSecureEventInputEnabled(),
+            if inputSources.isChineseActive, !IsSecureEventInputEnabled(), !isSessionLockedOrOffConsole(),
                let ascii = inputSources.sources.first(where: { !$0.isChinese }) {
                 _ = inputSources.selectInputSource(id: ascii.id)
             }
@@ -2050,11 +2137,40 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func notifyExternalKeyboardChanged(_ connected: Bool) {
-        imeIPC?.send(.externalKeyboardState(connected: connected))
-        if connected && silenceOnExternalKeyboard && isVisible {
-            hide(animated: true, manual: false)
+        notifyExternalInputDeviceChanged(
+            hasKeyboard: connected,
+            hasMouse: bridge?.hasExternalHardwareMouse ?? false
+        )
+    }
+
+    func notifyExternalInputDeviceChanged(hasKeyboard: Bool, hasMouse: Bool) {
+        _ = hasMouse
+        if !isSessionLockedOrOffConsole() {
+            imeIPC?.send(.externalKeyboardState(connected: hasKeyboard))
         }
-        updateEdgeCapsuleVisibility()
+        let state = currentConsoleSessionState()
+        switch state {
+        case .offConsole:
+            return
+        case .lockedOnConsole:
+            if hasKeyboard {
+                shownForLockScreen = false
+                if isVisible {
+                    hide(animated: true, manual: false)
+                }
+                updateEdgeCapsuleVisibility()
+            } else if !isVisible {
+                shownForLockScreen = true
+                show(animated: true)
+            } else {
+                updateEdgeCapsuleVisibility()
+            }
+        case .unlocked:
+            if isSilencedByExternalInput && isVisible {
+                hide(animated: true, manual: false)
+            }
+            updateEdgeCapsuleVisibility()
+        }
     }
 
     private func sendIMEKeyboardState() {
@@ -2063,7 +2179,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     private func handleCandidateSnapshot(_ snap: BaldurCandidateSnapshot) {
-        let suppressed = (keyView.inputContextKind == .password) || inputSources.isSecureEventInputEnabled
+        let suppressed = isSessionLockedOrOffConsole() || (keyView.inputContextKind == .password) || inputSources.isSecureEventInputEnabled
         let effective = suppressed ? .empty : snap
         topBarView.candidateState = effective
         if isCandidateGridExpanded {
@@ -2133,6 +2249,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func topBarDidSelectCandidate(index: Int, generation: UInt64) {
+        guard !isSessionLockedOrOffConsole() else { return }
         imeIPC?.send(.selectCandidate(index: index, generation: generation))
         if isCandidateGridExpanded {
             setCandidateGridExpanded(false)
@@ -2140,16 +2257,18 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func topBarDidTapPreeditRaw() {
+        guard !isSessionLockedOrOffConsole() else { return }
         imeIPC?.send(.commitRaw)
         setCandidateGridExpanded(false)
     }
 
     func topBarDidToggleCandidateGrid() {
-        guard topBarView.candidateState.isComposing else { return }
+        guard !isSessionLockedOrOffConsole(), topBarView.candidateState.isComposing else { return }
         setCandidateGridExpanded(!isCandidateGridExpanded)
     }
 
     func topBarDidRequestMoreCandidates() {
+        guard !isSessionLockedOrOffConsole() else { return }
         imeIPC?.send(.pageChange(delta: 1))
     }
 
@@ -2175,7 +2294,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func keyboardViewDidShowVariants(_ variants: [BaldurKeyVariant], selectedIndex: Int, anchorRectInScreen: NSRect) {
-        guard !isSessionLockedOrOffConsole() else { return }
+        guard !isSessionOffConsole() else { return }
         let w = CGFloat(variants.count) * 38 + 20
         let h: CGFloat = 56
         if variantsPanel == nil {
@@ -2189,9 +2308,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             p.backgroundColor = .clear
             p.hasShadow = false
             p.ignoresMouseEvents = true
-            p.canBecomeVisibleWithoutLogin = false
-            p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 2)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.canBecomeVisibleWithoutLogin = true
+            p.level = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: isLockedWindowLevelActive) + 2)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
             p.contentView = BaldurVariantsBarView(frame: NSRect(x: 0, y: 0, width: w, height: h))
             variantsPanel = p
         }
@@ -2217,7 +2336,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     }
 
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect) {
-        guard isVisible, !isSessionLockedOrOffConsole(), !text.isEmpty else {
+        guard isVisible, !isSessionOffConsole(), !text.isEmpty else {
             calloutOverlay.hide()
             return
         }
@@ -2270,7 +2389,7 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
         p.hasShadow = false
         p.appearance = NSAppearance(named: effectiveDark ? .darkAqua : .aqua)
         p.canBecomeVisibleWithoutLogin = false
-        p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 1)
+        p.level = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: false) + 1)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let host = NSHostingView(rootView: rootView)
         host.sizingOptions = []
@@ -2309,10 +2428,16 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
     // Auto-hides while keyboard is visible or when silenced by hardware keyboard.
     // -------------------------------------------------------------------------
     private var shouldDisplayEdgeCapsule: Bool {
-        if isSessionLockedOrOffConsole() { return false }
-        if !showEdgeCapsule || isVisible { return false }
-        if silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) { return false }
-        return true
+        switch currentConsoleSessionState() {
+        case .offConsole:
+            return false
+        case .lockedOnConsole:
+            return !isVisible && !(bridge?.hasExternalHardwareKeyboard ?? false)
+        case .unlocked:
+            if !showEdgeCapsule || isVisible { return false }
+            if isSilencedByExternalInput { return false }
+            return true
+        }
     }
 
     private func updateEdgeCapsuleVisibility() {
@@ -2334,9 +2459,9 @@ final class BaldurKeyboardController: ObservableObject, BaldurKeyboardViewDelega
             p.hasShadow = false
             p.isFloatingPanel = true
             p.hidesOnDeactivate = false
-            p.canBecomeVisibleWithoutLogin = false
-            p.level = NSWindow.Level(rawValue: Self.keyboardBaseLevel.rawValue + 1)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            p.canBecomeVisibleWithoutLogin = true
+            p.level = NSWindow.Level(rawValue: Self.baseWindowLevel(locked: isLockedWindowLevelActive) + 1)
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
 
             let host = NSHostingView(rootView: BaldurEdgeCapsuleView(isKeyboardVisible: isVisible, isDark: effectiveDark))
             host.sizingOptions = []

@@ -15,10 +15,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t mode; // 1 = direct touch on BALDUR
 @property (nonatomic, readonly) BOOL hidConnected;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
+@property (nonatomic, readonly) BOOL hasExternalHardwareMouse;
+@property (nonatomic, readonly) BOOL hasExternalPointerOrKeyboard;
 @property (nonatomic, readonly) int32_t displayRotationDeg; // 0, 90, 180, 270
 
 @property (nonatomic, copy, nullable) void (^onStateChanged)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
+@property (nonatomic, copy, nullable) void (^onExternalInputDeviceChanged)(BOOL hasKeyboard, BOOL hasMouse);
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
 @property (nonatomic, copy, nullable) void (^onKeyReportDeliveryFailed)(void);
 @property (nonatomic, copy, nullable) void (^onControlReconnected)(void);
