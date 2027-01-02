@@ -5,6 +5,7 @@
 // when it is the wake-after timer. Interrupt numbers are GIC INTIDs (SPI n is INTID 32 + n). Host-tested by tests/armcpu_sleep_host.c.
 #ifndef ARMCPU_SLEEP_H
 #define ARMCPU_SLEEP_H
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -214,7 +215,8 @@ extern "C" {
 void armcpu_complete_cpu_init_once(void);
 int armcpu_sleep_register(const struct armcpu_sleep_board *board);
 void armcpu_sleep_unregister(void);
-void armcpu_sleep_shutdown(void);
+void armcpu_sleep_begin_shutdown(void);
+bool armcpu_sleep_shutdown(void);
 void armcpu_sleep_mask_wake_spi(uint32_t intid);
 extern volatile uint32_t armcpu_sleep_board_ready;
 #ifdef __cplusplus
