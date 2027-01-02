@@ -181,13 +181,15 @@ uint64_t nowMs() {
 // Route GPIO 158 wake edges to the PDC and clear any stale latch. On this TLMM
 // generation there is no separate dir_conn register: INTR_CFG bit 7
 // (wakeup_enable, gated on read-only bit 6 wakeup_present) is the PDC route.
-// Returns false only if the register write did not take; a pin that reports
-// wakeup_present=0 is left with bit 7 clear and diagnosed via gpio158_cfg_rb.
+// Fail closed: if TLMM is unmapped, hardware bit 6 wakeup_present is 0 (so
+// bit 7 cannot be set), or the bit 7 route does not read back, return false so
+// the whole DT2W arm rolls back and kern.baldur_sleep reports dt2w_arm_rc=6
+// with the gpio158_cfg_rb readback for diagnosis.
 bool armTouchWakeGpio(bool activeHigh) {
     if (gTlmmVa == 0u) {
-        // platform-sleep-tlmm=0: TLMM mapping disabled by boot arg.
+        // platform-sleep-tlmm=0 or TLMM map failed: no path from GPIO 158 to PDC.
         __atomic_store_n(&gDt2wGpioCfgLast, 0u, __ATOMIC_RELEASE);
-        return true;
+        return false;
     }
     volatile uint32_t *cfg = pinIntrCfg(kTouchIrqGpio);
     const uint32_t cur = *cfg;

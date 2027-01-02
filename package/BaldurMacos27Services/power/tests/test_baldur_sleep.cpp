@@ -1729,14 +1729,18 @@ void testDt2wHardwareRegisterLogic() {
     assert(intr_cfg_wakeup_armed(cfgHigh, true));
 
     // Without hardware wakeup_present (bit 6), wakeup_enable (bit 7) must stay
-    // clear; never invent a capability the pin does not report.
+    // clear; never invent a capability the pin does not report. Fail closed:
+    // the helper must NOT report armed when the PDC wake route is missing.
     const uint32_t noPresent = (kTargetAp << kTargetShift) | kIntrEnableBit | (1u << 15);
     const uint32_t cfgNo = intr_cfg_wakeup_arm(noPresent, false);
     assert((cfgNo & kIntrWakeupPresentBit) == 0u);
     assert((cfgNo & kIntrWakeupEnableBit) == 0u);
     assert((cfgNo & kIntrEnableBit) == 0u);
     assert((cfgNo & (1u << 15)) != 0u);
-    assert(intr_cfg_wakeup_armed(cfgNo, false));
+    assert((cfgNo & kIntrDetectMask) == kIntrDetectFalling);  // edge config written
+    assert(!intr_cfg_wakeup_armed(cfgNo, false));             // wake route absent -> fail closed
+    // Disarmed word (bit 7 cleared) must not be considered armed either.
+    assert(!intr_cfg_wakeup_armed(cfg & ~kIntrWakeupEnableBit, false));
 
     // Disarm drops wakeup_enable + AP enable but keeps detection/target.
     const uint32_t dis = intr_cfg_wakeup_disarm(cfg);

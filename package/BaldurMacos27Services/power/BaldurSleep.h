@@ -309,18 +309,17 @@ inline uint32_t intr_cfg_wakeup_disarm(uint32_t cur) {
     return cur & ~(kIntrWakeupEnableBit | kIntrEnableBit);
 }
 
+// Arm succeeds ONLY when the edge route to the PDC is actually in place:
+// wakeup_enable bit 7 stuck on readback (hardware bit 6 wakeup_present gated
+// it), the AP interrupt line is off, and the falling/rising detector + AP
+// target match. A pin that reports wakeup_present=0 cannot set bit 7 and must
+// fail closed so DT2W is never published as armed without a usable wake path.
 inline bool intr_cfg_wakeup_armed(uint32_t cfg, bool activeHigh) {
     const uint32_t detect = activeHigh ? kIntrDetectRising : kIntrDetectFalling;
-    if ((cfg & kIntrDetectMask) != detect ||
-        (cfg & kIntrEnableBit) != 0u ||
-        ((cfg >> kTargetShift) & kTargetMask) != kTargetAp) {
-        return false;
-    }
-    // If hardware reports wakeup capability, the PDC wake route must be on.
-    if ((cfg & kIntrWakeupPresentBit) != 0u && (cfg & kIntrWakeupEnableBit) == 0u) {
-        return false;
-    }
-    return true;
+    return (cfg & kIntrDetectMask) == detect &&
+           (cfg & kIntrEnableBit) == 0u &&
+           (cfg & kIntrWakeupEnableBit) != 0u &&
+           ((cfg >> kTargetShift) & kTargetMask) == kTargetAp;
 }
 
 // ---- Terminal shutdown / init / sleep-callback serialization gate ----
