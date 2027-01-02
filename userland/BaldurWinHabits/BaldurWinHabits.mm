@@ -328,9 +328,11 @@ static NSSet<NSString *> *excludedQuitBundleIDs(void) {
     NSMutableDictionary<NSNumber *, NSDictionary *> *_extKbdsByRegID;
     dispatch_queue_t _hidUtilQueue;
 
-    // Bare Shift tap -> Chinese/English input source switcher (v3)
+    // Bare Shift tap -> Chinese/English input source switcher & Ctrl<->Cmd remapper (v3)
     CFMachPortRef _eventTap;
     CFRunLoopSourceRef _eventTapSource;
+    CGEventSourceRef _cleanEventSource;
+    uint32_t _remapLogCount;
     BOOL _shiftArmed;
     CGKeyCode _shiftKeyCode;
     double _shiftDownMono;
@@ -355,10 +357,9 @@ static CGEventRef onEventTapCallback(CGEventTapProxy proxy,
                                      CGEventType type,
                                      CGEventRef event,
                                      void *refcon) {
-    (void)proxy;
     BaldurWinHabitsDaemon *self = (__bridge BaldurWinHabitsDaemon *)refcon;
     if (self) {
-        [self handleEventTapType:type event:event];
+        return [self handleEventTapProxy:proxy type:type event:event];
     }
     return event;
 }
@@ -622,20 +623,34 @@ static void onAXWindowNotification(AXObserverRef observer,
 
 - (void)setupShiftSwitchEventTap {
     if (_eventTap) return;
+    if (!_cleanEventSource) {
+        _cleanEventSource = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    }
     CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) |
                        CGEventMaskBit(kCGEventKeyDown) |
                        CGEventMaskBit(kCGEventKeyUp) |
                        CGEventMaskBit(kCGEventLeftMouseDown) |
                        CGEventMaskBit(kCGEventRightMouseDown);
-    // Use kCGEventTapOptionDefault (governed by Accessibility TCC) so we can both
-    // rewrite Ctrl <-> Cmd on external keyboards and detect bare Shift taps for EN/CN switch.
+    // Prefer kCGHIDEventTap so Ctrl <-> Cmd rewrite runs before WindowServer key translation
+    // and system shortcuts; fall back to kCGSessionEventTap if HID tap is unavailable.
+    const char *locName = "HID";
     CFMachPortRef tap = CGEventTapCreate(
-        kCGSessionEventTap,
+        kCGHIDEventTap,
         kCGHeadInsertEventTap,
         kCGEventTapOptionDefault,
         mask,
         onEventTapCallback,
         (__bridge void *)self);
+    if (!tap) {
+        locName = "Session";
+        tap = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionDefault,
+            mask,
+            onEventTapCallback,
+            (__bridge void *)self);
+    }
     if (!tap) {
         winHabitsLog(@"[baldur-winhabits] CGEventTapCreate failed (trusted=%d)", AXIsProcessTrusted() ? 1 : 0);
         return;
@@ -645,7 +660,7 @@ static void onAXWindowNotification(AXObserverRef observer,
     CGEventTapEnable(tap, true);
     _eventTap = tap;
     _eventTapSource = src;
-    winHabitsLog(@"[baldur-winhabits] CGEventTap active (Ctrl<->Cmd + Shift EN/CN)");
+    winHabitsLog(@"[baldur-winhabits] CGEventTap active (loc=%s Ctrl<->Cmd + Shift EN/CN)", locName);
 }
 
 - (void)teardownShiftSwitchEventTap {
@@ -659,31 +674,37 @@ static void onAXWindowNotification(AXObserverRef observer,
         CFRelease(_eventTap);
         _eventTap = NULL;
     }
+    if (_cleanEventSource) {
+        CFRelease(_cleanEventSource);
+        _cleanEventSource = NULL;
+    }
     _shiftArmed = NO;
 }
 
-- (void)handleEventTapType:(CGEventType)type event:(CGEventRef)event {
+- (CGEventRef)handleEventTapProxy:(CGEventTapProxy)proxy
+                             type:(CGEventType)type
+                            event:(CGEventRef)event {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (_eventTap) {
             CGEventTapEnable(_eventTap, true);
         }
         _shiftArmed = NO;
-        return;
+        return event;
     }
 
     if (type == kCGEventLeftMouseDown ||
         type == kCGEventRightMouseDown) {
         _shiftArmed = NO;
-        return;
+        return event;
     }
 
-    if (!event) return;
+    if (!event) return event;
 
     // Only apply external-keyboard remaps (Ctrl <-> Cmd, bare Shift EN/CN) while an
     // external physical keyboard is attached.
     if (_extKbdsByRegID.count == 0) {
         _shiftArmed = NO;
-        return;
+        return event;
     }
 
     if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
@@ -693,12 +714,29 @@ static void onAXWindowNotification(AXObserverRef observer,
         CGEventFlags flags = CGEventGetFlags(event);
         CGEventFlags swapped = swapCtrlAndCmdFlags(flags);
         if (swapped != flags) {
+            // Re-synthesize from a clean private CGEventSource so macOS populates normal
+            // letters ('c', 'v', 'a', 'z') instead of Control-baked ASCII control bytes (0x03/0x16).
+            CGKeyCode kc = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            int64_t autorep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
+            CGEventRef fresh = CGEventCreateKeyboardEvent(_cleanEventSource, kc, (type == kCGEventKeyDown));
+            if (fresh) {
+                CGEventSetFlags(fresh, swapped);
+                CGEventSetIntegerValueField(fresh, kCGKeyboardEventAutorepeat, autorep);
+                if (type == kCGEventKeyDown && _remapLogCount < 5u) {
+                    _remapLogCount++;
+                    winHabitsLog(@"[baldur-winhabits] remapped combo flags 0x%llx -> 0x%llx",
+                                 (unsigned long long)flags, (unsigned long long)swapped);
+                }
+                CGEventTapPostEvent(proxy, fresh);
+                CFRelease(fresh);
+                return NULL;
+            }
             CGEventSetFlags(event, swapped);
         }
-        return;
+        return event;
     }
 
-    if (type != kCGEventFlagsChanged) return;
+    if (type != kCGEventFlagsChanged) return event;
 
     CGKeyCode keyCode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     CGEventFlags flags = CGEventGetFlags(event);
@@ -721,7 +759,7 @@ static void onAXWindowNotification(AXObserverRef observer,
 
     if (!isShiftKey || otherMods) {
         _shiftArmed = NO;
-        return;
+        return event;
     }
 
     double now = monotonicNowSec();
@@ -745,6 +783,7 @@ static void onAXWindowNotification(AXObserverRef observer,
             [self toggleChineseEnglishInputSource];
         }
     }
+    return event;
 }
 
 - (void)toggleChineseEnglishInputSource {
